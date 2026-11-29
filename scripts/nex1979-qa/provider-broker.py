@@ -3,15 +3,32 @@
 
 import http.client
 import http.server
+import ipaddress
 import json
 import os
 from pathlib import Path
 import socket
 import socketserver
+import ssl
 import sys
 
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 MODEL = "gpt-6-luna"
+PROVIDER_HOST = "api.openai.com"
+
+
+class ProviderConnection(http.client.HTTPSConnection):
+    def __init__(self, address):
+        super().__init__(PROVIDER_HOST, 443, timeout=90)
+        self.address = address
+
+    def connect(self):
+        raw = socket.create_connection((self.address, self.port), self.timeout)
+        try:
+            self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=PROVIDER_HOST)
+        except BaseException:
+            raw.close()
+            raise
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -42,7 +59,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         payload["store"] = False
-        upstream = http.client.HTTPSConnection("api.openai.com", 443, timeout=90)
+        upstream = ProviderConnection(self.server.provider_address)
         try:
             upstream.request(
                 "POST", "/v1/responses", body=json.dumps(payload).encode(),
@@ -78,6 +95,12 @@ def main():
     token_path, = sys.argv[1:]
     if os.geteuid() == 0:
         raise SystemExit("Run under the dedicated QA broker identity")
+    try:
+        address = ipaddress.ip_address(os.environ.get("QA_PROVIDER_IP", ""))
+        if not address.is_global or address.is_multicast:
+            raise ValueError
+    except ValueError:
+        raise SystemExit("A public QA provider IP is required")
     token = Path(token_path).read_text().strip()
     if not token or any(not char.isascii() or char.isspace() for char in token):
         raise SystemExit("Invalid QA broker credential")
@@ -90,6 +113,7 @@ def main():
             server.socket.close()
             server.socket = listener
             server.token = token
+            server.provider_address = str(address)
             server.serve_forever()
 
 
