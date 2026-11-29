@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+[ "$#" = 0 ] || exit 64
+root=/opt/nex1979-qa
+broker=/run/nex1979-qa-provider/provider.sock
+[ -S "$broker" ] || exit 69
+
+exec "$root/bwrap" --unshare-all --die-with-parent --new-session \
+    --uid 65534 --gid 65534 --cap-drop ALL --clearenv \
+    --ro-bind /usr /usr --tmpfs /usr/local \
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+    --proc /proc --dev /dev --tmpfs /tmp --perms 1777 --tmpfs /home \
+    --dir /home/qa --dir /home/qa/.codex --dir /work \
+    --ro-bind "$root/broker-codex.py" /qa/broker-codex.py \
+    --ro-bind "$broker" /qa/provider.sock \
+    --setenv HOME /home/qa --setenv CODEX_HOME /home/qa/.codex \
+    --setenv SHELL /bin/bash --setenv PATH /usr/bin:/bin --setenv LANG C.UTF-8 --chdir /work \
+    -- /usr/bin/python3 -I /qa/broker-codex.py

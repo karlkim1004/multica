@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Forward only the QA model's streaming Responses requests over a private socket."""
+
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import socketserver
+import sys
+
+MAX_REQUEST_BYTES = 2 * 1024 * 1024
+MODEL = "gpt-6-luna"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        # Requests, credentials, and upstream error bodies must stay out of logs.
+        pass
+
+    def setup(self):
+        self.request.settimeout(30)
+        super().setup()
+
+    def do_POST(self):
+        if self.path != "/v1/responses":
+            self.send_error(404)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if size < 1 or size > MAX_REQUEST_BYTES or self.headers.get("Transfer-Encoding"):
+                raise ValueError
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                raise ValueError
+        except (ValueError, TimeoutError):
+            self.send_error(400)
+            return
+        if payload.get("model") != MODEL or payload.get("stream") is not True:
+            self.send_error(403)
+            return
+
+        payload["store"] = False
+        upstream = http.client.HTTPSConnection("api.openai.com", 443, timeout=90)
+        try:
+            upstream.request(
+                "POST", "/v1/responses", body=json.dumps(payload).encode(),
+                headers={
+                    "Authorization": "Bearer " + self.server.token,
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                },
+            )
+            response = upstream.getresponse()
+            if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
+                self.send_error(502, "Provider rejected request")
+                upstream.close()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+        except (OSError, http.client.HTTPException):
+            self.send_error(502)
+            upstream.close()
+            return
+
+        try:
+            while chunk := response.read1(65536):
+                self.wfile.write(chunk)
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            upstream.close()
+
+
+def main():
+    socket_path, token_path = sys.argv[1:]
+    if os.geteuid() == 0:
+        raise SystemExit("Run under the dedicated QA broker identity")
+    token = Path(token_path).read_text().strip()
+    if not token or any(not char.isascii() or char.isspace() for char in token):
+        raise SystemExit("Invalid QA broker credential")
+    old_umask = os.umask(0o117)
+    try:
+        server = socketserver.UnixStreamServer(socket_path, Handler)
+    finally:
+        os.umask(old_umask)
+    server.token = token
+    try:
+        with server:
+            server.serve_forever()
+    finally:
+        Path(socket_path).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()
