@@ -1,14 +1,14 @@
 [Unit]
 Description=NEX-2453 QA OpenAI Responses broker
+Requires=nex1979-qa-provider.socket
+After=nex1979-qa-provider.socket
 
 [Service]
 Type=simple
 User=nex1979-qa-provider
 Group=nogroup
-RuntimeDirectory=nex1979-qa-provider
-RuntimeDirectoryMode=0750
 LoadCredential=provider-token:/etc/nex1979-qa/provider-token
-ExecStart=/usr/bin/python3 -I /opt/nex1979-qa/provider-broker.py /run/nex1979-qa-provider/provider.sock %d/provider-token
+ExecStart=/usr/bin/python3 -I /opt/nex1979-qa/provider-broker.py %d/provider-token
 Restart=on-failure
 NoNewPrivileges=yes
 ProtectSystem=strict

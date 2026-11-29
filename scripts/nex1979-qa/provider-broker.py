@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import socket
 import socketserver
 import sys
 
@@ -74,23 +75,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    socket_path, token_path = sys.argv[1:]
+    token_path, = sys.argv[1:]
     if os.geteuid() == 0:
         raise SystemExit("Run under the dedicated QA broker identity")
     token = Path(token_path).read_text().strip()
     if not token or any(not char.isascii() or char.isspace() for char in token):
         raise SystemExit("Invalid QA broker credential")
-    old_umask = os.umask(0o117)
-    try:
-        server = socketserver.UnixStreamServer(socket_path, Handler)
-    finally:
-        os.umask(old_umask)
-    server.token = token
-    try:
-        with server:
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        raise SystemExit("Expected exactly one systemd listener")
+    with socket.socket(fileno=3) as listener:
+        if listener.family != socket.AF_UNIX or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+            raise SystemExit("Expected a listening Unix socket")
+        with socketserver.UnixStreamServer(listener.getsockname(), Handler, bind_and_activate=False) as server:
+            server.socket.close()
+            server.socket = listener
+            server.token = token
             server.serve_forever()
-    finally:
-        Path(socket_path).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
