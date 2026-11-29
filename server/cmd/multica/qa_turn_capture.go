@@ -14,6 +14,11 @@ import (
 	"github.com/multica-ai/multica/server/internal/daemon"
 )
 
+const (
+	qaWorkspaceID = "4f5aea5a-329e-402f-90a5-152e1fac78ff"
+	qaRuntimeID   = "bdb69366-07bd-4dc3-94b2-f61ca89ed123"
+)
+
 func configureQATurnCapture(cfg *daemon.Config) error {
 	if cfg.Profile != "nex1979-qa" {
 		return errors.New("QA capture binary requires the nex1979-qa profile")
@@ -22,8 +27,8 @@ func configureQATurnCapture(cfg *daemon.Config) error {
 	ws := os.Getenv("MULTICA_QA_CAPTURE_WORKSPACE_ID")
 	runtime := os.Getenv("MULTICA_QA_CAPTURE_RUNTIME_ID")
 	issue := os.Getenv("MULTICA_QA_SYNTHETIC_ISSUE_ID")
-	if !filepath.IsAbs(dir) || !canonicalQAID(ws) || !canonicalQAID(runtime) || !canonicalQAID(issue) {
-		return errors.New("QA capture requires an absolute sink path and canonical workspace/runtime/synthetic issue IDs")
+	if !filepath.IsAbs(dir) || ws != qaWorkspaceID || runtime != qaRuntimeID || !canonicalQAID(issue) {
+		return errors.New("QA capture requires an absolute sink path, the approved workspace/runtime IDs, and a canonical synthetic issue ID")
 	}
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {

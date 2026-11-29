@@ -42,10 +42,46 @@ type QATurnSink interface {
 	Commit(ctx context.Context, key QATurnKey, text string) (QATurnReceipt, error)
 }
 
+// syncQAWorkspace bypasses membership discovery and runtime registration.
+func (d *Daemon) syncQAWorkspace(ctx context.Context) error {
+	qa := d.cfg.QATurnCapture
+	if d.cfg.Profile != "nex1979-qa" || qa == nil ||
+		!validQAUUID(qa.WorkspaceID) || !validQAUUID(qa.RuntimeID) {
+		return errors.New("QA workspace sync requires an explicit workspace and runtime")
+	}
+
+	repos, err := d.client.GetWorkspaceRepos(ctx, qa.WorkspaceID)
+	if err != nil {
+		return fmt.Errorf("check QA workspace access: %w", err)
+	}
+	if repos.WorkspaceID != qa.WorkspaceID {
+		return errors.New("QA workspace response did not match the allowlist")
+	}
+
+	d.mu.Lock()
+	if _, tracked := d.workspaces[qa.WorkspaceID]; tracked {
+		// A deleted runtime is deliberately not restored on a sync tick.
+		d.mu.Unlock()
+		return nil
+	}
+	d.workspaces[qa.WorkspaceID] = newWorkspaceState(
+		qa.WorkspaceID, []string{qa.RuntimeID}, "", nil, nil,
+	)
+	d.runtimeIndex[qa.RuntimeID] = Runtime{ID: qa.RuntimeID, Provider: "codex"}
+	d.mu.Unlock()
+	d.notifyRuntimeSetChanged()
+	return nil
+}
+
+func validQAUUID(value string) bool {
+	id, err := uuid.Parse(value)
+	return err == nil && id != uuid.Nil && id.String() == value
+}
+
 func (d *Daemon) qaAllowsPoller(runtimeID string) bool {
 	qa := d.cfg.QATurnCapture
 	if qa == nil {
-		return true
+		return d.cfg.Profile != "nex1979-qa"
 	}
 	if d.cfg.Profile != "nex1979-qa" || runtimeID != qa.RuntimeID {
 		return false
@@ -87,8 +123,7 @@ func (c *Config) qaTurnGate(task Task, provider string) func(context.Context, st
 }
 
 func (k QATurnKey) valid() bool {
-	id, err := uuid.Parse(k.TaskID)
-	return err == nil && id != uuid.Nil && id.String() == k.TaskID && k.Attempt > 0
+	return validQAUUID(k.TaskID) && k.Attempt > 0
 }
 
 type QACompletedTask struct {
