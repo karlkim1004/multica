@@ -3814,7 +3814,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		"timeout", execOpts.Timeout,
 	)
 
-	result, tools, err := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID)
+	skillUsage := newSkillUsageRecorder(d.cfg.WorkspacesRoot, task.WorkspaceID, provider, skills)
+	result, tools, err := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID, skillUsage)
 	if err != nil {
 		return TaskResult{}, err
 	}
@@ -3826,7 +3827,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		firstUsage := result.Usage
 		taskLog.Warn("session resume failed, retrying with fresh session", "error", result.Error)
 		execOpts.ResumeSessionID = ""
-		retryResult, retryTools, retryErr := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID)
+		retryResult, retryTools, retryErr := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID, skillUsage)
 		if retryErr != nil {
 			taskLog.Error("fresh session also failed to start", "error", retryErr)
 		} else {
@@ -4019,7 +4020,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 
 // executeAndDrain runs a backend, drains its message stream (forwarding to the
 // server), and waits for the final result.
-func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, prompt string, opts agent.ExecOptions, taskLog *slog.Logger, taskID string) (agent.Result, int32, error) {
+func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, prompt string, opts agent.ExecOptions, taskLog *slog.Logger, taskID string, skillUsage *skillUsageRecorder) (agent.Result, int32, error) {
 	// Keep the same gate on retries and session fallback, independent of provider.
 	if err := agent.CheckExecutionPolicy(opts.ExecutionPolicy); err != nil {
 		return agent.Result{}, 0, err
@@ -4082,6 +4083,13 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 		go d.runIdleWatchdog(agentCtx, idleWindow, d.cfg.AgentToolWatchdog, &lastActivityAt, &inFlightTools, &idleWatchdogFired, &idleWatchdogThreshold, agentCancel, session.Messages, taskLog, taskID)
 	}
 
+	messageDrainDone := make(chan struct{})
+	if skillUsage != nil {
+		defer func() {
+			drainCancel()
+			<-messageDrainDone
+		}()
+	}
 	go func() {
 		var seq atomic.Int32
 		var mu sync.Mutex
@@ -4171,6 +4179,7 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 						}()
 					}
 				case agent.MessageToolUse:
+					skillUsage.observe(msg, time.Now(), taskLog)
 					n := toolCount.Add(1)
 					inFlightTools.Add(1)
 					taskLog.Info(fmt.Sprintf("tool #%d: %s", n, msg.Tool))
@@ -4252,12 +4261,21 @@ func (d *Daemon) executeAndDrain(ctx context.Context, backend agent.Backend, pro
 			}
 		}
 	drainDone:
+		close(messageDrainDone)
 		close(done)
 		flush()
 	}()
 
 	select {
 	case result := <-session.Result:
+		if skillUsage != nil {
+			// Claude can publish its result before closing its message stream.
+			// Finish observing queued calls before cancelling the drain.
+			select {
+			case <-messageDrainDone:
+			case <-drainCtx.Done():
+			}
+		}
 		if idleWatchdogFired.Load() {
 			// The backend's wait goroutine (e.g. claude.go) translates the
 			// SIGKILL we delivered via agentCancel into Status="aborted".
