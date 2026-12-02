@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 from urllib.request import urlopen
 import unittest
 
-from siwc_callback import CallbackServer, make_attempt
+from siwc_callback import CallbackServer
 
 
 class SIWCCallbackTests(unittest.TestCase):
@@ -26,21 +26,27 @@ class SIWCCallbackTests(unittest.TestCase):
             return response.status, json.load(response)
 
     def test_url_readiness_and_single_use_callback(self):
-        attempt = make_attempt()
-        self.server.pending = attempt
+        status, prepared = self.get("/_qa/prepare")
+        self.assertEqual(status, 200)
+        self.assertEqual(prepared["status"], "prepared")
+        self.assertTrue(prepared["authorization_url_ready"])
+        self.assertNotIn("url", prepared)
+        attempt = self.server.pending
         self.assertIn("code_challenge_method=S256", attempt["url"])
         self.assertIn("redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback", attempt["url"])
         expected = base64.urlsafe_b64encode(hashlib.sha256(attempt["verifier"].encode()).digest()).rstrip(b"=").decode()
         self.assertEqual(attempt["challenge"], expected)
-        status, body = self.get(f"/auth/callback?code=synthetic-discard-me&state={attempt['state']}")
+        self.assertEqual(prepared["state"], attempt["state"])
+        self.assertEqual(prepared["code_challenge"], attempt["challenge"])
+        status, body = self.get(f"/auth/callback?code=synthetic-discard-me&state={prepared['state']}")
         self.assertEqual(status, 200)
         self.assertEqual(body, {"status": "callback_received", "code_exchanged": False})
         self.assertIsNone(self.server.pending)
         self.assertEqual(self.server.last_result, "callback_code_received_discarded")
 
     def test_rejects_wrong_state_without_consuming_attempt(self):
-        attempt = make_attempt()
-        self.server.pending = attempt
+        self.get("/_qa/prepare")
+        attempt = self.server.pending
         with self.assertRaises(HTTPError) as error:
             urlopen(f"http://127.0.0.1:{self.port}/auth/callback?code=synthetic&state=wrong")
         self.assertEqual(error.exception.code, 400)

@@ -10,6 +10,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import secrets
+from threading import Lock
 from urllib.parse import parse_qs, urlencode
 
 HOST = "127.0.0.1"
@@ -49,11 +50,16 @@ class CallbackServer(ThreadingHTTPServer):
         super().__init__(address, Handler)
         self.pending = None
         self.last_result = "idle"
+        self.lock = Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
+
+    def setup(self):
+        self.request.settimeout(10)
+        super().setup()
 
     def _reply(self, status, body):
         raw = json.dumps(body, separators=(",", ":")).encode()
@@ -70,11 +76,18 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(200, {"status": "ready", "mode": "callback-only-no-exchange"})
             return
         if self.path == "/_qa/prepare":
-            server.pending = make_attempt()
-            server.last_result = "prepared"
+            with server.lock:
+                if server.pending is not None:
+                    self._reply(409, {"error": "attempt_pending"})
+                    return
+                server.pending = make_attempt()
+                server.last_result = "prepared"
+                attempt = server.pending
             # Do not issue or expose the authorization URL at this readiness gate.
-            self._reply(200, {"status": "prepared", "authorization_url_ready": bool(server.pending["url"]),
-                              "redirect_uri": REDIRECT_URI, "pkce_method": "S256"})
+            self._reply(200, {"status": "prepared", "authorization_url_ready": bool(attempt["url"]),
+                              "redirect_uri": REDIRECT_URI, "pkce_method": "S256",
+                              "state": attempt["state"], "nonce": attempt["nonce"],
+                              "code_challenge": attempt["challenge"]})
             return
         if not self.path.startswith("/auth/callback?"):
             self._reply(404, {"error": "not_found"})
@@ -85,23 +98,24 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._reply(400, {"error": "invalid_callback"})
             return
-        attempt = server.pending
         state_values = query.get("state", [])
         code_values = query.get("code", [])
         error_values = query.get("error", [])
-        if attempt is None or len(state_values) != 1 or not secrets.compare_digest(state_values[0], attempt["state"]):
-            self._reply(400, {"error": "invalid_state"})
-            return
         if len(error_values) > 1 or len(code_values) > 1 or (bool(error_values) == bool(code_values)):
             self._reply(400, {"error": "invalid_callback"})
             return
-        if code_values:
-            # The synthetic/real code is deliberately discarded: no exchange,
-            # persistence, forwarding, or logging occurs in this readiness unit.
-            server.last_result = "callback_code_received_discarded"
-        else:
-            server.last_result = "authorization_denied"
-        server.pending = None
+        with server.lock:
+            attempt = server.pending
+            if attempt is None or len(state_values) != 1 or not secrets.compare_digest(state_values[0], attempt["state"]):
+                self._reply(400, {"error": "invalid_state"})
+                return
+            if code_values:
+                # The synthetic/real code is deliberately discarded: no exchange,
+                # persistence, forwarding, or logging occurs in this readiness unit.
+                server.last_result = "callback_code_received_discarded"
+            else:
+                server.last_result = "authorization_denied"
+            server.pending = None
         self._reply(200, {"status": "callback_received", "code_exchanged": False})
 
     def do_POST(self):
