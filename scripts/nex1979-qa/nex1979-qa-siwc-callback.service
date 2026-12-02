@@ -1,0 +1,22 @@
+[Unit]
+Description=NEX-2453 QA SIWC loopback callback receiver (no token exchange)
+After=network.target
+
+[Service]
+Type=simple
+User=nex1979-qa-provider
+Group=nogroup
+ExecStart=/usr/bin/python3 -I /opt/nex1979-qa/siwc_callback.py
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
