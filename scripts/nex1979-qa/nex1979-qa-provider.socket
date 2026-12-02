@@ -1,0 +1,13 @@
+[Unit]
+Description=NEX-2453 QA OpenAI Responses broker socket
+
+[Socket]
+ListenStream=/run/nex1979-qa-provider/provider.sock
+SocketUser=nex1979-qa-provider
+SocketGroup=root
+SocketMode=0660
+DirectoryMode=0750
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
