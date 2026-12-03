@@ -21,7 +21,7 @@ as `{"task_id":"task-1","output":null}` after the input has been mirrored. Use t
 same task ID for both outputs. The receiver accepts identical baseline retries
 and rejects conflicting replacements. `/api/report` compares canonical JSON
 hashes, uses an inline `expected_output` when no separate baseline exists, and
-keeps tasks pending until both outputs exist. An explicit JSON null is an output.
+keeps tasks pending until both outputs exist. An explicit JSON null is an output; a missing output field is rejected.
 
 Run a one-shot mirror after starting the receiver:
 

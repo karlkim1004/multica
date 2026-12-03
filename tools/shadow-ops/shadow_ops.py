@@ -74,10 +74,12 @@ class ShadowStore:
         task_id = item.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             raise ValueError("task_id is required")
+        if "output" not in item:
+            raise ValueError("result requires explicit output")
         # A result is only accepted for a mirrored input and is written solely here.
         with self.lock:
             result = {"task_id": task_id, "status": str(item.get("status", "unknown")),
-                      "output": item.get("output"), "shadow": True,
+                      "output": item["output"], "shadow": True,
                       "sink": "local_only"}
             with sqlite3.connect(self.database) as db:
                 if not db.execute("SELECT 1 FROM inputs WHERE task_id=?", (task_id,)).fetchone():

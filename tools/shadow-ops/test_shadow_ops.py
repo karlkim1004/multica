@@ -62,6 +62,16 @@ class ShadowOpsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.discard_result({"task_id": "two"})
 
+    def test_missing_shadow_output_is_not_explicit_null(self):
+        self.store.mirror_input({"task_id": "null-task"})
+        self.store.record_baseline({"task_id": "null-task", "output": None})
+        with self.assertRaises(ValueError):
+            self.store.discard_result({"task_id": "null-task", "status": "completed"})
+        self.assertEqual(0, self.store.report()["compared"])
+        self.assertEqual(1, self.store.report()["pending"])
+        self.store.discard_result({"task_id": "null-task", "output": None})
+        self.assertEqual(1, self.store.report()["matches"])
+
     def test_exporter_only_selects_unrestricted_queued_tasks(self):
         tasks = [
             {"id": "queued", "status": "queued", "execution_policy": "unrestricted"},
