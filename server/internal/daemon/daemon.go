@@ -914,6 +914,9 @@ func (d *Daemon) customProfileLaunchForRuntime(runtimeID string) (profileLaunchS
 }
 
 func (d *Daemon) registerRuntimesForWorkspace(ctx context.Context, workspaceID string) (*RegisterResponse, string, error) {
+	if d.cfg.Profile == "nex1979-qa" || d.cfg.QATurnCapture != nil {
+		return nil, "", errors.New("QA daemon requires a pre-provisioned runtime")
+	}
 	d.logger.Debug("registering runtimes for workspace", "workspace_id", workspaceID, "agent_count", len(d.cfg.Agents))
 	var runtimes []map[string]string
 	var failedProfiles []map[string]string
@@ -1666,6 +1669,10 @@ func (d *Daemon) syncWorkspacesFromAPI(ctx context.Context) error {
 
 	apiCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+
+	if d.cfg.Profile == "nex1979-qa" || d.cfg.QATurnCapture != nil {
+		return d.syncQAWorkspace(apiCtx)
+	}
 
 	workspaces, err := d.client.ListWorkspaces(apiCtx)
 	if err != nil {
