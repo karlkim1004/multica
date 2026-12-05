@@ -63,19 +63,19 @@ export const viewport: Viewport = {
 export const metadata: Metadata = {
   metadataBase: new URL("https://www.multica.ai"),
   title: {
-    default: "NexAI",
-    template: "%s | NexAI",
+    default: "AIDO — Project Management for Human + Agent Teams",
+    template: "%s | AIDO",
   },
   description:
     "Open-source platform that turns coding agents into real teammates. Assign tasks, track progress, compound skills.",
   manifest: "/manifest.json",
   icons: {
-    icon: [{ url: "/favicon.png", type: "image/png", sizes: "256x256" }],
-    shortcut: ["/favicon.png"],
+    icon: [{ url: "/favicon.svg", type: "image/svg+xml" }],
+    shortcut: ["/favicon.svg"],
   },
   openGraph: {
     type: "website",
-    siteName: "NexAI",
+    siteName: "AIDO",
     locale: "en_US",
   },
   twitter: {
