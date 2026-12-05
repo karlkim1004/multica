@@ -24,6 +24,7 @@ import { Button } from "@multica/ui/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { captureDownloadIntent } from "@multica/core/analytics";
 import { setLoggedInCookie } from "@/features/auth/auth-cookie";
+import Image from "next/image";
 import Link from "next/link";
 import { LoginPage, validateCliCallback } from "@multica/views/auth";
 import { useT } from "@multica/views/i18n";
@@ -193,6 +194,16 @@ function LoginPageContent() {
 
   return (
     <LoginPage
+      logo={
+        <Image
+          src="/multica-logo.svg"
+          alt="Multica"
+          width={64}
+          height={64}
+          className="dark:invert"
+          priority
+        />
+      }
       onSuccess={handleSuccess}
       google={
         googleClientId
