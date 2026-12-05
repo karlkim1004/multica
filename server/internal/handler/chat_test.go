@@ -554,3 +554,34 @@ func TestListChatMessagesPage_RejectsInvalidLimit(t *testing.T) {
 		t.Fatalf("ListChatMessagesPage invalid limit: expected 400, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+// TestSendChatMessageDedicatedSession exercises the existing server contract
+// on a new fixture-only session, including the persisted message and task link.
+func TestSendChatMessageDedicatedSession(t *testing.T) {
+	agentID := createHandlerTestAgent(t, "ChatSendContractAgent", []byte("[]"))
+	sessionID := createHandlerTestChatSession(t, agentID)
+	const content = "NEX-3440 isolated test message"
+	req := newRequest("POST", "/api/chat/sessions/"+sessionID+"/messages", map[string]string{"content": content})
+	req = withChatTestWorkspaceCtx(t, withURLParam(req, "sessionId", sessionID))
+	w := httptest.NewRecorder()
+	testHandler.SendChatMessage(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("send: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var response SendChatMessageResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := testPool.QueryRow(context.Background(), "SELECT count(*) FROM chat_message WHERE chat_session_id = $1", sessionID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	var persistedContent, taskID string
+	if err := testPool.QueryRow(context.Background(), "SELECT content, task_id FROM chat_message WHERE id = $1", response.MessageID).Scan(&persistedContent, &taskID); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || persistedContent != content || taskID == "" || taskID != response.TaskID {
+		t.Fatalf("unexpected persisted message/count/task: %d %q %s", count, persistedContent, taskID)
+	}
+	t.Logf("dedicated session %s count=%d HTTP=%d raw=%s", sessionID, count, w.Code, w.Body.String())
+}

@@ -13,5 +13,5 @@
 - `server/migrations/131_autopilot_chat_delivery.up.sql`: opt-in destination and unique run message key.
 - `server/pkg/db/queries/autopilot.sql`: creator/member/private-agent authorization and idempotent insertion.
 - `server/internal/service/autopilot.go`: completion delivery and empty/failure behavior.
-- `server/cmd/multica/cmd_chat.go`: read-only session discovery.
+- `server/cmd/multica/cmd_chat.go`: session discovery and explicit message send via POST /api/chat/sessions/{sessionId}/messages. See server/internal/handler/chat.go for authorization, persistence and enqueue.
 - `server/cmd/multica/cmd_autopilot.go`: explicit destination flag.
