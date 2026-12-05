@@ -24,7 +24,6 @@ import { Button } from "@multica/ui/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { captureDownloadIntent } from "@multica/core/analytics";
 import { setLoggedInCookie } from "@/features/auth/auth-cookie";
-import Image from "next/image";
 import Link from "next/link";
 import { LoginPage, validateCliCallback } from "@multica/views/auth";
 import { useT } from "@multica/views/i18n";
@@ -195,14 +194,19 @@ function LoginPageContent() {
   return (
     <LoginPage
       logo={
-        <Image
-          src="/multica-logo.svg"
-          alt="Multica"
-          width={64}
-          height={64}
-          className="dark:invert"
-          priority
-        />
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          viewBox="0 0 80 80"
+          role="img"
+          aria-label="Multica"
+          className="size-16 text-foreground"
+        >
+          <polygon
+            fill="currentColor"
+            points="35,51.1 35,80 45,80 45,51.1 71.8,77.9 78.9,70.8 52.1,44 90,44 90,34 52.1,34 78.9,7.2 71.8,0.1 45,26.9 45,-11 35,-11 35,26.9 8.2,0.1 1.1,7.2 27.9,34 -10,34 -10,44 27.9,44 1.1,70.8 8.2,77.9"
+            transform="translate(5, 5.5) scale(0.87)"
+          />
+        </svg>
       }
       onSuccess={handleSuccess}
       google={
