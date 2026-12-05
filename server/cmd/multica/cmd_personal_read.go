@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -27,6 +28,12 @@ type personalInboxItem struct {
 	Read          bool    `json:"read"`
 	Archived      bool    `json:"archived"`
 	CreatedAt     string  `json:"created_at"`
+	// Preview fields the inbox list renders for the recipient's own notifications.
+	Body        *string         `json:"body"`
+	IssueStatus *string         `json:"issue_status"`
+	ActorType   *string         `json:"actor_type"`
+	ActorID     *string         `json:"actor_id"`
+	Details     json.RawMessage `json:"details"`
 }
 type personalIssue struct {
 	ID           string `json:"id"`
@@ -38,6 +45,8 @@ type personalIssue struct {
 	AssigneeType string `json:"assignee_type"`
 	AssigneeID   string `json:"assignee_id"`
 	UpdatedAt    string `json:"updated_at"`
+	// Card preview text for the user's own assigned issues.
+	Description *string `json:"description"`
 }
 type personalIssuePage struct {
 	Issues  []personalIssue `json:"issues"`
