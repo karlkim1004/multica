@@ -223,10 +223,9 @@ func TestParseCodexDebugModels(t *testing.T) {
 		t.Errorf("gpt-5 default: got %q, want low", gpt5.DefaultLevel)
 	}
 
-	// Models with empty supported_reasoning_levels should be omitted to
-	// keep the wire payload small and avoid rendering empty pickers.
-	if _, ok := got["no-reasoning"]; ok {
-		t.Errorf("no-reasoning should be omitted, got %+v", got["no-reasoning"])
+	// A model without reasoning remains discoverable but has no picker.
+	if got["no-reasoning"] != nil {
+		t.Errorf("no-reasoning should have no picker, got %+v", got["no-reasoning"])
 	}
 }
 
@@ -256,7 +255,9 @@ func TestIsKnownThinkingValue(t *testing.T) {
 		{"codex", "none", true},
 		{"codex", "minimal", true},
 		{"codex", "xhigh", true},
-		{"codex", "max", false}, // Claude-only token rejected for Codex
+		{"codex", "max", true}, // newer CLI catalogs advertise max
+		{"codex", "ultra", true},
+		{"codex", "bad value", false},
 		{"opencode", "", true},
 		{"opencode", "max", true},
 		{"opencode", "fast-mode", true},  // custom opencode.json variant names are valid

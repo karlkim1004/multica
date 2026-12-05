@@ -79,15 +79,9 @@ var (
 const modelCacheTTL = 60 * time.Second
 
 // ListModels returns the models supported by the given agent provider.
-// For providers with a known static catalog it returns the baked-in
-// list; for providers with a CLI discovery mechanism (opencode, pi,
-// openclaw) it shells out with caching and falls back to the static
-// list on failure.
-//
-// For claude, codex, and opencode, the catalog is augmented with per-model
-// thinking-level options discovered from the local CLI. Discovery failures
-// silently leave Thinking == nil on each entry, which the UI treats as
-// "no picker for this model" rather than blocking model selection.
+// Codex uses the installed CLI's structured catalog (discovery failures
+// are errors); Claude supports operator-confirmed additions to its baseline.
+// Other providers retain their existing discovery and fallback behavior.
 //
 // executablePath lets the caller point at a non-default binary; pass
 // "" to use the provider's default name on PATH.
@@ -96,11 +90,9 @@ func ListModels(ctx context.Context, providerType, executablePath string) ([]Mod
 	case "claude":
 		models := claudeStaticModels()
 		annotateClaudeThinking(ctx, models, executablePath)
-		return models, nil
+		return configuredClaudeModels(models)
 	case "codex":
-		models := codexStaticModels()
-		annotateCodexThinking(ctx, models, executablePath)
-		return models, nil
+		return discoverCodexModels(ctx, executablePath)
 	case "gemini":
 		return geminiStaticModels(), nil
 	case "antigravity":
