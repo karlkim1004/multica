@@ -87,7 +87,8 @@ import { useT } from "../i18n";
 import nexaiLogo from "../assets/nexai-logo.png";
 
 const NEXAI_WORDMARK = "NexAI";
-const nexaiLogoSrc = typeof nexaiLogo === "string" ? nexaiLogo : nexaiLogo.src;
+const nexaiLogoAsset = nexaiLogo as unknown as string | { src: string };
+const nexaiLogoSrc = typeof nexaiLogoAsset === "string" ? nexaiLogoAsset : nexaiLogoAsset.src;
 
 // Top-level nav items stay active when the user is on a child route
 // (e.g. "Projects" stays lit on /:slug/projects/:id). Pinned items keep
