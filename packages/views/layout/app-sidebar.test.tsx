@@ -234,7 +234,7 @@ describe("PinRow", () => {
     expect(await screen.findByText("MUL-123 Keep this pin")).toBeInTheDocument();
   });
 
-  it("renders only the enlarged uploaded NexAI logo without a duplicate wordmark", () => {
+  it("renders the NexAI logo asset without a duplicate visible wordmark", () => {
     workspace.current = { id: "ws-1", name: "NexAI", slug: "nexai", avatar_url: "/uploads/workspace-logo.png" };
     render(<AppSidebar />);
 
@@ -243,9 +243,9 @@ describe("PinRow", () => {
     const logo = icon?.querySelector("img");
 
     expect(icon).toBeTruthy();
-    expect(logo).toHaveAttribute("data-avatar-url", "/uploads/workspace-logo.png");
-    expect(logo).toHaveAttribute("data-avatar-size", "xl");
-    expect(logo).toHaveClass("h-12");
+    expect(logo).toHaveAttribute("alt", "NexAI");
+    expect(logo?.getAttribute("src")).toContain("nexai-logo");
+    expect(logo).toHaveClass("h-7");
     expect(wordmark).toHaveClass("opacity-0");
     expect(wordmark?.textContent).toBe("NexAI");
   });
