@@ -80,11 +80,15 @@ import { useDeletePin, useReorderPins } from "@multica/core/pins/mutations";
 import { issueDetailOptions } from "@multica/core/issues/queries";
 import { projectDetailOptions } from "@multica/core/projects/queries";
 
-const NEXAI_WORDMARK = "NexAI";
 import type { PinnedItem } from "@multica/core/types";
 import { useLogout } from "../auth";
 import { ProjectIcon } from "../projects/components/project-icon";
 import { useT } from "../i18n";
+import nexaiLogo from "../assets/nexai-logo.png";
+
+const NEXAI_WORDMARK = "NexAI";
+const nexaiLogoAsset = nexaiLogo as unknown as string | { src: string };
+const nexaiLogoSrc = typeof nexaiLogoAsset === "string" ? nexaiLogoAsset : nexaiLogoAsset.src;
 
 // Top-level nav items stay active when the user is on a child route
 // (e.g. "Projects" stays lit on /:slug/projects/:id). Pinned items keep
@@ -496,12 +500,21 @@ export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }
                     <SidebarMenuButton>
                       <span className="relative">
                         <span data-acceptance="nexai-nt-icon">
-                          <WorkspaceAvatar
-                            name={workspace?.name ?? "M"}
-                            avatarUrl={workspace?.avatar_url}
-                            size={isNexAIWorkspace ? "xl" : "sm"}
-                            className={isNexAIWorkspace ? "h-12 w-auto object-contain" : undefined}
-                          />
+                          {isNexAIWorkspace ? (
+                            <img
+                              src={nexaiLogoSrc}
+                              alt="NexAI"
+                              width={549}
+                              height={216}
+                              className="h-7 w-auto max-w-[126px] object-contain"
+                            />
+                          ) : (
+                            <WorkspaceAvatar
+                              name={workspace?.name ?? "M"}
+                              avatarUrl={workspace?.avatar_url}
+                              size="sm"
+                            />
+                          )}
                         </span>
                         {myInvitations.length > 0 && (
                           <span className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-brand ring-1 ring-sidebar" />
@@ -517,7 +530,7 @@ export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }
                         </span>
                       ) : (
                         <span data-acceptance="nexai-wordmark" className="flex-1 truncate font-medium">
-                          {workspace?.name ?? "AIDO"}
+                          {workspace?.name ?? "NexAI"}
                         </span>
                       )}
                       <ChevronDown className="size-3 text-muted-foreground" />

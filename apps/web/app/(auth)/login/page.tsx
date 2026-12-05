@@ -2,6 +2,7 @@
 
 import { Suspense, useEffect, useState } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
+import Image from "next/image";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { sanitizeNextUrl, useAuthStore } from "@multica/core/auth";
 import { useConfigStore } from "@multica/core/config";
@@ -193,6 +194,16 @@ function LoginPageContent() {
 
   return (
     <LoginPage
+      logo={
+        <Image
+          src="/nexai-logo.png"
+          alt="NexAI"
+          width={549}
+          height={216}
+          priority
+          className="h-12 w-auto max-w-[180px] object-contain"
+        />
+      }
       onSuccess={handleSuccess}
       google={
         googleClientId
