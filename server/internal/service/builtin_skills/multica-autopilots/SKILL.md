@@ -69,7 +69,7 @@ More source-backed details: `references/autopilots-source-map.md`.
 
 ## Opt-in chat delivery
 
-`multica chat list --output json` and `multica chat get <id> --output json` read the authenticated user's sessions. `multica chat messages <id> --output json` reads persisted messages to verify delivery. Select an explicit session; never guess the newest session.
+`multica chat list --output json` and `multica chat get <id> --output json` read the authenticated user's sessions. `multica chat messages <id> --output json` reads persisted messages to verify delivery. Select an explicit session; never guess the newest session. `multica chat send <session-id> --content-file <path> --output json` sends a user message and enqueues agent work through the existing chat API; it is not an autopilot delivery operation. Do not use it to probe an operational session or automatically retry an uncertain send.
 `multica autopilot create|update --delivery-chat-session <id>` enables delivery; update with an empty value clears it. API field: `delivery_chat_session_id` (nullable UUID).
 Only `run_only` agent autopilots support this. The target must be an active session owned by the autopilot creator in the same workspace with the same agent. Only the creator may edit an autopilot with delivery enabled. Workspace membership and private-agent access are checked when configuring and again atomically when inserting the result.
 Delivery uses the current configuration at completion time; changing or clearing the destination affects in-flight runs. Successful nonempty output becomes an assistant message. Empty successful output is silent. Failed/cancelled runs emit a generic failure notice without raw diagnostic secrets. Admission-skipped runs do not deliver.
