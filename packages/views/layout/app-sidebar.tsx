@@ -121,6 +121,10 @@ type NavKey =
   | "skills"
   | "settings";
 
+// Self-host deployments can trim the sidebar without deleting routes or
+// features. Remove a key here to restore its navigation item.
+const HIDDEN_NAV_ITEMS = new Set<NavKey>(["squads", "usage", "skills"]);
+
 // Static schema (key + icon) — labels resolved at render via useT("layout").
 type NavLabelKey =
   | "inbox"
@@ -648,7 +652,7 @@ export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }
           <SidebarGroup>
             <SidebarGroupContent>
               <SidebarMenu className="gap-0.5">
-                {personalNav.map((item) => {
+                {personalNav.filter((item) => !HIDDEN_NAV_ITEMS.has(item.key)).map((item) => {
                   const href = p[item.key]();
                   const isActive = isNavActive(pathname, href);
                   return (
@@ -712,7 +716,7 @@ export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }
             <SidebarGroupLabel>{t(($) => $.sidebar.workspace_group)}</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu className="gap-0.5">
-                {workspaceNav.map((item) => {
+                {workspaceNav.filter((item) => !HIDDEN_NAV_ITEMS.has(item.key)).map((item) => {
                   const href = p[item.key]();
                   const isActive = isNavActive(pathname, href);
                   return (
@@ -736,7 +740,7 @@ export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }
             <SidebarGroupLabel>{t(($) => $.sidebar.configure_group)}</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu className="gap-0.5">
-                {configureNav.map((item) => {
+                {configureNav.filter((item) => !HIDDEN_NAV_ITEMS.has(item.key)).map((item) => {
                   const href = p[item.key]();
                   const isActive = isNavActive(pathname, href);
                   return (
