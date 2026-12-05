@@ -1,0 +1,39 @@
+=== RUN   TestPersonalReadCLI
+=== RUN   TestPersonalReadCLI/A
+GET /api/me 200
+GET /api/me 200
+GET /api/inbox 200
+GET /api/me 200
+GET /api/issues 200
+=== RUN   TestPersonalReadCLI/B
+GET /api/me 200
+GET /api/me 200
+GET /api/inbox 200
+GET /api/me 200
+GET /api/issues 200
+=== RUN   TestPersonalReadCLI/B-other-workspace
+GET /api/me 200
+GET /api/me 200
+GET /api/inbox 200
+GET /api/me 200
+GET /api/issues 200
+GET /api/me 200
+GET /api/inbox 404
+GET /api/me 401
+GET /api/me 200
+GET /api/issues 404
+GET /api/me 401
+GET /api/me 200
+GET /api/inbox 403
+GET /api/me 200
+GET /api/issues 403
+GET /api/me 200
+GET /api/inbox 200
+GET /api/me 200
+GET /api/issues 200
+--- PASS: TestPersonalReadCLI (1.59s)
+    --- PASS: TestPersonalReadCLI/A (0.39s)
+    --- PASS: TestPersonalReadCLI/B (0.06s)
+    --- PASS: TestPersonalReadCLI/B-other-workspace (0.06s)
+PASS
+ok  	github.com/multica-ai/multica/server/cmd/server	2.241s
