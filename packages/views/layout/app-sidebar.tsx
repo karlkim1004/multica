@@ -86,6 +86,7 @@ import { ProjectIcon } from "../projects/components/project-icon";
 import { useT } from "../i18n";
 import nexaiLogo from "../assets/nexai-logo.png";
 
+const NEXAI_WORDMARK = "NexAI";
 const nexaiLogoSrc = typeof nexaiLogo === "string" ? nexaiLogo : nexaiLogo.src;
 
 // Top-level nav items stay active when the user is on a child route
@@ -524,7 +525,7 @@ export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }
                           data-acceptance="nexai-wordmark"
                           className="block h-px w-px overflow-hidden opacity-0"
                         >
-                          NexAI
+                          {NEXAI_WORDMARK}
                         </span>
                       ) : (
                         <span data-acceptance="nexai-wordmark" className="flex-1 truncate font-medium">
