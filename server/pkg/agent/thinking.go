@@ -3,8 +3,11 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -270,39 +273,88 @@ type codexDebugModelsResponse struct {
 	} `json:"models"`
 }
 
-// annotateCodexThinking decorates each model entry with its reasoning
-// catalog. Models the CLI doesn't know about (older codex install,
-// brand-new ID we haven't shipped) get Thinking=nil — the UI hides
-// the picker for those rows rather than guessing.
-func annotateCodexThinking(ctx context.Context, models []Model, executablePath string) {
-	mapping := loadCodexThinkingByModel(ctx, executablePath)
-	for i := range models {
-		if t, ok := mapping[models[i].ID]; ok && t != nil {
-			models[i].Thinking = t
-		}
-	}
-}
-
-func loadCodexThinkingByModel(ctx context.Context, executablePath string) map[string]*ModelThinking {
+// discoverCodexModels uses the installed CLI catalog as the authority.
+func discoverCodexModels(ctx context.Context, executablePath string) ([]Model, error) {
 	if executablePath == "" {
 		executablePath = "codex"
 	}
 	version, _ := DetectVersion(ctx, executablePath)
-	key := thinkingCacheKey{provider: "codex", executablePath: executablePath, cliVersion: version}
-	if cached, ok := thinkingCacheGet(key); ok {
-		return cached
-	}
+	return cachedDiscovery(discoveryCacheKey("codex:"+version, executablePath), func() ([]Model, error) {
+		probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		raw, err := runCodexDebugModels(probeCtx, executablePath)
+		if err != nil {
+			return nil, fmt.Errorf("codex model discovery: %w", err)
+		}
+		mapping := parseCodexDebugModels(raw)
+		if len(mapping) == 0 {
+			return nil, fmt.Errorf("codex model discovery returned no models")
+		}
+		models := []Model{}
+		for id := range mapping {
+			if ModelKnownIncompatibleWithProvider("codex", id) {
+				continue
+			}
+			models = append(models, Model{ID: id, Label: id, Provider: "openai", Thinking: mapping[id]})
+		}
+		sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+		for i := range models {
+			for _, old := range codexStaticModels() {
+				if old.ID == models[i].ID {
+					models[i].Label = old.Label
+					models[i].Default = old.Default
+				}
+			}
+		}
+		if len(models) == 0 {
+			return nil, fmt.Errorf("codex model discovery returned no compatible models")
+		}
+		return models, nil
+	})
+}
 
-	raw, err := runCodexDebugModels(ctx, executablePath)
-	if err != nil {
-		// Cache the empty result so repeated UI polls don't re-shell
-		// the missing binary; TTL eventually retries.
-		thinkingCachePut(key, map[string]*ModelThinking{})
-		return map[string]*ModelThinking{}
+// configuredClaudeModels adds operator-confirmed model/effort pairs; Claude
+// help advertises effort tokens but not a machine-readable per-model catalog.
+func configuredClaudeModels(models []Model) ([]Model, error) {
+	raw := os.Getenv("MULTICA_CLAUDE_MODEL_EFFORTS")
+	if raw == "" {
+		return models, nil
 	}
-	parsed := parseCodexDebugModels(raw)
-	thinkingCachePut(key, parsed)
-	return parsed
+	var entries map[string][]string
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil || entries == nil {
+		return nil, fmt.Errorf("invalid MULTICA_CLAUDE_MODEL_EFFORTS: expected JSON model-to-levels object")
+	}
+	ids := make([]string, 0, len(entries))
+	for id := range entries {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if id == "" || ModelKnownIncompatibleWithProvider("claude", id) {
+			return nil, fmt.Errorf("invalid configured Claude model")
+		}
+		for _, level := range entries[id] {
+			if !IsKnownThinkingValue("claude", level) || level == "" {
+				return nil, fmt.Errorf("invalid configured Claude effort")
+			}
+		}
+		m := Model{ID: id, Label: id, Provider: "anthropic"}
+		if len(entries[id]) > 0 {
+			m.Thinking = &ModelThinking{SupportedLevels: projectClaudeLevels(entries[id], nil)}
+		}
+		found := false
+		for i := range models {
+			if models[i].ID == id {
+				models[i].Thinking = m.Thinking
+				found = true
+				break
+			}
+		}
+		if !found {
+			models = append(models, m)
+		}
+	}
+	return models, nil
 }
 
 // codexDebugModelsArgs is the argv we pass to discover the local Codex
@@ -330,7 +382,7 @@ func parseCodexDebugModels(raw []byte) map[string]*ModelThinking {
 		return out
 	}
 	for _, m := range resp.Models {
-		if m.Slug == "" || len(m.SupportedReasoningLevel) == 0 {
+		if m.Slug == "" {
 			continue
 		}
 		levels := make([]ThinkingLevel, 0, len(m.SupportedReasoningLevel))
@@ -349,6 +401,7 @@ func parseCodexDebugModels(raw []byte) map[string]*ModelThinking {
 			})
 		}
 		if len(levels) == 0 {
+			out[m.Slug] = nil
 			continue
 		}
 		out[m.Slug] = &ModelThinking{
@@ -571,24 +624,9 @@ func anyModelSupportsThinkingValue(models []Model, value string) bool {
 	return false
 }
 
-// providerThinkingEnums is the server-side accept-list for runtimes with a
-// fixed reasoning-effort vocabulary. OpenCode is deliberately absent because
-// its `--variant` values come from the local model catalog and custom
-// opencode.json entries can define additional variant names.
-//
-// The server doesn't have local CLI binaries, so it cannot do per-model
-// discovery the way the daemon can; what it CAN do is reject values that are
-// not in any version of the provider's enum at all. Per-model gaps (e.g. user
-// sets `xhigh` while the chosen model only supports up to `high`) are handled
-// by the daemon's pre-execution guard, which logs and skips injection rather
-// than mutating persisted agent state. That split keeps API behaviour
-// consistent: always 400 on literal-invalid, never auto-clear on
-// combination-invalid. See MUL-2339 review notes.
-//
-// Keep these lists permissive: they're a "is this a known token in this
-// runtime's universe" check, not an "is this the right level for this
-// model" check. Adding a new level upstream means adding it here too so
-// users can persist it before the next discovery refresh.
+// The server cannot query local runtime binaries. Codex and OpenCode
+// accept well-formed tokens here; the daemon validates the exact catalog.
+// Claude and CodeBuddy retain their provider-level vocabulary checks.
 var providerThinkingEnums = map[string]map[string]bool{
 	"claude": {
 		"low":    true,
@@ -596,14 +634,6 @@ var providerThinkingEnums = map[string]map[string]bool{
 		"high":   true,
 		"xhigh":  true,
 		"max":    true,
-	},
-	"codex": {
-		"none":    true,
-		"minimal": true,
-		"low":     true,
-		"medium":  true,
-		"high":    true,
-		"xhigh":   true,
 	},
 	"codebuddy": {
 		"low":    true,
@@ -626,7 +656,7 @@ func IsKnownThinkingValue(providerType, value string) bool {
 	if value == "" {
 		return true
 	}
-	if providerType == "opencode" {
+	if providerType == "opencode" || providerType == "codex" {
 		return isValidOpenCodeVariantName(value)
 	}
 	enum, ok := providerThinkingEnums[providerType]
