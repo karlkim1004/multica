@@ -97,6 +97,13 @@ jobs:
       - name: Run migrations
         run: cd server && go run ./cmd/migrate up
 
+      - name: Verify agent definition DB round-trip
+        run: |
+          set -o pipefail
+          cd server
+          go test -race ./internal/handler -run '^TestAgentDefinitionCreateGetRoundTrip$' -count=1 -v | tee "$RUNNER_TEMP/agent-definition-roundtrip.log"
+          grep -E '^--- PASS: TestAgentDefinitionCreateGetRoundTrip \(' "$RUNNER_TEMP/agent-definition-roundtrip.log"
+
       - name: Test
         run: cd server && go test -race ./...
 
