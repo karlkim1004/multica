@@ -37,9 +37,9 @@ func TestPersonalReadCLI(t *testing.T) {
 		ws, u, title string
 		archived     bool
 	}{{x, a, "A notification", false}, {x, b, "B notification", false}, {y, b, "Y notification", false}, {x, a, "archived", true}} {
-		execSQL(`INSERT INTO inbox_item(workspace_id,recipient_id,recipient_type,type,title,archived,body,details) VALUES($1,$2,'member','mention',$3,$4,'excluded fixture body','{"private":"excluded"}')`, row.ws, row.u, row.title, row.archived)
+		execSQL(`INSERT INTO inbox_item(workspace_id,recipient_id,recipient_type,type,title,archived,body,details) VALUES($1,$2,'member','mention',$3,$4,'fixture body','{"comment_id":"fixture"}')`, row.ws, row.u, row.title, row.archived)
 		if i < 3 {
-			execSQL(`INSERT INTO issue(workspace_id,title,description,assignee_type,assignee_id,creator_type,creator_id,number) VALUES($1,$2,'excluded fixture description','member',$3,'member',$3,$4)`, row.ws, row.title, row.u, i+1)
+			execSQL(`INSERT INTO issue(workspace_id,title,description,assignee_type,assignee_id,creator_type,creator_id,number) VALUES($1,$2,'fixture description','member',$3,'member',$3,$4)`, row.ws, row.title, row.u, i+1)
 		}
 	}
 	makePAT := func(user string) string {
@@ -75,7 +75,7 @@ func TestPersonalReadCLI(t *testing.T) {
 					}
 				} else if args[0] == "inbox" {
 					var v []map[string]any
-					if json.Unmarshal(out, &v) != nil || len(v) != 1 || v[0]["title"] != tc.title || v[0]["recipient_id"] != tc.user || len(v[0]) != 11 {
+					if json.Unmarshal(out, &v) != nil || len(v) != 1 || v[0]["title"] != tc.title || v[0]["recipient_id"] != tc.user || v[0]["body"] != "fixture body" || len(v[0]) != 16 {
 						t.Fatalf("inbox scope/allowlist mismatch: %s", out)
 					}
 				} else {
@@ -83,7 +83,7 @@ func TestPersonalReadCLI(t *testing.T) {
 						Issues []map[string]any `json:"issues"`
 						Total  int              `json:"total"`
 					}
-					if json.Unmarshal(out, &v) != nil || len(v.Issues) != 1 || v.Total != 1 || v.Issues[0]["title"] != tc.title || v.Issues[0]["assignee_id"] != tc.user || len(v.Issues[0]) != 9 {
+					if json.Unmarshal(out, &v) != nil || len(v.Issues) != 1 || v.Total != 1 || v.Issues[0]["title"] != tc.title || v.Issues[0]["assignee_id"] != tc.user || v.Issues[0]["description"] != "fixture description" || len(v.Issues[0]) != 10 {
 						t.Fatalf("issue scope/allowlist mismatch: %s", out)
 					}
 				}
