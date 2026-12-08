@@ -402,6 +402,19 @@ describe("handleInboxNew", () => {
     );
   });
 
+  it("delivers one native banner for repeated inbox frames, including concurrent delivery", async () => {
+    const qc = createQueryClient();
+    qc.setQueryData(workspaceKeys.list(), [workspace()]);
+    qc.setQueryData(notificationPreferenceKeys.all("ws-a"), {
+      preferences: { system_notifications: "all" },
+    });
+    const notify = stubDesktopAPI();
+    await Promise.all([handleInboxNew(qc, inboxItem()), handleInboxNew(qc, inboxItem())]);
+    expect(notify).toHaveBeenCalledTimes(1);
+    await handleInboxNew(qc, inboxItem({ id: "item-2", type: "task_failed" }));
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
   it("honors the SOURCE workspace's mute preference", async () => {
     const qc = createQueryClient();
     qc.setQueryData<Workspace[]>(workspaceKeys.list(), [workspace()]);

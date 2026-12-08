@@ -56,4 +56,21 @@ func TestMembershipChecker_CanReceiveWorkspaceEvents(t *testing.T) {
 			}
 		})
 	}
+
+	// An authenticated user without a membership has neither workspace
+	// membership nor permission to receive workspace events.
+	t.Run("nonmember", func(t *testing.T) {
+		var userID string
+		if err := testPool.QueryRow(ctx,
+			`INSERT INTO "user" (name, email) VALUES ($1, $2) RETURNING id`,
+			"Realtime Gate Nonmember", "realtime-gate-nonmember@multica.test",
+		).Scan(&userID); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = testPool.Exec(ctx, `DELETE FROM "user" WHERE id=$1`, userID) })
+		if mc.IsMember(ctx, userID, testWorkspaceID) || mc.CanReceiveWorkspaceEvents(ctx, userID, testWorkspaceID) {
+			t.Fatal("nonmember must not have workspace membership or realtime read permission")
+		}
+	})
+
 }

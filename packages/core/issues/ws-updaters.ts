@@ -11,6 +11,17 @@ import { cleanupDeletedIssueCaches } from "./delete-cache";
 import type { Issue, IssueLabelsResponse, IssueMetadata, Label } from "../types";
 import type { ListIssuesCache } from "../types";
 
+// Date.parse truncates fractional seconds beyond milliseconds. Go timestamps
+// can carry nanoseconds; compare their remaining digits when the epoch ms ties.
+function isNewerTimestamp(previous: string, incoming: string): boolean {
+  const a = Date.parse(previous);
+  const b = Date.parse(incoming);
+  if (a !== b) return a > b;
+  const fraction = (value: string) =>
+    (value.match(/\.(\d+)/)?.[1] ?? "").padEnd(9, "0");
+  return fraction(previous) > fraction(incoming);
+}
+
 export function onIssueCreated(
   qc: QueryClient,
   wsId: string,
@@ -49,8 +60,21 @@ export function onIssueUpdated(
   // the parent's children cache in sync (powers the sub-issues list
   // shown on the parent issue page).
   const listQueries = qc.getQueriesData<ListIssuesCache>({ queryKey: issueKeys.list(wsId) });
+  if (issue.workspace_id && issue.workspace_id !== wsId) return false;
   const firstListData = listQueries[0]?.[1];
   const detailData = qc.getQueryData<Issue>(issueKeys.detail(wsId, issue.id));
+  // A delayed frame must not undo a newer server snapshot already in any
+  // mounted list/detail cache. The inbox status patch shares this decision.
+  const cached = [
+    detailData,
+    ...listQueries.map(([, data]) => data && findIssueLocation(data, issue.id)?.issue),
+    ...qc.getQueriesData<ListIssuesCache>({ queryKey: issueKeys.myAll(wsId) })
+      .map(([, data]) => data && findIssueLocation(data, issue.id)?.issue),
+  ];
+  const incomingTimestamp = issue.updated_at;
+  if (incomingTimestamp && cached.some((old) => old && isNewerTimestamp(old.updated_at, incomingTimestamp))) {
+    return false;
+  }
   const oldParentId =
     detailData?.parent_issue_id ??
     (firstListData ? findIssueLocation(firstListData, issue.id)?.issue.parent_issue_id : null) ??
@@ -134,6 +158,9 @@ export function onIssueUpdated(
     }
     qc.invalidateQueries({ queryKey: issueKeys.childrenByParentsAll(wsId) });
   }
+  // If the issue is not observed in any cache, the inbox cannot safely infer
+  // event ordering. Its caller will refetch instead of patching status.
+  return cached.some(Boolean) ? true : undefined;
 }
 
 /**
