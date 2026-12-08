@@ -5,6 +5,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { issueKeys } from "../issues/queries";
+import { inboxKeys } from "../inbox/queries";
+import { agentTaskSnapshotKeys } from "../agents/queries";
 import { chatKeys } from "../chat/queries";
 import type { WSClient } from "../api/ws-client";
 import { useRealtimeSync, type RealtimeSyncStores } from "./use-realtime-sync";
@@ -55,6 +58,62 @@ describe("useRealtimeSync — ws instance change", () => {
     qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     stores = createStores();
     invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+  });
+
+  it("recovers missed issue and inbox state on authenticated reconnect", async () => {
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const reconnect = vi.mocked(ws.onReconnect).mock.calls[0]?.[0];
+    expect(reconnect).toBeDefined();
+    await reconnect?.();
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.all("ws-1") });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: inboxKeys.all("ws-1") });
+  });
+
+  it("coalesces task lifecycle frames and refreshes the failed-task display source", () => {
+    vi.useFakeTimers();
+    try {
+      const ws = createMockWs();
+      renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+      const handle = vi.mocked(ws.onAny).mock.calls[0]?.[0];
+      expect(handle).toBeDefined();
+      for (const type of ["task:queued", "task:dispatch", "task:running", "task:waiting_local_directory",
+        "task:progress", "task:completed", "task:cancelled", "task:failed"] as const) {
+        handle?.({ type, payload: {} });
+      }
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(100);
+      expect(invalidateSpy.mock.calls.filter(([arg]: [{ queryKey?: unknown }, ...unknown[]]) =>
+        JSON.stringify(arg?.queryKey) === JSON.stringify(agentTaskSnapshotKeys.list("ws-1")))).toHaveLength(1);
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.tasksAll() });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not regress an inbox status when a newer issue frame was already applied", () => {
+    const ws = createMockWs();
+    const issue = { id: "issue-1", workspace_id: "ws-1", status: "todo", updated_at: "2026-01-01T00:00:00Z" };
+    qc.setQueryData(issueKeys.detail("ws-1", issue.id), issue);
+    qc.setQueryData(inboxKeys.list("ws-1"), [{ id: "item-1", issue_id: issue.id, issue_status: "todo" }]);
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const handle = vi.mocked(ws.on).mock.calls.find(([type]) => type === "issue:updated")?.[1];
+    expect(handle).toBeDefined();
+    handle?.({ issue: { ...issue, status: "in_progress", updated_at: "2026-01-02T00:00:00Z" } });
+    handle?.({ issue });
+    expect(qc.getQueryData(inboxKeys.list("ws-1"))).toEqual([
+      { id: "item-1", issue_id: issue.id, issue_status: "in_progress" },
+    ]);
+  });
+
+  it("ignores inbox frames addressed to another recipient", async () => {
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const handlers = vi.mocked(ws.on).mock.calls;
+    const handler = handlers.find(([event]) => event === "inbox:new")?.[1];
+    expect(handler).toBeDefined();
+    await handler?.({ item: { id: "other", workspace_id: "ws-1", recipient_type: "member", recipient_id: "other-user" } });
+    expect(invalidateSpy).not.toHaveBeenCalled();
   });
 
   it("skips invalidation on first non-null ws instance", () => {

@@ -273,6 +273,20 @@ describe("onIssueUpdated — position move is surgical, not a list refetch", () 
   const issueA: Issue = { ...baseIssue, id: "issue-1", position: 0 };
   const issueB: Issue = { ...baseIssue, id: "issue-2", position: 10 };
 
+  it("keeps list and detail on the latest status when frames are duplicated or reversed", () => {
+    qc.setQueryData(issueKeys.list(WS_ID), makeListCache(issueA));
+    qc.setQueryData(issueKeys.detail(WS_ID, ISSUE_ID), issueA);
+    const latest = { ...issueA, status: "in_progress" as const, updated_at: "2025-01-01T00:00:00.000002Z" };
+
+    expect(onIssueUpdated(qc, WS_ID, latest)).toBe(true);
+    expect(onIssueUpdated(qc, WS_ID, latest)).toBe(true);
+    expect(onIssueUpdated(qc, WS_ID, { ...issueA, updated_at: "2025-01-01T00:00:00.000001Z" })).toBe(false);
+    expect(onIssueUpdated(qc, WS_ID, { ...latest, workspace_id: "ws-other" })).toBe(false);
+
+    expect(qc.getQueryData<Issue>(issueKeys.detail(WS_ID, ISSUE_ID))?.status).toBe("in_progress");
+    expect(qc.getQueryData<ListIssuesCache>(issueKeys.list(WS_ID))?.byStatus.in_progress?.issues).toEqual([latest]);
+  });
+
   it("reorders the moved card in place and does NOT invalidate the workspace list", () => {
     qc.setQueryData<ListIssuesCache>(issueKeys.list(WS_ID), makeListCache(issueA, issueB));
 
