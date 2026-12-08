@@ -1,15 +1,15 @@
 /**
  * @vitest-environment jsdom
  */
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { issueKeys } from "../issues/queries";
 import { inboxKeys } from "../inbox/queries";
 import { agentTaskSnapshotKeys } from "../agents/queries";
 import { chatKeys } from "../chat/queries";
-import type { WSClient } from "../api/ws-client";
+import { WSClient } from "../api/ws-client";
 import { useRealtimeSync, type RealtimeSyncStores } from "./use-realtime-sync";
 
 vi.mock("../platform/workspace-storage", () => ({
@@ -58,6 +58,77 @@ describe("useRealtimeSync — ws instance change", () => {
     qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     stores = createStores();
     invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+  });
+
+  it("converges active issue, inbox and failed-task consumers after a disconnected interval", async () => {
+    const sockets: FakeSocket[] = [];
+    class FakeSocket {
+      onopen?: () => void;
+      onclose?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      constructor() { sockets.push(this); }
+      close() {}
+      send() {}
+      frame(type: string, payload: unknown = {}) {
+        this.onmessage?.({ data: JSON.stringify({ type, payload }) });
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const ws = new WSClient("ws://example.test/ws");
+    ws.setAuth("synthetic-token", "test-ws");
+    let issue = { id: "issue-1", status: "todo" };
+    let inbox: { id: string; body: string; recipient_id: string }[] = [];
+    let tasks = [{ id: "task-1", status: "running" }];
+    const { result, unmount } = renderHook(() => {
+      useRealtimeSync(ws, stores);
+      const detail = useQuery({ queryKey: issueKeys.detail("ws-1", issue.id), queryFn: async () => issue, staleTime: Infinity });
+      const list = useQuery({ queryKey: issueKeys.listSorted("ws-1"), queryFn: async () => [issue], staleTime: Infinity });
+      const notices = useQuery({ queryKey: inboxKeys.list("ws-1"), queryFn: async () => inbox, staleTime: Infinity });
+      const taskList = useQuery({ queryKey: issueKeys.tasks(issue.id), queryFn: async () => tasks, staleTime: Infinity });
+      return { detail: detail.data, list: list.data, notices: notices.data, tasks: taskList.data };
+    }, { wrapper: createWrapper(qc) });
+    try {
+      ws.connect();
+      sockets[0]!.frame("auth_ack");
+      await waitFor(() => expect(result.current).toEqual({ detail: issue, list: [issue], notices: [], tasks }));
+      vi.useFakeTimers();
+      sockets[0]!.onclose?.();
+      issue = { ...issue, status: "in_progress" };
+      inbox = [{ id: "notice-1", body: "synthetic update", recipient_id: "u1" }];
+      vi.advanceTimersByTime(2999);
+      expect(sockets).toHaveLength(1);
+      expect(result.current.detail?.status).toBe("todo");
+      vi.advanceTimersByTime(1);
+      expect(sockets).toHaveLength(2);
+      expect(result.current.notices).toEqual([]);
+      vi.useRealTimers();
+      await act(async () => sockets[1]!.frame("auth_ack"));
+      await waitFor(() => expect(result.current).toEqual({ detail: issue, list: [issue], notices: inbox, tasks }));
+      // Deliver duplicate notices through the real event handler with
+      // notifications suppressed; the active inbox consumer refetches once
+      // the canonical fixture changes, displaying only the canonical row.
+      const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      try {
+        const notice = { id: "notice-2", workspace_id: "ws-1", recipient_type: "member", recipient_id: "u1", body: "synthetic notice" };
+        inbox = [...inbox, notice];
+        await act(async () => {
+          sockets[1]!.frame("inbox:new", { item: notice });
+          sockets[1]!.frame("inbox:new", { item: notice });
+        });
+        await waitFor(() => expect(result.current.notices).toEqual(inbox));
+      } finally {
+        focus.mockRestore();
+      }
+      tasks = [{ id: "task-1", status: "failed" }];
+      await act(async () => sockets[1]!.frame("task:failed", { task_id: "task-1" }));
+      await waitFor(() => expect(result.current.tasks).toEqual(tasks));
+    } finally {
+      unmount();
+      ws.disconnect();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      qc.clear();
+    }
   });
 
   it("recovers missed issue and inbox state on authenticated reconnect", async () => {
