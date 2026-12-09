@@ -6,6 +6,36 @@ afterEach(() => {
 });
 
 describe("ApiClient", () => {
+  it("loads a raster preview using the authenticated attachment endpoint", async () => {
+    const bytes = new Uint8Array([137, 80, 78, 71]);
+    const fetchMock = vi.fn().mockResolvedValue(new Response(bytes, { headers: { "Content-Type": "image/png" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("");
+    expect(client.hasBearerToken()).toBe(false);
+    client.setToken("synthetic-test-only");
+    expect(client.hasBearerToken()).toBe(true);
+    const signal = new AbortController().signal;
+    const blob = await client.getAttachmentImageBlob("fixture-id", signal);
+    expect(blob.type).toBe("image/png");
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(bytes);
+    expect(fetchMock).toHaveBeenCalledWith("/api/attachments/fixture-id/download", expect.objectContaining({
+      credentials: "include", redirect: "error", signal,
+      headers: expect.objectContaining({ Authorization: "Bearer synthetic-test-only" }),
+    }));
+    client.setToken(null);
+    expect(client.hasBearerToken()).toBe(false);
+  });
+
+  it("does not turn denied or active-content responses into image blobs", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "forbidden" }), { status: 403 }))
+      .mockResolvedValueOnce(new Response("<svg/>", { headers: { "Content-Type": "image/svg+xml" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("");
+    await expect(client.getAttachmentImageBlob("fixture-id")).rejects.toMatchObject({ status: 403 });
+    await expect(client.getAttachmentImageBlob("fixture-id")).rejects.toThrow("Unsupported image preview content type");
+  });
+
   it("preserves HTTP status on failed requests", async () => {
     vi.stubGlobal(
       "fetch",

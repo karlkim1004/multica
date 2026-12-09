@@ -30,6 +30,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useEffect, useState } from "react";
 import { cn } from "@multica/ui/lib/utils";
 import { copyText } from "@multica/ui/lib/clipboard";
 import { useQuery } from "@tanstack/react-query";
@@ -351,6 +352,31 @@ function useResignedInlineMediaURL(
   return pickedUrl;
 }
 
+// Same-origin web can also run with legacy Bearer auth. Native <img> cannot
+// attach that header. Only fetch the known attachment's stable API path via
+// the existing client; never attach credentials to arbitrary markdown URLs.
+function useAuthenticatedImageURL(id: string | undefined): string {
+  const [loaded, setLoaded] = useState<{ id: string; url: string }>();
+  useEffect(() => {
+    if (!id) return;
+    const controller = new AbortController();
+    let objectURL = "";
+    void api.getAttachmentImageBlob(id, controller.signal).then((blob) => {
+      if (controller.signal.aborted) return;
+      objectURL = URL.createObjectURL(blob);
+      setLoaded({ id, url: objectURL });
+    }).catch(() => {
+      // The standard API client handles authorization errors. Do not fall
+      // back to an unauthenticated <img> or expose response details here.
+    });
+    return () => {
+      controller.abort();
+      if (objectURL) URL.revokeObjectURL(objectURL);
+    };
+  }, [id]);
+  return id && loaded?.id === id ? loaded.url : "";
+}
+
 // ---------------------------------------------------------------------------
 // Dispatcher
 // ---------------------------------------------------------------------------
@@ -372,7 +398,7 @@ export function Attachment({
   // The picked URL may still be the auth-gated API endpoint (reopened drafts
   // whose persisted record has no signed download_url). Upgrade it to a
   // freshly signed URL on clients that can't load the endpoint natively.
-  const mediaUrl = useResignedInlineMediaURL(state.attachmentId, state.url);
+  const pickedMediaUrl = useResignedInlineMediaURL(state.attachmentId, state.url);
   const forceKind =
     attachment.kind === "url" ? attachment.forceKind : undefined;
   const kind =
@@ -381,7 +407,19 @@ export function Attachment({
       ? getPreviewKind(state.contentType, state.filename)
       : null);
 
+  const stableId = attachmentIdFromDownloadURL(pickedMediaUrl);
+  const sameOrigin = pickedMediaUrl.startsWith("/api/attachments/") ||
+    (typeof window !== "undefined" && pickedMediaUrl.startsWith(`${window.location.origin}/api/attachments/`));
+  const authenticatedImageId =
+    kind === "image" && sameOrigin && state.record && stableId === state.record.id &&
+    (api.getBaseUrl?.() ?? "") === "" && api.hasBearerToken?.()
+      ? stableId
+      : undefined;
+  const fetchedImageUrl = useAuthenticatedImageURL(authenticatedImageId);
+  const mediaUrl = authenticatedImageId ? fetchedImageUrl : pickedMediaUrl;
+
   const openPreview = () => {
+    if (authenticatedImageId && !mediaUrl) return;
     if (state.record) {
       preview.tryOpen({
         kind: "full",
@@ -414,6 +452,7 @@ export function Attachment({
       <>
         <ImageAttachmentView
           src={mediaUrl}
+          copyUrl={authenticatedImageId ? state.url : mediaUrl}
           alt={state.filename}
           uploading={state.uploading}
           width={state.width}
@@ -474,6 +513,7 @@ export function Attachment({
 
 interface ImageAttachmentViewProps {
   src: string;
+  copyUrl: string;
   alt: string;
   uploading: boolean;
   width?: number;
@@ -488,6 +528,7 @@ interface ImageAttachmentViewProps {
 
 function ImageAttachmentView({
   src,
+  copyUrl,
   alt,
   uploading,
   width,
@@ -502,7 +543,7 @@ function ImageAttachmentView({
   const { t } = useT("editor");
 
   const handleCopyLink = async () => {
-    if (await copyText(src)) {
+    if (await copyText(copyUrl)) {
       toast.success(t(($) => $.image.link_copied));
     } else {
       toast.error(t(($) => $.image.copy_link_failed));
