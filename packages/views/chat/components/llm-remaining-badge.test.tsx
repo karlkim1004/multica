@@ -29,6 +29,9 @@ describe("LlmRemainingBadge", () => {
           sonnet_pct: 27,
           gpt_five_hour_pct: 10,
           gpt_seven_day_pct: 30,
+          gemini_five_hour_pct: 2,
+          gemini_seven_day_pct: 11,
+          gemini_status: "available",
           five_hour_reset_label: "(수) 오후 9:30에 재설정",
           seven_day_reset_label: "(금) 오전 12:00에 재설정",
           sonnet_reset_label: "(토) 오전 9:00에 재설정",
@@ -59,9 +62,14 @@ describe("LlmRemainingBadge", () => {
     );
     expect(
       screen.getByLabelText(
-        "채팅 LLM 잔량: Claude 5시간 75%, Claude 1주 40%, GPT 5시간 90%, GPT 1주 70%",
+        "채팅 LLM 잔량: Claude 5시간 75%, Claude 1주 40%, GPT 5시간 90%, GPT 1주 70%, Gemini 5시간 98%, Gemini 1주 89%",
       ),
     ).toBeInTheDocument();
+    expect(screen.getByTestId("chat-llm-gauge-compact")).toHaveTextContent("· Gm: 5h 98%/7d 89%");
+    expect(document.querySelector("[data-acceptance='chat-gemini-token-remaining-badge']")).toHaveAttribute(
+      "aria-label",
+      "Gemini 5시간 잔량 98%; Gemini 1주 잔량 89%",
+    );
     fireEvent.click(screen.getByLabelText("채팅 LLM 잔량 새로고침"));
     expect(document.querySelector("[data-acceptance='chat-llm-gauge-manual-refresh']")).toBeTruthy();
     expect(globalThis.fetch).toHaveBeenCalledWith(
@@ -130,11 +138,13 @@ describe("reset countdown", () => {
       seven_day_pct: 52, seven_day_resets_at: "2026-11-26T14:59:59Z",
       gpt_five_hour_pct: 0, gpt_seven_day_pct: 65,
       gpt_seven_resets_at: "2026-11-25T07:17:00Z",
+      gemini_status: "available", gemini_five_hour_pct: 1, gemini_seven_day_pct: 1,
+      gemini_seven_resets_at: "2026-11-30T12:40:00Z",
     }) })));
     vi.spyOn(Date, "now").mockReturnValue(now);
     renderBadge();
     const countdown = await screen.findByTestId("chat-reset-countdown");
-    expect(countdown.textContent).toBe("C 리셋까지 3일 2시간 19분 · G 리셋까지 1일 18시간 37분");
+    expect(countdown.textContent).toBe("C 리셋까지 3일 2시간 19분 · G 리셋까지 1일 18시간 37분 · Gm 리셋까지 7일 0시간 0분");
   });
 
   it("shows one limiting reset per provider and falls back when its timestamp is missing", async () => {
@@ -154,8 +164,8 @@ describe("reset countdown", () => {
     const countdown = screen.getByTestId("chat-reset-countdown");
     expect(screen.getAllByTestId("chat-reset-countdown")).toHaveLength(1);
     expect(countdown).toHaveClass("whitespace-nowrap");
-    expect(countdown.children).toHaveLength(2);
-    expect(countdown.textContent).toBe("C 리셋까지 1일 0시간 59분 · G 리셋까지 2시간 59분");
+    expect(countdown.children).toHaveLength(3);
+    expect(countdown.textContent).toBe("C 리셋까지 1일 0시간 59분 · G 리셋까지 2시간 59분 · Gm 리셋까지 남은 시간 확인 불가");
     expect(countdown.querySelectorAll("time, [title]")).toHaveLength(0);
     expect(countdown).not.toHaveTextContent(/KST|오전|오후|\d월|\d{1,2}:\d{2}/);
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
@@ -190,7 +200,7 @@ describe("reset countdown", () => {
       renderBadge();
 
       const countdown = await screen.findByTestId("chat-reset-countdown");
-      expect(countdown.children).toHaveLength(2);
+      expect(countdown.children).toHaveLength(3);
       expect(countdown.children[0]).toHaveTextContent(/^C 리셋까지 3일 \d+시간 \d+분$/);
       expect(countdown.children[1]).toHaveTextContent(/^· G 리셋까지 2일 \d+시간 \d+분$/);
     } finally {
