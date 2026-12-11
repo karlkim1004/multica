@@ -340,6 +340,7 @@ func claudeStaticModels() []Model {
 
 func codexStaticModels() []Model {
 	return []Model{
+		{ID: "gpt-6.3-astra", Label: "GPT-6.3 Astra", Provider: "openai"},
 		{ID: "gpt-6-astra", Label: "GPT-6 Astra", Provider: "openai"},
 		{ID: "gpt-6-luna", Label: "GPT-6 Luna", Provider: "openai"},
 		{ID: "gpt-6-sol", Label: "GPT-6 Sol", Provider: "openai"},
