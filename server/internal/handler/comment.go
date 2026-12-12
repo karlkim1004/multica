@@ -1188,11 +1188,37 @@ func isNoteComment(content string) bool {
 }
 
 func (h *Handler) triggerTasksForComment(ctx context.Context, issue db.Issue, comment db.Comment, parentComment *db.Comment, actorType, actorID string, suppressAgentIDs []pgtype.UUID) {
+	// Comment creation/dispatch can race with an issue status change. Re-read
+	// just before evaluating wake policy so a stale pre-write snapshot cannot
+	// enqueue work for an issue that has since become terminal or blocked.
+	if h.Queries != nil {
+		latest, err := h.Queries.GetIssue(ctx, issue.ID)
+		if err != nil {
+			slog.Warn("load latest issue before comment-trigger dispatch failed",
+				"issue_id", uuidToString(issue.ID), "error", err)
+			return
+		}
+		issue = latest
+	}
 	if !commentCanWakeAgent(issue.Status, actorType, comment.Content) || isNoteComment(comment.Content) {
 		return
 	}
 	triggers := h.computeCommentAgentTriggers(ctx, issue, comment.Content, parentComment, actorType, actorID, commentTriggerComputeOptions{})
 	triggers = filterSuppressedCommentAgentTriggers(triggers, suppressAgentIDs)
+	// Trigger computation can query several related records. Re-check the
+	// issue immediately before enqueue so a status transition during that work
+	// cannot wake an issue from a stale snapshot.
+	if h.Queries != nil {
+		latest, err := h.Queries.GetIssue(ctx, issue.ID)
+		if err != nil {
+			slog.Warn("reload issue before comment-trigger enqueue failed",
+				"issue_id", uuidToString(issue.ID), "error", err)
+			return
+		}
+		if !commentCanWakeAgent(latest.Status, actorType, comment.Content) {
+			return
+		}
+	}
 	h.enqueueCommentAgentTriggers(ctx, issue, comment.ID, triggers)
 }
 

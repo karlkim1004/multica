@@ -1874,6 +1874,9 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 	if err != nil {
 		return nil, fmt.Errorf("load issue: %w", err)
 	}
+	if issue.Status == "done" || issue.Status == "cancelled" || issue.Status == "blocked" {
+		return nil, fmt.Errorf("issue status %q does not allow manual rerun", issue.Status)
+	}
 
 	// Determine the target agent for the rerun.
 	var (

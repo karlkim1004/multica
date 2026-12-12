@@ -412,3 +412,25 @@ func TestCommentCanWakeAgentBlockedPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestIssueCanBeManuallyRerun(t *testing.T) {
+	cases := []struct {
+		status string
+		want   bool
+	}{
+		{status: "todo", want: true},
+		{status: "in_progress", want: true},
+		{status: "in_review", want: true},
+		{status: "backlog", want: true},
+		{status: "blocked", want: false},
+		{status: "done", want: false},
+		{status: "cancelled", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.status, func(t *testing.T) {
+			if got := issueCanBeManuallyRerun(tc.status); got != tc.want {
+				t.Fatalf("issueCanBeManuallyRerun(%q) = %v, want %v", tc.status, got, tc.want)
+			}
+		})
+	}
+}
