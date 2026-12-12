@@ -371,12 +371,44 @@ func TestTriggerTasksForComment_NoteShortCircuits(t *testing.T) {
 
 func TestTriggerTasksForComment_TerminalOrBlockedStatusShortCircuits(t *testing.T) {
 	h := &Handler{} // nil Queries / TaskService prove no enqueue path is reached.
-	comment := db.Comment{Content: fmt.Sprintf("[@Other](mention://agent/%s) please check", otherAgentID)}
-	for _, status := range []string{"done", "cancelled", "blocked"} {
+	for _, status := range []string{"done", "cancelled"} {
 		t.Run(status, func(t *testing.T) {
 			issue := issueWithAgentAssignee()
 			issue.Status = status
+			comment := db.Comment{Content: fmt.Sprintf("[@Other](mention://agent/%s) please check", otherAgentID)}
 			h.triggerTasksForComment(context.Background(), issue, comment, nil, "member", memberID, nil)
+		})
+	}
+	t.Run("blocked-agent-authored-mention", func(t *testing.T) {
+		issue := issueWithAgentAssignee()
+		issue.Status = "blocked"
+		comment := db.Comment{Content: fmt.Sprintf("[@Other](mention://agent/%s) please check", otherAgentID)}
+		h.triggerTasksForComment(context.Background(), issue, comment, nil, "agent", otherAgentID, nil)
+	})
+}
+
+func TestCommentCanWakeAgentBlockedPolicy(t *testing.T) {
+	agentMention := fmt.Sprintf("[@Other](mention://agent/%s) please check", otherAgentID)
+	cases := []struct {
+		name      string
+		status    string
+		actorType string
+		content   string
+		want      bool
+	}{
+		{name: "done member agent mention", status: "done", actorType: "member", content: agentMention, want: false},
+		{name: "cancelled member agent mention", status: "cancelled", actorType: "member", content: agentMention, want: false},
+		{name: "blocked member agent mention", status: "blocked", actorType: "member", content: agentMention, want: true},
+		{name: "blocked member plain comment", status: "blocked", actorType: "member", content: "please check", want: false},
+		{name: "blocked member member mention", status: "blocked", actorType: "member", content: "[@Human](mention://member/" + memberID + ") please check", want: false},
+		{name: "blocked agent agent mention", status: "blocked", actorType: "agent", content: agentMention, want: false},
+		{name: "blocked controller agent mention", status: "blocked", actorType: "controller", content: agentMention, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := commentCanWakeAgent(tc.status, tc.actorType, tc.content); got != tc.want {
+				t.Fatalf("commentCanWakeAgent(%q, %q, %q) = %v, want %v", tc.status, tc.actorType, tc.content, got, tc.want)
+			}
 		})
 	}
 }
