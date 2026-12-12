@@ -368,3 +368,15 @@ func TestTriggerTasksForComment_NoteShortCircuits(t *testing.T) {
 	// Must not panic — the guard short-circuits before any DB access.
 	h.triggerTasksForComment(context.Background(), issue, comment, nil, "member", memberID, nil)
 }
+
+func TestTriggerTasksForComment_TerminalOrBlockedStatusShortCircuits(t *testing.T) {
+	h := &Handler{} // nil Queries / TaskService prove no enqueue path is reached.
+	comment := db.Comment{Content: fmt.Sprintf("[@Other](mention://agent/%s) please check", otherAgentID)}
+	for _, status := range []string{"done", "cancelled", "blocked"} {
+		t.Run(status, func(t *testing.T) {
+			issue := issueWithAgentAssignee()
+			issue.Status = status
+			h.triggerTasksForComment(context.Background(), issue, comment, nil, "member", memberID, nil)
+		})
+	}
+}

@@ -840,6 +840,35 @@ func (q *Queries) CompleteAgentTask(ctx context.Context, arg CompleteAgentTaskPa
 	return i, err
 }
 
+const countRecentAgentTaskStarts = `-- name: CountRecentAgentTaskStarts :one
+SELECT count(*)::bigint
+FROM agent_task_queue
+WHERE agent_id = $1
+  AND (
+    started_at >= $2
+    OR (
+      started_at IS NULL
+      AND status IN ('dispatched', 'running', 'waiting_local_directory')
+      AND dispatched_at >= $2
+    )
+  )
+`
+
+type CountRecentAgentTaskStartsParams struct {
+	AgentID pgtype.UUID        `json:"agent_id"`
+	Cutoff  pgtype.Timestamptz `json:"cutoff"`
+}
+
+// Started tasks consume the rolling-hour budget. A recently dispatched task
+// with no started_at reserves a slot so parallel claimers cannot overshoot
+// while a runtime is preparing the task.
+func (q *Queries) CountRecentAgentTaskStarts(ctx context.Context, arg CountRecentAgentTaskStartsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countRecentAgentTaskStarts, arg.AgentID, arg.Cutoff)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countRunningTasks = `-- name: CountRunningTasks :one
 SELECT count(*) FROM agent_task_queue
 WHERE agent_id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')
@@ -2965,6 +2994,19 @@ func (q *Queries) ListWorkspaceAgentTaskSnapshot(ctx context.Context, workspaceI
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockAgentTaskStartBudget = `-- name: LockAgentTaskStartBudget :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))
+`
+
+// Serialize claims for one agent while the hourly-start budget is checked
+// and a queued task is changed to dispatched. The advisory xact lock is held
+// through the caller's transaction, so concurrent runtimes cannot reserve
+// the same last slot.
+func (q *Queries) LockAgentTaskStartBudget(ctx context.Context, dollar_1 string) error {
+	_, err := q.db.Exec(ctx, lockAgentTaskStartBudget, dollar_1)
+	return err
 }
 
 const markAgentTaskWaitingLocalDirectory = `-- name: MarkAgentTaskWaitingLocalDirectory :one

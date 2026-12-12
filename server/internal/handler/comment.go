@@ -1188,12 +1188,25 @@ func isNoteComment(content string) bool {
 }
 
 func (h *Handler) triggerTasksForComment(ctx context.Context, issue db.Issue, comment db.Comment, parentComment *db.Comment, actorType, actorID string, suppressAgentIDs []pgtype.UUID) {
-	if isNoteComment(comment.Content) {
+	if !commentCanWakeAgent(issue.Status) || isNoteComment(comment.Content) {
 		return
 	}
 	triggers := h.computeCommentAgentTriggers(ctx, issue, comment.Content, parentComment, actorType, actorID, commentTriggerComputeOptions{})
 	triggers = filterSuppressedCommentAgentTriggers(triggers, suppressAgentIDs)
 	h.enqueueCommentAgentTriggers(ctx, issue, comment.ID, triggers)
+}
+
+// commentCanWakeAgent prevents comments from resurrecting work on terminal or
+// explicitly blocked issues. A blocked issue must first be explicitly
+// unblocked by changing its status; comments remain available as an audit
+// trail while the blocker is in force.
+func commentCanWakeAgent(status string) bool {
+	switch status {
+	case "done", "cancelled", "blocked":
+		return false
+	default:
+		return true
+	}
 }
 
 func filterSuppressedCommentAgentTriggers(triggers []commentAgentTrigger, suppressAgentIDs []pgtype.UUID) []commentAgentTrigger {
