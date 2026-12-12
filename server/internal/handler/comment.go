@@ -1188,12 +1188,34 @@ func isNoteComment(content string) bool {
 }
 
 func (h *Handler) triggerTasksForComment(ctx context.Context, issue db.Issue, comment db.Comment, parentComment *db.Comment, actorType, actorID string, suppressAgentIDs []pgtype.UUID) {
-	if isNoteComment(comment.Content) {
+	if !commentCanWakeAgent(issue.Status, actorType, comment.Content) || isNoteComment(comment.Content) {
 		return
 	}
 	triggers := h.computeCommentAgentTriggers(ctx, issue, comment.Content, parentComment, actorType, actorID, commentTriggerComputeOptions{})
 	triggers = filterSuppressedCommentAgentTriggers(triggers, suppressAgentIDs)
 	h.enqueueCommentAgentTriggers(ctx, issue, comment.ID, triggers)
+}
+
+// commentCanWakeAgent prevents comments from resurrecting work on terminal
+// issues. While blocked, only a member's explicit agent mention can wake work;
+// agent-authored and unmentioned comments remain suppressed to avoid loops.
+func commentCanWakeAgent(status, actorType, content string) bool {
+	switch status {
+	case "done", "cancelled":
+		return false
+	case "blocked":
+		if actorType != "member" {
+			return false
+		}
+		for _, mention := range util.ParseMentions(content) {
+			if mention.Type == "agent" {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 func filterSuppressedCommentAgentTriggers(triggers []commentAgentTrigger, suppressAgentIDs []pgtype.UUID) []commentAgentTrigger {
@@ -1474,8 +1496,9 @@ func shouldInheritParentMentions(parentComment *db.Comment, replyMentions []util
 // a child-issue run notifying the parent issue whose assignee is the same
 // agent); runaway loops are prevented by HasPendingTaskForIssueAndAgent
 // dedupe and the natural queued/dispatched coalescing of the task queue.
-// Note: no status gate here — @mention is an explicit action and should work
-// even on done/cancelled issues (the agent can reopen the issue if needed).
+// The entry point applies the status gate before calling this function. In a
+// blocked issue, only an explicit agent mention in the current member comment
+// passes that gate; inherited parent mentions do not.
 func (h *Handler) computeMentionedAgentCommentTriggers(ctx context.Context, issue db.Issue, content string, parentComment *db.Comment, authorType, authorID string, opts commentTriggerComputeOptions) []commentAgentTrigger {
 	wsID := uuidToString(issue.WorkspaceID)
 	mentions := util.ParseMentions(content)

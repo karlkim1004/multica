@@ -86,6 +86,11 @@ func truncateForSummary(s string, maxRunes int) string {
 
 const (
 	taskAnalyticsContextCacheMax = 4096
+	// NEX-3900 limits the router's task starts across comment, direct, and
+	// autopilot triggers. ClaimTask is the shared admission point for all of
+	// those queue sources.
+	nexaiRouterAgentID              = "cf2283dd-84af-418a-b1a1-6d7ea5a28b4b"
+	maxNexaiRouterTaskStartsPerHour = 5
 	// claimResponseRecoveryWindow must exceed daemon client.Timeout for
 	// /tasks/claim (30s) plus /tasks/{id}/start (30s) plus scheduling slack.
 	// Longer pre-start work is protected by prepareLeaseDuration instead of
@@ -93,6 +98,18 @@ const (
 	claimResponseRecoveryWindow = 90 * time.Second
 	prepareLeaseDuration        = 45 * time.Second
 )
+
+func routerStartBudgetReached(agentID string, recentStarts int64) bool {
+	return isNexaiRouter(agentID) && recentStarts >= maxNexaiRouterTaskStartsPerHour
+}
+
+func isNexaiRouter(agentID string) bool {
+	configuredID := os.Getenv("MULTICA_NEXAI_ROUTER_AGENT_ID")
+	if configuredID == "" {
+		configuredID = nexaiRouterAgentID
+	}
+	return agentID == configuredID
+}
 
 // runningLeaseDuration is the execution-phase task lease TTL (NEX-1032): how
 // long a 'running' task may go without a heartbeat before FailStaleTasks may
@@ -1047,11 +1064,13 @@ func (s *TaskService) ClaimTask(ctx context.Context, agentID pgtype.UUID) (*db.A
 	}
 
 	t0 = time.Now()
-	task, err := s.Queries.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
-		AgentID:          agentID,
-		PrepareLeaseSecs: prepareLeaseDuration.Seconds(),
-	})
+	task, rateLimited, err := s.claimAgentTask(ctx, agentID)
 	claimAgentMs = time.Since(t0).Milliseconds()
+	if rateLimited {
+		slog.Info("task claim deferred by router hourly budget", "agent_id", util.UUIDToString(agentID), "limit", maxNexaiRouterTaskStartsPerHour)
+		outcome = "router_hourly_budget"
+		return nil, nil
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			slog.Debug("task claim: no tasks available", "agent_id", util.UUIDToString(agentID))
@@ -1060,6 +1079,10 @@ func (s *TaskService) ClaimTask(ctx context.Context, agentID pgtype.UUID) (*db.A
 		}
 		outcome = "error_claim"
 		return nil, fmt.Errorf("claim task: %w", err)
+	}
+	if task == nil {
+		outcome = "no_tasks"
+		return nil, nil
 	}
 
 	if err := s.validateAgentModelRuntime(ctx, agent); err != nil {
@@ -1082,7 +1105,7 @@ func (s *TaskService) ClaimTask(ctx context.Context, agentID pgtype.UUID) (*db.A
 	}
 
 	slog.Info("task claimed", "task_id", util.UUIDToString(task.ID), "agent_id", util.UUIDToString(agentID))
-	s.captureTaskDispatched(ctx, task)
+	s.captureTaskDispatched(ctx, *task)
 
 	// Refresh agent status from active tasks. This avoids a stale unconditional
 	// working write racing after a just-cancelled claim.
@@ -1094,11 +1117,62 @@ func (s *TaskService) ClaimTask(ctx context.Context, agentID pgtype.UUID) (*db.A
 	// re-query issue/chat_session/autopilot_run, so it can also be a real
 	// contributor to claim latency.
 	t0 = time.Now()
-	s.broadcastTaskDispatch(ctx, task)
+	s.broadcastTaskDispatch(ctx, *task)
 	dispatchMs = time.Since(t0).Milliseconds()
 
 	outcome = "claimed"
-	return &task, nil
+	return task, nil
+}
+
+// claimAgentTask applies the NEX-3900 cap at the common claim boundary, so
+// comment, direct, assignment, and autopilot-created tasks share one budget.
+// For the router, the budget read and claim run under a per-agent advisory
+// transaction lock; a newly dispatched task reserves a slot until it starts.
+func (s *TaskService) claimAgentTask(ctx context.Context, agentID pgtype.UUID) (*db.AgentTaskQueue, bool, error) {
+	params := db.ClaimAgentTaskParams{
+		AgentID:          agentID,
+		PrepareLeaseSecs: prepareLeaseDuration.Seconds(),
+	}
+	if !isNexaiRouter(util.UUIDToString(agentID)) {
+		task, err := s.Queries.ClaimAgentTask(ctx, params)
+		if err != nil {
+			return nil, false, err
+		}
+		return &task, false, nil
+	}
+	if s.TxStarter == nil {
+		return nil, false, fmt.Errorf("router task-start budget requires a transaction")
+	}
+
+	var claimed *db.AgentTaskQueue
+	rateLimited := false
+	err := s.runInTx(ctx, func(q *db.Queries) error {
+		if err := q.LockAgentTaskStartBudget(ctx, util.UUIDToString(agentID)); err != nil {
+			return fmt.Errorf("lock router task-start budget: %w", err)
+		}
+		cutoff := time.Now().UTC().Add(-time.Hour)
+		used, err := q.CountRecentAgentTaskStarts(ctx, db.CountRecentAgentTaskStartsParams{
+			AgentID: agentID,
+			Cutoff:  pgtype.Timestamptz{Time: cutoff, Valid: true},
+		})
+		if err != nil {
+			return fmt.Errorf("count router task starts: %w", err)
+		}
+		if routerStartBudgetReached(util.UUIDToString(agentID), used) {
+			rateLimited = true
+			return nil
+		}
+		task, err := q.ClaimAgentTask(ctx, params)
+		if err != nil {
+			return err
+		}
+		claimed = &task
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return claimed, rateLimited, nil
 }
 
 // ClaimTaskForRuntime claims the next runnable task for a runtime while
