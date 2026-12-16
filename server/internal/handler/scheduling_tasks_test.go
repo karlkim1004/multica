@@ -43,6 +43,9 @@ func TestListSchedulingTasksScopesHistoryAndKeepsAuthEvidence(t *testing.T) {
 	success := insert("completed", nil, &now, nil)
 	failure := insert("failed", nil, &after, "authentication_failed")
 	oldFailure := insert("failed", nil, &before, "authentication_failed")
+	if _, err := testPool.Exec(ctx, "UPDATE agent_task_queue SET created_at = $2 WHERE id = $1", failure, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 
 	read := func(includeAuth bool, recentAgentID string) map[string]schedulingTask {
 		t.Helper()
@@ -86,8 +89,8 @@ func TestListSchedulingTasksScopesHistoryAndKeepsAuthEvidence(t *testing.T) {
 	if len(tasks) != 2 || tasks[active].ID != active || tasks[receipt].ID != receipt {
 		t.Errorf("active and issue-only snapshot returned %+v", tasks)
 	}
-	recent := []string{success, oldFailure}
-	for range 3 {
+	recent := []string{success, oldFailure, insert("cancelled", nil, &before, nil)}
+	for range 2 {
 		recent = append(recent, insert("completed", nil, &before, nil))
 	}
 	for _, id := range recent {
@@ -99,14 +102,16 @@ func TestListSchedulingTasksScopesHistoryAndKeepsAuthEvidence(t *testing.T) {
 	if _, err := testPool.Exec(ctx, "UPDATE agent_task_queue SET started_at = $2 WHERE id = $1", expired, now.Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
+	unstarted := insert("cancelled", nil, &before, nil)
+	queued := insert("queued", nil, nil, nil)
 	tasks = read(false, agentID)
-	for _, id := range recent {
+	for _, id := range append(recent, unstarted, queued) {
 		if _, ok := tasks[id]; !ok {
 			t.Errorf("missing recent task %s", id)
 		}
 	}
-	if len(tasks) != 2+len(recent) {
-		t.Errorf("recent snapshot returned %d tasks, want %d", len(tasks), 2+len(recent))
+	if len(tasks) != 4+len(recent) {
+		t.Errorf("recent snapshot returned %d tasks, want %d", len(tasks), 4+len(recent))
 	}
 }
 

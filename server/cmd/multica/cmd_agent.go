@@ -147,7 +147,7 @@ func init() {
 	agentCmd.AddCommand(agentSchedulingTasksCmd)
 	agentSchedulingTasksCmd.Flags().StringArray("issue-id", nil, "Include task history for this issue UUID (repeatable)")
 	agentSchedulingTasksCmd.Flags().Bool("include-auth", false, "Include task evidence for provider authentication checks")
-	agentSchedulingTasksCmd.Flags().String("recent-agent", "", "Include tasks started in the last hour for this agent UUID")
+	agentSchedulingTasksCmd.Flags().String("recent-agent", "", "Include tasks started or, if unstarted, created in the last hour for this agent UUID")
 	agentSchedulingTasksCmd.Flags().String("output", "json", "Output format: json")
 	agentCmd.AddCommand(agentAvatarCmd)
 	agentCmd.AddCommand(agentSkillsCmd)

@@ -27,7 +27,7 @@ WITH latest_success AS (
     UNION
     SELECT id FROM agent_task_queue
     WHERE agent_id = $4::uuid AND agent_id = ANY($1::uuid[])
-      AND started_at >= now() - interval '1 hour'
+      AND COALESCE(started_at, created_at) >= now() - interval '1 hour'
     UNION
     SELECT id FROM latest_success
     UNION
