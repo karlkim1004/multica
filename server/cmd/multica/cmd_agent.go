@@ -129,6 +129,13 @@ var agentSkillsAddCmd = &cobra.Command{
 	RunE:  runAgentSkillsAdd,
 }
 
+var agentSchedulingTasksCmd = &cobra.Command{
+	Use:   "scheduling-tasks",
+	Short: "Read the workspace task snapshot for scheduling",
+	Args:  cobra.NoArgs,
+	RunE:  runAgentSchedulingTasks,
+}
+
 func init() {
 	agentCmd.AddCommand(agentListCmd)
 	agentCmd.AddCommand(agentGetCmd)
@@ -137,6 +144,11 @@ func init() {
 	agentCmd.AddCommand(agentArchiveCmd)
 	agentCmd.AddCommand(agentRestoreCmd)
 	agentCmd.AddCommand(agentTasksCmd)
+	agentCmd.AddCommand(agentSchedulingTasksCmd)
+	agentSchedulingTasksCmd.Flags().StringArray("issue-id", nil, "Include task history for this issue UUID (repeatable)")
+	agentSchedulingTasksCmd.Flags().Bool("include-auth", false, "Include task evidence for provider authentication checks")
+	agentSchedulingTasksCmd.Flags().String("recent-agent", "", "Include tasks started or, if unstarted, created in the last hour for this agent UUID")
+	agentSchedulingTasksCmd.Flags().String("output", "json", "Output format: json")
 	agentCmd.AddCommand(agentAvatarCmd)
 	agentCmd.AddCommand(agentSkillsCmd)
 	agentCmd.AddCommand(agentEnvCmd)
@@ -643,6 +655,32 @@ func runAgentRestore(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Agent restored: %s (%s)\n", strVal(result, "name"), strVal(result, "id"))
 	return nil
+}
+
+func runAgentSchedulingTasks(cmd *cobra.Command, _ []string) error {
+	output, _ := cmd.Flags().GetString("output")
+	if output != "json" {
+		return fmt.Errorf("scheduling-tasks requires JSON output")
+	}
+	client, err := newAPIClient(cmd)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := cli.APIContext(context.Background())
+	defer cancel()
+
+	issueIDs, _ := cmd.Flags().GetStringArray("issue-id")
+	includeAuth, _ := cmd.Flags().GetBool("include-auth")
+	recentAgentID, _ := cmd.Flags().GetString("recent-agent")
+	body := map[string]any{"issue_ids": issueIDs, "include_auth": includeAuth}
+	if recentAgentID != "" {
+		body["recent_agent_id"] = recentAgentID
+	}
+	var snapshot json.RawMessage
+	if err := client.PostJSON(ctx, "/api/scheduling-tasks", body, &snapshot); err != nil {
+		return fmt.Errorf("read scheduling tasks: %w", err)
+	}
+	return cli.PrintJSON(os.Stdout, snapshot)
 }
 
 func runAgentTasks(cmd *cobra.Command, args []string) error {
