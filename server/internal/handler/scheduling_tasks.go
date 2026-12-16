@@ -25,6 +25,10 @@ WITH latest_success AS (
     SELECT id FROM agent_task_queue
     WHERE agent_id = ANY($1::uuid[]) AND issue_id = ANY($2::uuid[])
     UNION
+    SELECT id FROM agent_task_queue
+    WHERE agent_id = $4::uuid AND agent_id = ANY($1::uuid[])
+      AND started_at >= now() - interval '1 hour'
+    UNION
     SELECT id FROM latest_success
     UNION
     SELECT q.id FROM agent_task_queue q
@@ -59,8 +63,9 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		IssueIDs    []string `json:"issue_ids"`
-		IncludeAuth bool     `json:"include_auth"`
+		IssueIDs      []string `json:"issue_ids"`
+		IncludeAuth   bool     `json:"include_auth"`
+		RecentAgentID string   `json:"recent_agent_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid scheduling task request")
@@ -73,6 +78,15 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		issueIDs = append(issueIDs, value)
+	}
+
+	var recentAgentID pgtype.UUID
+	if request.RecentAgentID != "" {
+		value, ok := parseUUIDOrBadRequest(w, request.RecentAgentID, "recent_agent_id")
+		if !ok {
+			return
+		}
+		recentAgentID = value
 	}
 
 	actorType, actorID := h.resolveActor(r, requestUserID(r), workspaceID)
@@ -88,7 +102,7 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 		visibleIDs = append(visibleIDs, id)
 	}
 
-	rows, err := h.DB.Query(r.Context(), schedulingTasksSQL, agentIDs, issueIDs, request.IncludeAuth)
+	rows, err := h.DB.Query(r.Context(), schedulingTasksSQL, agentIDs, issueIDs, request.IncludeAuth, recentAgentID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list scheduling tasks")
 		return

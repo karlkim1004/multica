@@ -44,9 +44,9 @@ func TestListSchedulingTasksScopesHistoryAndKeepsAuthEvidence(t *testing.T) {
 	failure := insert("failed", nil, &after, "authentication_failed")
 	oldFailure := insert("failed", nil, &before, "authentication_failed")
 
-	read := func(includeAuth bool) map[string]schedulingTask {
+	read := func(includeAuth bool, recentAgentID string) map[string]schedulingTask {
 		t.Helper()
-		body := map[string]any{"issue_ids": []string{issueID}, "include_auth": includeAuth}
+		body := map[string]any{"issue_ids": []string{issueID}, "include_auth": includeAuth, "recent_agent_id": recentAgentID}
 		w := httptest.NewRecorder()
 		testHandler.ListSchedulingTasks(w, newRequest(http.MethodPost, "/api/scheduling-tasks", body))
 		if w.Code != http.StatusOK {
@@ -70,7 +70,7 @@ func TestListSchedulingTasksScopesHistoryAndKeepsAuthEvidence(t *testing.T) {
 		}
 		return found
 	}
-	tasks := read(true)
+	tasks := read(true, "")
 	for _, id := range []string{active, receipt, success, failure} {
 		if _, ok := tasks[id]; !ok {
 			t.Errorf("missing scheduling task %s", id)
@@ -82,15 +82,41 @@ func TestListSchedulingTasksScopesHistoryAndKeepsAuthEvidence(t *testing.T) {
 	if reason := tasks[failure].FailureReason; reason == nil || *reason != "authentication_failed" {
 		t.Errorf("missing authentication evidence: %v", reason)
 	}
-	tasks = read(false)
+	tasks = read(false, "")
 	if len(tasks) != 2 || tasks[active].ID != active || tasks[receipt].ID != receipt {
 		t.Errorf("active and issue-only snapshot returned %+v", tasks)
+	}
+	recent := []string{success, oldFailure}
+	for range 3 {
+		recent = append(recent, insert("completed", nil, &before, nil))
+	}
+	for _, id := range recent {
+		if _, err := testPool.Exec(ctx, "UPDATE agent_task_queue SET started_at = $2 WHERE id = $1", id, before); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expired := insert("cancelled", nil, &before, nil)
+	if _, err := testPool.Exec(ctx, "UPDATE agent_task_queue SET started_at = $2 WHERE id = $1", expired, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	tasks = read(false, agentID)
+	for _, id := range recent {
+		if _, ok := tasks[id]; !ok {
+			t.Errorf("missing recent task %s", id)
+		}
+	}
+	if len(tasks) != 2+len(recent) {
+		t.Errorf("recent snapshot returned %d tasks, want %d", len(tasks), 2+len(recent))
 	}
 }
 
 func TestListSchedulingTasksOmitsPrivateAgentForPlainMember(t *testing.T) {
 	agentID, ownerID, memberID := privateAgentTestFixture(t)
 	taskID := createHandlerTestTaskForAgent(t, agentID)
+	if _, err := testPool.Exec(context.Background(),
+		"UPDATE agent_task_queue SET status = 'completed', started_at = now() WHERE id = $1", taskID); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name    string
 		userID  string
@@ -101,7 +127,7 @@ func TestListSchedulingTasksOmitsPrivateAgentForPlainMember(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			testHandler.ListSchedulingTasks(w, newRequestAs(tc.userID, http.MethodPost, "/api/scheduling-tasks", map[string]any{}))
+			testHandler.ListSchedulingTasks(w, newRequestAs(tc.userID, http.MethodPost, "/api/scheduling-tasks", map[string]any{"recent_agent_id": agentID}))
 			if w.Code != http.StatusOK {
 				t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 			}
