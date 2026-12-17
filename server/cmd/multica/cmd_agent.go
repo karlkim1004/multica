@@ -148,6 +148,8 @@ func init() {
 	agentSchedulingTasksCmd.Flags().StringArray("issue-id", nil, "Include task history for this issue UUID (repeatable)")
 	agentSchedulingTasksCmd.Flags().Bool("include-auth", false, "Include task evidence for provider authentication checks")
 	agentSchedulingTasksCmd.Flags().String("recent-agent", "", "Include tasks started or, if unstarted, created in the last hour for this agent UUID")
+	agentSchedulingTasksCmd.Flags().StringArray("recent-created-agent", nil, "Include tasks created in the last hour for this agent UUID (repeatable)")
+	agentSchedulingTasksCmd.Flags().StringArray("task-id", nil, "Include this task UUID regardless of status (repeatable)")
 	agentSchedulingTasksCmd.Flags().String("output", "json", "Output format: json")
 	agentCmd.AddCommand(agentAvatarCmd)
 	agentCmd.AddCommand(agentSkillsCmd)
@@ -675,6 +677,12 @@ func runAgentSchedulingTasks(cmd *cobra.Command, _ []string) error {
 	body := map[string]any{"issue_ids": issueIDs, "include_auth": includeAuth}
 	if recentAgentID != "" {
 		body["recent_agent_id"] = recentAgentID
+	}
+	if ids, _ := cmd.Flags().GetStringArray("recent-created-agent"); len(ids) > 0 {
+		body["recent_created_agent_ids"] = ids
+	}
+	if ids, _ := cmd.Flags().GetStringArray("task-id"); len(ids) > 0 {
+		body["task_ids"] = ids
 	}
 	var snapshot json.RawMessage
 	if err := client.PostJSON(ctx, "/api/scheduling-tasks", body, &snapshot); err != nil {

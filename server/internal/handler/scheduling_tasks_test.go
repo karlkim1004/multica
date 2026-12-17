@@ -115,6 +115,70 @@ func TestListSchedulingTasksScopesHistoryAndKeepsAuthEvidence(t *testing.T) {
 	}
 }
 
+func TestListSchedulingTasksCreatedWindowAndChatRecovery(t *testing.T) {
+	ctx := context.Background()
+	first := createHandlerTestAgent(t, "snapshot-created-first", []byte("{}"))
+	second := createHandlerTestAgent(t, "snapshot-created-second", []byte("{}"))
+	var sessionID string
+	if err := testPool.QueryRow(ctx, `
+  INSERT INTO chat_session (workspace_id, agent_id, creator_id)
+  VALUES ($1, $2, $3) RETURNING id
+ `, testWorkspaceID, second, testUserID).Scan(&sessionID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = testPool.Exec(ctx, "DELETE FROM chat_session WHERE id = $1", sessionID) })
+	insert := func(agent, age, status string, session any) string {
+		t.Helper()
+		var id string
+		if err := testPool.QueryRow(ctx, `
+   INSERT INTO agent_task_queue (agent_id, runtime_id, created_at, status, chat_session_id, work_dir)
+   VALUES ($1, $2, now() - $3::interval, $4, $5, '/tmp/test-chat') RETURNING id
+  `, agent, testRuntimeID, age, status, session).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = testPool.Exec(ctx, "DELETE FROM agent_task_queue WHERE id = $1", id) })
+		return id
+	}
+	recentFirst := insert(first, "20 minutes", "completed", nil)
+	recentSecond := insert(second, "20 minutes", "cancelled", nil)
+	expired := insert(first, "2 hours", "completed", nil)
+	running := insert(second, "2 hours", "running", sessionID)
+	terminal := insert(second, "2 hours", "failed", sessionID)
+
+	w := httptest.NewRecorder()
+	testHandler.ListSchedulingTasks(w, newRequest(http.MethodPost, "/api/scheduling-tasks", map[string]any{
+		"recent_created_agent_ids": []string{first, second},
+		"task_ids":                 []string{terminal},
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var response struct {
+		Tasks []schedulingTask `json:"tasks"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]schedulingTask{}
+	for _, task := range response.Tasks {
+		found[task.ID] = task
+	}
+	for _, id := range []string{recentFirst, recentSecond, running, terminal} {
+		if _, ok := found[id]; !ok {
+			t.Errorf("missing task %s", id)
+		}
+	}
+	if _, ok := found[expired]; ok {
+		t.Error("included expired task")
+	}
+	if task := found[running]; task.Kind != "chat" || task.ChatSessionID != sessionID || task.WorkDir != "/tmp/test-chat" {
+		t.Errorf("wrong running chat fields: %+v", task)
+	}
+	if task := found[terminal]; task.Status != "failed" || task.WorkDir != "" {
+		t.Errorf("wrong terminal chat fields: %+v", task)
+	}
+}
+
 func TestListSchedulingTasksOmitsPrivateAgentForPlainMember(t *testing.T) {
 	agentID, ownerID, memberID := privateAgentTestFixture(t)
 	taskID := createHandlerTestTaskForAgent(t, agentID)
