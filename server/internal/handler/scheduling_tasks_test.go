@@ -68,6 +68,9 @@ func TestListSchedulingTasksScopesHistoryAndKeepsAuthEvidence(t *testing.T) {
 		found := map[string]schedulingTask{}
 		for _, task := range response.Tasks {
 			if task.AgentID == agentID {
+				if task.Result != nil || task.Attempt != nil {
+					t.Errorf("unselected task %s included result or attempt", task.ID)
+				}
 				found[task.ID] = task
 			}
 		}
@@ -144,11 +147,18 @@ func TestListSchedulingTasksCreatedWindowAndChatRecovery(t *testing.T) {
 	expired := insert(first, "2 hours", "completed", nil)
 	running := insert(second, "2 hours", "running", sessionID)
 	terminal := insert(second, "2 hours", "failed", sessionID)
+	missing := "00000000-0000-0000-0000-000000000001"
+	if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue SET result = '{"output":"selected"}', attempt = 2 WHERE id = $1`, terminal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue SET result = NULL, attempt = 0 WHERE id = $1`, recentFirst); err != nil {
+		t.Fatal(err)
+	}
 
 	w := httptest.NewRecorder()
 	testHandler.ListSchedulingTasks(w, newRequest(http.MethodPost, "/api/scheduling-tasks", map[string]any{
 		"recent_created_agent_ids": []string{first, second},
-		"task_ids":                 []string{terminal},
+		"task_ids":                 []string{terminal, recentFirst, missing},
 	}))
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
@@ -162,6 +172,9 @@ func TestListSchedulingTasksCreatedWindowAndChatRecovery(t *testing.T) {
 	found := map[string]schedulingTask{}
 	for _, task := range response.Tasks {
 		found[task.ID] = task
+		if task.ID != terminal && task.ID != recentFirst && (task.Result != nil || task.Attempt != nil) {
+			t.Errorf("unselected task %s included result or attempt", task.ID)
+		}
 	}
 	for _, id := range []string{recentFirst, recentSecond, running, terminal} {
 		if _, ok := found[id]; !ok {
@@ -170,6 +183,18 @@ func TestListSchedulingTasksCreatedWindowAndChatRecovery(t *testing.T) {
 	}
 	if _, ok := found[expired]; ok {
 		t.Error("included expired task")
+	}
+	if _, ok := found[missing]; ok {
+		t.Error("included nonexistent task")
+	}
+	selected := found[terminal]
+	var result map[string]string
+	if err := json.Unmarshal(selected.Result, &result); err != nil || result["output"] != "selected" || selected.Attempt == nil || *selected.Attempt != 2 {
+		t.Fatalf("selected task result = %s, attempt = %v, decode error = %v", selected.Result, selected.Attempt, err)
+	}
+	t.Logf("POST /api/scheduling-tasks selected fields: result=%s attempt=%d", selected.Result, *selected.Attempt)
+	if task := found[recentFirst]; string(task.Result) != "null" || task.Attempt == nil || *task.Attempt != 0 {
+		t.Errorf("selected task with no result: %+v", task)
 	}
 	if task := found[running]; task.Kind != "chat" || task.ChatSessionID != sessionID || task.WorkDir != "/tmp/test-chat" {
 		t.Errorf("wrong running chat fields: %+v", task)
@@ -183,7 +208,7 @@ func TestListSchedulingTasksOmitsPrivateAgentForPlainMember(t *testing.T) {
 	agentID, ownerID, memberID := privateAgentTestFixture(t)
 	taskID := createHandlerTestTaskForAgent(t, agentID)
 	if _, err := testPool.Exec(context.Background(),
-		"UPDATE agent_task_queue SET status = 'completed', started_at = now() WHERE id = $1", taskID); err != nil {
+		`UPDATE agent_task_queue SET status = 'completed', started_at = now(), result = '"private-result"' WHERE id = $1`, taskID); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -196,15 +221,41 @@ func TestListSchedulingTasksOmitsPrivateAgentForPlainMember(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			testHandler.ListSchedulingTasks(w, newRequestAs(tc.userID, http.MethodPost, "/api/scheduling-tasks", map[string]any{"recent_agent_id": agentID}))
+			testHandler.ListSchedulingTasks(w, newRequestAs(tc.userID, http.MethodPost, "/api/scheduling-tasks", map[string]any{
+				"recent_agent_id": agentID,
+				"task_ids":        []string{taskID},
+			}))
 			if w.Code != http.StatusOK {
 				t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 			}
-			for _, id := range []string{agentID, taskID} {
-				if bytes.Contains(w.Body.Bytes(), []byte(id)) != tc.visible {
-					t.Errorf("unexpected visibility for %s in scheduling snapshot", id)
+			for _, value := range []string{agentID, taskID, "private-result"} {
+				if bytes.Contains(w.Body.Bytes(), []byte(value)) != tc.visible {
+					t.Errorf("unexpected visibility for %s in scheduling snapshot", value)
 				}
 			}
 		})
+	}
+}
+
+func TestListSchedulingTasksOmitsExplicitTaskFromOtherWorkspace(t *testing.T) {
+	ctx := context.Background()
+	otherWorkspaceID := createOtherTestWorkspace(t)
+	agentID := createHandlerTestAgent(t, "other-workspace-scheduling-task", []byte("{}"))
+	if _, err := testPool.Exec(ctx, "UPDATE agent SET workspace_id = $2, visibility = 'workspace' WHERE id = $1", agentID, otherWorkspaceID); err != nil {
+		t.Fatal(err)
+	}
+	taskID := createHandlerTestTaskForAgent(t, agentID)
+	if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue SET result = '"other-workspace-result"' WHERE id = $1`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	testHandler.ListSchedulingTasks(w, newRequest(http.MethodPost, "/api/scheduling-tasks", map[string]any{"task_ids": []string{taskID}}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	for _, value := range []string{agentID, taskID, "other-workspace-result"} {
+		if bytes.Contains(w.Body.Bytes(), []byte(value)) {
+			t.Errorf("included foreign workspace data: %s", value)
+		}
 	}
 }

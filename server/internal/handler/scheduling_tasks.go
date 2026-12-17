@@ -49,25 +49,29 @@ WITH latest_success AS (
 SELECT q.id, q.agent_id, q.runtime_id, q.issue_id, q.status, q.created_at,
        q.started_at, q.completed_at, q.error, q.failure_reason,
        q.chat_session_id, q.autopilot_run_id, q.trigger_comment_id,
-       CASE WHEN q.status = 'running' THEN q.work_dir END
+       CASE WHEN q.status = 'running' THEN q.work_dir END,
+       CASE WHEN q.id = ANY($6::uuid[]) THEN COALESCE(q.result, 'null'::jsonb) END,
+       CASE WHEN q.id = ANY($6::uuid[]) THEN q.attempt END
 FROM relevant r JOIN agent_task_queue q ON q.id = r.id
 ORDER BY q.created_at DESC, q.id DESC
 `
 
 type schedulingTask struct {
-	Kind          string  `json:"kind"`
-	ChatSessionID string  `json:"chat_session_id,omitempty"`
-	WorkDir       string  `json:"work_dir,omitempty"`
-	ID            string  `json:"id"`
-	AgentID       string  `json:"agent_id"`
-	RuntimeID     string  `json:"runtime_id"`
-	IssueID       string  `json:"issue_id"`
-	Status        string  `json:"status"`
-	CreatedAt     string  `json:"created_at"`
-	StartedAt     *string `json:"started_at"`
-	CompletedAt   *string `json:"completed_at"`
-	Error         *string `json:"error,omitempty"`
-	FailureReason *string `json:"failure_reason,omitempty"`
+	Kind          string          `json:"kind"`
+	ChatSessionID string          `json:"chat_session_id,omitempty"`
+	WorkDir       string          `json:"work_dir,omitempty"`
+	ID            string          `json:"id"`
+	AgentID       string          `json:"agent_id"`
+	RuntimeID     string          `json:"runtime_id"`
+	IssueID       string          `json:"issue_id"`
+	Status        string          `json:"status"`
+	CreatedAt     string          `json:"created_at"`
+	StartedAt     *string         `json:"started_at"`
+	CompletedAt   *string         `json:"completed_at"`
+	Error         *string         `json:"error,omitempty"`
+	FailureReason *string         `json:"failure_reason,omitempty"`
+	Result        json.RawMessage `json:"result,omitempty"`
+	Attempt       *int32          `json:"attempt,omitempty"`
 }
 
 func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
@@ -143,13 +147,16 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	tasks := make([]schedulingTask, 0)
 	for rows.Next() {
+		var result json.RawMessage
+		var attempt *int32
 		var id, agentID, runtimeID, issueID pgtype.UUID
 		var created, started, completed pgtype.Timestamptz
 		var taskError, failureReason, workDir pgtype.Text
 		var chatSessionID, autopilotRunID, triggerCommentID pgtype.UUID
 		var status string
 		if err := rows.Scan(&id, &agentID, &runtimeID, &issueID, &status, &created,
-			&started, &completed, &taskError, &failureReason, &chatSessionID, &autopilotRunID, &triggerCommentID, &workDir); err != nil {
+			&started, &completed, &taskError, &failureReason, &chatSessionID, &autopilotRunID, &triggerCommentID, &workDir,
+			&result, &attempt); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to read scheduling tasks")
 			return
 		}
@@ -163,6 +170,7 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 			Status: status, CreatedAt: timestampToString(created),
 			StartedAt: timestampToPtr(started), CompletedAt: timestampToPtr(completed),
 			Error: textToPtr(taskError), FailureReason: textToPtr(failureReason),
+			Result: result, Attempt: attempt,
 		})
 	}
 	if rows.Err() != nil {
