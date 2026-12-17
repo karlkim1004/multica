@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -29,6 +31,13 @@ WITH latest_success AS (
     WHERE agent_id = $4::uuid AND agent_id = ANY($1::uuid[])
       AND COALESCE(started_at, created_at) >= now() - interval '1 hour'
     UNION
+    SELECT id FROM agent_task_queue
+    WHERE agent_id = ANY($1::uuid[]) AND agent_id = ANY($5::uuid[])
+      AND created_at >= now() - interval '1 hour'
+    UNION
+    SELECT id FROM agent_task_queue
+    WHERE agent_id = ANY($1::uuid[]) AND id = ANY($6::uuid[])
+    UNION
     SELECT id FROM latest_success
     UNION
     SELECT q.id FROM agent_task_queue q
@@ -38,12 +47,17 @@ WITH latest_success AS (
       AND (s.completed_at IS NULL OR q.completed_at > s.completed_at)
 )
 SELECT q.id, q.agent_id, q.runtime_id, q.issue_id, q.status, q.created_at,
-       q.started_at, q.completed_at, q.error, q.failure_reason
+       q.started_at, q.completed_at, q.error, q.failure_reason,
+       q.chat_session_id, q.autopilot_run_id, q.trigger_comment_id,
+       CASE WHEN q.status = 'running' THEN q.work_dir END
 FROM relevant r JOIN agent_task_queue q ON q.id = r.id
 ORDER BY q.created_at DESC, q.id DESC
 `
 
 type schedulingTask struct {
+	Kind          string  `json:"kind"`
+	ChatSessionID string  `json:"chat_session_id,omitempty"`
+	WorkDir       string  `json:"work_dir,omitempty"`
 	ID            string  `json:"id"`
 	AgentID       string  `json:"agent_id"`
 	RuntimeID     string  `json:"runtime_id"`
@@ -63,9 +77,11 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		IssueIDs      []string `json:"issue_ids"`
-		IncludeAuth   bool     `json:"include_auth"`
-		RecentAgentID string   `json:"recent_agent_id"`
+		IssueIDs              []string `json:"issue_ids"`
+		IncludeAuth           bool     `json:"include_auth"`
+		RecentCreatedAgentIDs []string `json:"recent_created_agent_ids"`
+		TaskIDs               []string `json:"task_ids"`
+		RecentAgentID         string   `json:"recent_agent_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid scheduling task request")
@@ -89,6 +105,23 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 		recentAgentID = value
 	}
 
+	recentCreatedAgentIDs := make([]pgtype.UUID, 0, len(request.RecentCreatedAgentIDs))
+	for _, id := range request.RecentCreatedAgentIDs {
+		value, ok := parseUUIDOrBadRequest(w, id, "recent_created_agent_id")
+		if !ok {
+			return
+		}
+		recentCreatedAgentIDs = append(recentCreatedAgentIDs, value)
+	}
+	taskIDs := make([]pgtype.UUID, 0, len(request.TaskIDs))
+	for _, id := range request.TaskIDs {
+		value, ok := parseUUIDOrBadRequest(w, id, "task_id")
+		if !ok {
+			return
+		}
+		taskIDs = append(taskIDs, value)
+	}
+
 	actorType, actorID := h.resolveActor(r, requestUserID(r), workspaceID)
 	allowed, ok := h.accessibleAgentIDs(r.Context(), workspaceID, actorType, actorID, member.Role)
 	if !ok {
@@ -102,7 +135,7 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 		visibleIDs = append(visibleIDs, id)
 	}
 
-	rows, err := h.DB.Query(r.Context(), schedulingTasksSQL, agentIDs, issueIDs, request.IncludeAuth, recentAgentID)
+	rows, err := h.DB.Query(r.Context(), schedulingTasksSQL, agentIDs, issueIDs, request.IncludeAuth, recentAgentID, recentCreatedAgentIDs, taskIDs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list scheduling tasks")
 		return
@@ -112,16 +145,21 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id, agentID, runtimeID, issueID pgtype.UUID
 		var created, started, completed pgtype.Timestamptz
-		var taskError, failureReason pgtype.Text
+		var taskError, failureReason, workDir pgtype.Text
+		var chatSessionID, autopilotRunID, triggerCommentID pgtype.UUID
 		var status string
 		if err := rows.Scan(&id, &agentID, &runtimeID, &issueID, &status, &created,
-			&started, &completed, &taskError, &failureReason); err != nil {
+			&started, &completed, &taskError, &failureReason, &chatSessionID, &autopilotRunID, &triggerCommentID, &workDir); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to read scheduling tasks")
 			return
 		}
 		tasks = append(tasks, schedulingTask{
 			ID: uuidToString(id), AgentID: uuidToString(agentID),
 			RuntimeID: uuidToString(runtimeID), IssueID: uuidToString(issueID),
+			Kind: computeTaskKind(db.AgentTaskQueue{
+				IssueID: issueID, ChatSessionID: chatSessionID, AutopilotRunID: autopilotRunID, TriggerCommentID: triggerCommentID,
+			}),
+			ChatSessionID: uuidToString(chatSessionID), WorkDir: workDir.String,
 			Status: status, CreatedAt: timestampToString(created),
 			StartedAt: timestampToPtr(started), CompletedAt: timestampToPtr(completed),
 			Error: textToPtr(taskError), FailureReason: textToPtr(failureReason),
