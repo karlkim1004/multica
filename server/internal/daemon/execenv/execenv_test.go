@@ -2976,6 +2976,20 @@ func TestPrepareCodexSeedsUserSkills(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(env.CodexHome, "skills", ".DS_Store")); !os.IsNotExist(err) {
 		t.Errorf("ignored dotfile leaked into codex-home/skills: err=%v", err)
 	}
+
+	// A task can edit its seeded skill and clean up its home without changing
+	// the shared source.
+	sharedSkill := filepath.Join(userSkills, "summarize", "SKILL.md")
+	taskSkill := filepath.Join(env.CodexHome, "skills", "summarize", "SKILL.md")
+	if err := os.WriteFile(taskSkill, []byte("task edit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.Cleanup(true); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(sharedSkill); err != nil || string(data) != "summarize" {
+		t.Fatalf("shared skill after task write and cleanup = %q, err=%v", data, err)
+	}
 }
 
 // TestPrepareCodexWorkspaceSkillBeatsUserSkillOnConflict checks that when a
