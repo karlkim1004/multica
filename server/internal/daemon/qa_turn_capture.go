@@ -103,8 +103,8 @@ func matchQACompletion(receipt QATurnReceipt, result, baseline QACompletedTask) 
 		result.QATurnKey == receipt.QATurnKey && baseline.QATurnKey == receipt.QATurnKey
 }
 
-// VerifyQACompletion verifies a stored capture against two official task
-// records supplied by the caller through a read-only lookup.
+// VerifyQACompletion compares caller-supplied identities only. It cannot
+// authenticate a lookup or prove submission to the baseline receiver.
 func VerifyQACompletion(capture, result, baseline io.Reader) error {
 	var record qaTurnRecord
 	var officialResult, officialBaseline QACompletedTask
@@ -129,6 +129,24 @@ type qaTurnRecord struct {
 	Text string
 }
 
+// Validate checks permissions before the QA daemon starts polling.
+// Commit rechecks the opened directory to catch subsequent changes.
+func (sink QAFileTurnSink) Validate() error {
+	if !filepath.IsAbs(string(sink)) {
+		return errors.New("QA sink must be absolute")
+	}
+	info, err := os.Lstat(string(sink))
+	if err != nil || !info.IsDir() {
+		return errors.New("invalid QA sink directory")
+	}
+	dir, err := os.Open(string(sink))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return checkQASink(dir, os.Geteuid())
+}
+
 func (sink QAFileTurnSink) Commit(ctx context.Context, key QATurnKey, text string) (QATurnReceipt, error) {
 	var empty QATurnReceipt
 	if !key.valid() || !utf8.ValidString(text) || !filepath.IsAbs(string(sink)) {
@@ -136,6 +154,10 @@ func (sink QAFileTurnSink) Commit(ctx context.Context, key QATurnKey, text strin
 	}
 	if err := ctx.Err(); err != nil {
 		return empty, err
+	}
+	original, err := os.Lstat(string(sink))
+	if err != nil || !original.IsDir() {
+		return empty, errors.New("invalid QA sink directory")
 	}
 	root, err := os.OpenRoot(string(sink))
 	if err != nil {
@@ -151,10 +173,13 @@ func (sink QAFileTurnSink) Commit(ctx context.Context, key QATurnKey, text strin
 	if err != nil {
 		return empty, err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0o700 {
-		return empty, errors.New("QA sink requires a private mode 0700 directory")
+	if !os.SameFile(original, info) {
+		return empty, errors.New("QA sink directory changed")
 	}
 
+	if err := checkQASink(dir, os.Geteuid()); err != nil {
+		return empty, err
+	}
 	record := qaTurnRecord{
 		QATurnReceipt: QATurnReceipt{
 			QATurnKey: key, SHA256: sha256.Sum256([]byte(text)), StoredAtUTC: time.Now().UTC(),

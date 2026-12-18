@@ -21,6 +21,9 @@ import (
 const qaTaskID = "018de82d-3efb-7d49-a0f2-5eb023ae35b2"
 
 func TestQAFileTurnSink(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux POSIX ACL verification required")
+	}
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)

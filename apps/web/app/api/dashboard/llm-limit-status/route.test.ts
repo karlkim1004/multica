@@ -9,6 +9,7 @@ afterEach(async () => {
 	delete process.env.NEXAI_CLAUDE_RUNTIME_SNAPSHOT_PATH;
 	delete process.env.NEXAI_TOKEN_SNAPSHOT_PATH;
 	delete process.env.NEXAI_CODEX_STATUS_SNAPSHOT_PATH;
+	delete process.env.NEXAI_GEMINI_QUOTA_SNAPSHOT_PATH;
 	if (snapshotDir) {
 		await rm(snapshotDir, { recursive: true, force: true });
 		snapshotDir = undefined;
@@ -167,4 +168,51 @@ it("keeps a known future reset from the same Claude observation when quota fresh
   await writeFile(process.env.NEXAI_TOKEN_SNAPSHOT_PATH,JSON.stringify({timestamp:new Date(Date.now()-31*60000).toISOString(),five_hour_utilization:19,seven_day_utilization:83,seven_day_resets_at:reset}));
   const {GET}=await import("./route");
   expect(await (await GET()).json()).toMatchObject({claude_status:"stale",seven_day_pct:null,seven_day_resets_at:reset});
+});
+
+describe("Gemini (Antigravity) quota snapshot", () => {
+	function setPaths(dir: string) {
+		process.env.NEXAI_TOKEN_SNAPSHOT_PATH = path.join(dir, "missing-token.json");
+		process.env.NEXAI_CODEX_STATUS_SNAPSHOT_PATH = path.join(dir, "missing-codex.json");
+		process.env.NEXAI_CLAUDE_RUNTIME_SNAPSHOT_PATH = path.join(dir, "missing-runtime.json");
+		process.env.NEXAI_GEMINI_QUOTA_SNAPSHOT_PATH = path.join(dir, "gemini.json");
+		return process.env.NEXAI_GEMINI_QUOTA_SNAPSHOT_PATH;
+	}
+
+	it("returns fresh Gemini usage and reset times", async () => {
+		snapshotDir = await mkdtemp(path.join(tmpdir(), "llm-limit-status-"));
+		const geminiPath = setPaths(snapshotDir);
+		await writeFile(geminiPath, JSON.stringify({
+			recorded_at: new Date().toISOString(),
+			invalid: false,
+			five_hour_left_pct: 98.8,
+			seven_day_left_pct: 89,
+			five_hour_used_pct: 1.2,
+			seven_day_used_pct: 11,
+			five_hour_reset_at: "2026-12-09T17:49:15Z",
+			seven_day_reset_at: "2026-12-16T12:49:15Z",
+		}));
+		const { GET } = await import("./route");
+		expect(await (await GET()).json()).toMatchObject({
+			gemini_status: "available",
+			gemini_five_hour_pct: 1.2,
+			gemini_seven_day_pct: 11,
+			gemini_five_resets_at: "2026-12-09T17:49:15.000Z",
+			gemini_seven_resets_at: "2026-12-16T12:49:15.000Z",
+		});
+	});
+
+	it.each([
+		{ invalid: true, recorded_at: new Date().toISOString(), five_hour_used_pct: 0, seven_day_used_pct: 0 },
+		{ recorded_at: new Date(Date.now() - 31 * 60_000).toISOString(), five_hour_used_pct: 0, seven_day_used_pct: 0 },
+		{ recorded_at: new Date().toISOString() },
+	])("never reports invalid, stale, or empty Gemini data as available: %j", async (snap) => {
+		snapshotDir = await mkdtemp(path.join(tmpdir(), "llm-limit-status-"));
+		await writeFile(setPaths(snapshotDir), JSON.stringify(snap));
+		const { GET } = await import("./route");
+		const data = await (await GET()).json();
+		expect(data.gemini_status).not.toBe("available");
+		expect(data.gemini_five_hour_pct).toBeNull();
+		expect(data.gemini_seven_day_pct).toBeNull();
+	});
 });

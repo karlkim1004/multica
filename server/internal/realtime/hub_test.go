@@ -215,6 +215,33 @@ func totalClients(hub *Hub) int {
 	return len(hub.clients)
 }
 
+// Personal inbox routing is independent of workspace read permission.
+func TestHub_PersonalInboxRecipient(t *testing.T) {
+	hub := NewHub()
+	recipient := &Client{userID: "fixture-recipient", workspaceID: testWorkspaceID, send: make(chan []byte, 1),
+		canReceiveWorkspaceEvents: func(context.Context, string, string) bool { return false }}
+	peer := &Client{userID: "fixture-peer", workspaceID: testWorkspaceID, send: make(chan []byte, 1)}
+	for _, client := range []*Client{recipient, peer} {
+		hub.clients[client] = true
+		hub.subscribe(client, ScopeUser, client.userID)
+	}
+	message := []byte(`{"type":"inbox:new","payload":{"item":{"id":"fixture-notice","recipient_id":"fixture-recipient"}}}`)
+	hub.SendToUser(recipient.userID, message)
+	select {
+	case got := <-recipient.send:
+		if !bytes.Equal(got, message) {
+			t.Fatal("recipient did not receive canonical inbox frame")
+		}
+	default:
+		t.Fatal("personal inbox frame missing for intended recipient")
+	}
+	select {
+	case <-peer.send:
+		t.Fatal("personal inbox frame delivered to unrelated recipient")
+	default:
+	}
+}
+
 func TestHub_ClientRegistration(t *testing.T) {
 	hub, server := newTestHub(t)
 	defer server.Close()

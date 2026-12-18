@@ -24,14 +24,14 @@ func configureQATurnCapture(cfg *daemon.Config) error {
 	if !filepath.IsAbs(dir) || !canonicalQAID(ws) || !canonicalQAID(runtime) {
 		return errors.New("QA capture requires an absolute sink path and canonical workspace/runtime IDs")
 	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
-		return errors.New("QA capture requires an existing private mode 0700 sink directory")
+	sink := daemon.QAFileTurnSink(dir)
+	if err := sink.Validate(); err != nil {
+		return err
 	}
 	cfg.AutoUpdateEnabled = false
 	cfg.QATurnCapture = &daemon.QATurnCaptureConfig{
 		WorkspaceID: ws, RuntimeID: runtime, Timeout: 5 * time.Second,
-		Sink: daemon.QAFileTurnSink(dir),
+		Sink: sink,
 	}
 	return nil
 }
@@ -44,7 +44,7 @@ func canonicalQAID(s string) bool {
 func init() {
 	daemonCmd.AddCommand(&cobra.Command{
 		Use:    "qa-verify-capture <capture.json> <official-result.json> <official-baseline.json>",
-		Short:  "Verify a QA capture against read-only official task records",
+		Short:  "Compare supplied QA records by ID and attempt only (no submission or provenance check)",
 		Hidden: true,
 		Args:   cobra.ExactArgs(3),
 		RunE: func(cmd *cobra.Command, args []string) error {
