@@ -380,6 +380,29 @@ WHERE id = (
 )
 RETURNING *;
 
+-- name: LockAgentTaskStartBudget :exec
+-- Serialize claims for one agent while the hourly-start budget is checked
+-- and a queued task is changed to dispatched. The advisory xact lock is held
+-- through the caller's transaction, so concurrent runtimes cannot reserve
+-- the same last slot.
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0));
+
+-- name: CountRecentAgentTaskStarts :one
+-- Started tasks consume the rolling-hour budget. A recently dispatched task
+-- with no started_at reserves a slot so parallel claimers cannot overshoot
+-- while a runtime is preparing the task.
+SELECT count(*)::bigint
+FROM agent_task_queue
+WHERE agent_id = sqlc.arg(agent_id)
+  AND (
+    started_at >= sqlc.arg(cutoff)
+    OR (
+      started_at IS NULL
+      AND status IN ('dispatched', 'running', 'waiting_local_directory')
+      AND dispatched_at >= sqlc.arg(cutoff)
+    )
+  );
+
 -- name: ReclaimStaleDispatchedTaskForRuntime :one
 -- Re-delivers a task whose previous claim likely succeeded server-side but
 -- whose response never reached the daemon. The task is still in `dispatched`
