@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { cn } from "@multica/ui/lib/utils";
 import { useScrollFade } from "@multica/ui/hooks/use-scroll-fade";
 import { AppLink, useNavigation } from "../navigation";
+import { useAttachmentPreview } from "../editor/attachment-preview-modal";
 import { HelpLauncher } from "./help-launcher";
 import {
   DndContext,
@@ -359,9 +360,10 @@ const SEO_DASHBOARD_WORKSPACE_ID = "4f5aea5a-329e-402f-90a5-152e1fac78ff";
 const SEO_DASHBOARD_ISSUE_ID = "12b59e10-79a3-4df6-8394-cfa5a909a65d";
 const SEO_DASHBOARD_FILENAME = "SEO_GEO_Dashboard.html";
 
-function SeoDashboardMenuItem({ workspaceSlug }: { workspaceSlug: string }) {
-  const { t } = useT("editor");
-  const navigation = useNavigation();
+function SeoDashboardMenuItem() {
+  const { t } = useT("layout");
+  const { t: tEditor } = useT("editor");
+  const preview = useAttachmentPreview();
   const queryClient = useQueryClient();
   const openDashboard = useMutation({
     mutationFn: async () => {
@@ -376,7 +378,7 @@ function SeoDashboardMenuItem({ workspaceSlug }: { workspaceSlug: string }) {
           attachment.content_type?.split(";")[0]?.trim().toLowerCase() === "text/html",
       );
       if (!latest) throw new Error("SEO Dashboard attachment unavailable");
-      return latest.id;
+      return latest;
     },
   });
 
@@ -386,22 +388,15 @@ function SeoDashboardMenuItem({ workspaceSlug }: { workspaceSlug: string }) {
         disabled={openDashboard.isPending}
         aria-busy={openDashboard.isPending}
         onClick={() => openDashboard.mutate(undefined, {
-          onSuccess: (attachmentId) => {
-            const path = paths.workspace(workspaceSlug).attachmentPreview(attachmentId);
-            const href = `${path}?name=${encodeURIComponent(SEO_DASHBOARD_FILENAME)}`;
-            if (navigation.openInNewTab) {
-              navigation.openInNewTab(href, SEO_DASHBOARD_FILENAME, { activate: true });
-            } else {
-              navigation.push(href);
-            }
-          },
-          onError: () => toast.error(t(($) => $.attachment.preview_failed)),
+          onSuccess: (attachment) => preview.open({ kind: "full", attachment }),
+          onError: () => toast.error(tEditor(($) => $.attachment.preview_failed)),
         })}
         className="text-muted-foreground hover:bg-sidebar-accent/70"
       >
         <BarChart3 />
-        <span>SEO Dashboard</span>
+        <span>{t(($) => $.nav.seo_dashboard)}</span>
       </SidebarMenuButton>
+      {preview.modal}
     </SidebarMenuItem>
   );
 }
@@ -726,7 +721,7 @@ export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }
                   );
                 })}
                 {workspace?.id === SEO_DASHBOARD_WORKSPACE_ID && (
-                  <SeoDashboardMenuItem key={workspace.slug} workspaceSlug={workspace.slug} />
+                  <SeoDashboardMenuItem key={workspace.slug} />
                 )}
               </SidebarMenu>
             </SidebarGroupContent>

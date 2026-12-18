@@ -4,13 +4,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@multica/core/api";
 import { AppSidebar } from "./app-sidebar";
 
-const { detail, deletePin, fetchQuery, navPush, pins, workspace } = vi.hoisted(() => ({
+const { detail, deletePin, fetchQuery, navPush, openPreview, pins, workspace } = vi.hoisted(() => ({
   detail: { current: { isPending: false, isError: false, data: null as unknown, error: null as unknown } },
   deletePin: vi.fn(),
   fetchQuery: vi.fn(),
   // Shared across tests so the mocked AppLink below can report clicks the
   // same way the real one calls useNavigation().push(href) on click.
   navPush: vi.fn(),
+  openPreview: vi.fn(),
   pins: {
     current: [
       {
@@ -95,6 +96,9 @@ vi.mock("@multica/ui/components/ui/tooltip", () => ({
   Tooltip: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   TooltipContent: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   TooltipTrigger: ({ children }: { children: React.ReactNode }) => <button type="button">{children}</button>,
+}));
+vi.mock("../editor/attachment-preview-modal", () => ({
+  useAttachmentPreview: () => ({ open: openPreview, modal: null }),
 }));
 vi.mock("./help-launcher", () => ({ HelpLauncher: () => null }));
 vi.mock("../auth", () => ({ useLogout: () => vi.fn() }));
@@ -299,7 +303,7 @@ describe("Office nav item", () => {
 describe("SEO Dashboard menu item", () => {
   it("is visible only in the configured workspace and opens the latest dashboard on each click", async () => {
     workspace.current = { id: "ws-1", name: "NexAI", slug: "nexai", avatar_url: null };
-    navPush.mockClear();
+    openPreview.mockClear();
     fetchQuery.mockReset();
     const { rerender } = render(<AppSidebar />);
     expect(screen.queryByRole("button", { name: "SEO Dashboard" })).not.toBeInTheDocument();
@@ -320,9 +324,9 @@ describe("SEO Dashboard menu item", () => {
     const menu = screen.getByRole("button", { name: "SEO Dashboard" });
 
     fireEvent.click(menu);
-    await waitFor(() => expect(navPush).toHaveBeenLastCalledWith("/nexai/attachments/first/preview?name=SEO_GEO_Dashboard.html"));
+    await waitFor(() => expect(openPreview).toHaveBeenLastCalledWith({ kind: "full", attachment: dashboard("first") }));
     fireEvent.click(menu);
-    await waitFor(() => expect(navPush).toHaveBeenLastCalledWith("/nexai/attachments/latest/preview?name=SEO_GEO_Dashboard.html"));
+    await waitFor(() => expect(openPreview).toHaveBeenLastCalledWith({ kind: "full", attachment: dashboard("latest") }));
     expect(fetchQuery).toHaveBeenCalledTimes(2);
     expect(fetchQuery).toHaveBeenLastCalledWith({
       queryKey: ["attachments", "12b59e10-79a3-4df6-8394-cfa5a909a65d"],
