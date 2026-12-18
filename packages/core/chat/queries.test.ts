@@ -41,6 +41,15 @@ const msg = (seq: number): TaskMessagePayload => ({
 });
 
 describe("taskMessagesOptions", () => {
+  it("keeps live frames received during a timeline backfill", async () => {
+    const qc = createQueryClient();
+    const options = taskMessagesOptions("4a2e8d1c-7f9b-4e2a-9c1d-123456789abc");
+    setApiInstance({ listTaskMessages: async () => [msg(1)] } as unknown as ApiClient);
+    const loading = qc.fetchQuery(options);
+    qc.setQueryData(options.queryKey, [msg(2)]);
+    expect(await loading).toEqual([msg(1), msg(2)]);
+  });
+
   it("fetches task messages for persisted UUID task ids", () => {
     const taskId = "4a2e8d1c-7f9b-4e2a-9c1d-123456789abc";
 
