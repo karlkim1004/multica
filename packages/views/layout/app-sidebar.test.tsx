@@ -3,6 +3,8 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@multica/core/api";
 import { AppSidebar } from "./app-sidebar";
+import editorMessages from "../locales/en/editor.json";
+import layoutMessages from "../locales/en/layout.json";
 
 const { detail, deletePin, fetchQuery, navPush, openPreview, pins, workspace } = vi.hoisted(() => ({
   detail: { current: { isPending: false, isError: false, data: null as unknown, error: null as unknown } },
@@ -97,6 +99,15 @@ vi.mock("@multica/ui/components/ui/tooltip", () => ({
   TooltipContent: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   TooltipTrigger: ({ children }: { children: React.ReactNode }) => <button type="button">{children}</button>,
 }));
+vi.mock("../i18n", () => ({
+  useT: (namespace: keyof typeof messages) => ({
+    t: (select: (resource: (typeof messages)[keyof typeof messages]) => string) =>
+      select(messages[namespace]),
+  }),
+}));
+
+const messages = { editor: editorMessages, layout: layoutMessages };
+
 vi.mock("../editor/attachment-preview-modal", () => ({
   useAttachmentPreview: () => ({ open: openPreview, modal: null }),
 }));
