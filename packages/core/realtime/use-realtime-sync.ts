@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
+import { hashKey, useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import type { WSClient } from "../api/ws-client";
 import type { StoreApi, UseBoundStore } from "zustand";
 import type { AuthState } from "../auth/store";
@@ -858,8 +858,20 @@ export function useRealtimeSync(
 
     const unsubTaskMessage = ws.on("task:message", (p) => {
       const payload = p as TaskMessagePayload;
+      // Workspace fanout includes every task, even on pages with no timeline.
+      // A read-only transcript uses enabled:false, so count observers, not isActive().
+      const key = chatKeys.taskMessages(payload.task_id);
+      const query = qc.getQueryCache().get(hashKey(key));
+      if (!query) return;
+      if (!query.getObserversCount()) {
+        // A late fetch would clear the invalidation with an older snapshot.
+        if (query.state.fetchStatus !== "idle") void query.cancel({ revert: true });
+        // staleTime is infinite. Backfill any missed messages on next open.
+        query.invalidate();
+        return;
+      }
       qc.setQueryData<TaskMessagePayload[]>(
-        chatKeys.taskMessages(payload.task_id),
+        key,
         (old = []) => mergeTaskMessagesBySeq(old, [payload]),
       );
       chatWsLogger.debug("task:message (global)", {
