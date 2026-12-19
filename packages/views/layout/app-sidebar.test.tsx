@@ -200,7 +200,7 @@ vi.mock("@multica/core/api", async (importOriginal) => {
     },
   };
 });
-vi.mock("@multica/core/inbox/queries", () => ({ deduplicateInboxItems: (items: unknown[]) => items, inboxKeys: { list: () => ["inbox"] } }));
+vi.mock("@multica/core/inbox/queries", () => ({ useInboxUnreadCount: () => 0 }));
 vi.mock("@multica/core/issues/queries", () => ({
   issueAttachmentsOptions: (id: string) => ({ queryKey: ["attachments", id] }),
   issueDetailOptions: () => ({ queryKey: ["issue"] }),

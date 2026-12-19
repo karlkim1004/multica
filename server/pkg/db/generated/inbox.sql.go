@@ -175,6 +175,29 @@ func (q *Queries) CountUnreadInbox(ctx context.Context, arg CountUnreadInboxPara
 	return count, err
 }
 
+const countUnreadInboxGroups = `-- name: CountUnreadInboxGroups :one
+SELECT count(*) FROM (
+    SELECT DISTINCT ON (COALESCE(issue_id, id)) read
+    FROM inbox_item
+    WHERE workspace_id = $1 AND recipient_type = $2 AND recipient_id = $3 AND archived = false
+    ORDER BY COALESCE(issue_id, id), created_at DESC, id DESC
+) AS latest
+WHERE NOT latest.read
+`
+
+type CountUnreadInboxGroupsParams struct {
+	WorkspaceID   pgtype.UUID `json:"workspace_id"`
+	RecipientType string      `json:"recipient_type"`
+	RecipientID   pgtype.UUID `json:"recipient_id"`
+}
+
+func (q *Queries) CountUnreadInboxGroups(ctx context.Context, arg CountUnreadInboxGroupsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countUnreadInboxGroups, arg.WorkspaceID, arg.RecipientType, arg.RecipientID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createInboxItem = `-- name: CreateInboxItem :one
 INSERT INTO inbox_item (
     workspace_id, recipient_type, recipient_id,
@@ -300,7 +323,7 @@ SELECT i.id, i.workspace_id, i.recipient_type, i.recipient_id, i.type, i.severit
 FROM inbox_item i
 LEFT JOIN issue iss ON iss.id = i.issue_id
 WHERE i.workspace_id = $1 AND i.recipient_type = $2 AND i.recipient_id = $3 AND i.archived = false
-ORDER BY i.created_at DESC
+ORDER BY i.created_at DESC, i.id DESC
 `
 
 type ListInboxItemsParams struct {

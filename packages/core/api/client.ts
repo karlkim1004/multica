@@ -1456,8 +1456,8 @@ export class ApiClient {
     return this.fetch(`/api/inbox/${id}/archive`, { method: "POST" });
   }
 
-  async getUnreadInboxCount(): Promise<{ count: number }> {
-    return this.fetch("/api/inbox/unread-count");
+  async getUnreadInboxCount(grouped = false): Promise<{ count: number }> {
+    return this.fetch(grouped ? "/api/inbox/unread-count?grouped=true" : "/api/inbox/unread-count");
   }
 
   async markAllInboxRead(): Promise<{ count: number }> {

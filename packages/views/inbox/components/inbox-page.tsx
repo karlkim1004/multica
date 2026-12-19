@@ -10,7 +10,6 @@ import { useIssueDraftStore } from "@multica/core/issues/stores/draft-store";
 import {
   inboxListOptions,
   deduplicateInboxItems,
-  useInboxUnreadCount,
 } from "@multica/core/inbox/queries";
 import {
   useMarkInboxRead,
@@ -113,7 +112,7 @@ export function InboxPage() {
   });
 
   const isMobile = useIsMobile();
-  const unreadCount = useInboxUnreadCount(wsId);
+  const unreadCount = items.filter((item) => !item.read).length;
 
   const markReadMutation = useMarkInboxRead();
   const archiveMutation = useArchiveInbox();
