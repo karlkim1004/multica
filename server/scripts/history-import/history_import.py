@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Import the NEX-4111 SQLite rehearsal export into a disposable PostgreSQL copy."""
+"""Import and roll back history rehearsal batches in disposable PostgreSQL."""
 import argparse
+import fcntl
 import hashlib
 import json
+import os
+import shutil
 import subprocess
+from graphlib import TopologicalSorter
 from pathlib import Path
 from uuid import UUID
 
@@ -167,11 +171,9 @@ def fixture_records(fixture, mapping):
         ), blob
 
 
-def import_batch(batch, fixture, mapping):
-    digest = hashlib.sha256(json.dumps([fixture, mapping], sort_keys=True).encode()).hexdigest()
-    records = list(fixture_records(fixture, mapping))
+def batch_start(batch, digest):
     # An identical replay is a no-op. Changed content needs a fresh batch.
-    statements = [f"""
+    return f"""
 DO $validate$
 BEGIN
     IF EXISTS (SELECT FROM history_import_batch WHERE id = '{batch}' AND payload_digest <> '{digest}') THEN
@@ -184,7 +186,13 @@ WITH created AS (
 )
 SELECT EXISTS (SELECT FROM created) AS new_batch \\gset
 \\if :new_batch
-"""]
+"""
+
+
+def import_batch(batch, fixture, mapping):
+    digest = hashlib.sha256(json.dumps([fixture, mapping], sort_keys=True).encode()).hexdigest()
+    records = list(fixture_records(fixture, mapping))
+    statements = [batch_start(batch, digest)]
     for table, row_id, (columns, values), blob in records:
         row_id = UUID(row_id)
         statements.append(insert(table, columns, values))
@@ -225,16 +233,331 @@ SELECT json_build_object('remaining', count(*)) FROM history_import_row WHERE im
     return "\n".join(statements)
 
 
+# V2 has a separate disposable target. Its marker also binds the upload root.
+V2_PSQL = ["docker", "exec", "-i", "nex4149-postgres", "psql", "-XqAt",
+           "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "nex4149_isolated"]
+
+V2_COLUMNS = {
+    "issue": ("id workspace_id parent_issue_id creator_type creator_id title description "
+              "status priority number created_at updated_at metadata"),
+    "comment": ("id workspace_id issue_id parent_id author_type author_id type content "
+                "created_at updated_at"),
+    "chat_session": "id workspace_id creator_id agent_id title status created_at updated_at",
+    "chat_message": "id chat_session_id role sender_id content created_at",
+    "attachment": ("id workspace_id issue_id comment_id chat_session_id chat_message_id "
+                   "uploader_type uploader_id filename content_type size_bytes created_at url"),
+}
+
+# All target relationships include the workspace or enclosing parent as well as
+# the UUID. Some of these constraints are not expressed by native foreign keys.
+SCOPED_REFERENCES = {
+    ("issue", "parent_issue_id"): ("issue", "workspace_id"),
+    ("comment", "issue_id"): ("issue", "workspace_id"),
+    ("comment", "parent_id"): ("comment", "issue_id"),
+    ("chat_session", "agent_id"): ("agent", "workspace_id"),
+    ("attachment", "issue_id"): ("issue", "workspace_id"),
+    ("attachment", "comment_id"): ("comment", "workspace_id"),
+    ("attachment", "chat_session_id"): ("chat_session", "workspace_id"),
+}
+
+
+def ordered_rows(table, rows):
+    by_id = {row["id"]: row for row in rows}
+    if len(by_id) != len(rows):
+        raise ValueError(f"duplicate ID in {table}")
+    parent_key = {"issue": "parent_issue_id", "comment": "parent_id"}.get(table)
+    if not parent_key:
+        return rows
+    graph = TopologicalSorter()
+    for row_id, row in by_id.items():
+        parent = row[parent_key]
+        graph.add(row_id, *([parent] if parent in by_id else []))
+    return [by_id[row_id] for row_id in graph.static_order()]
+
+
+def manifest_records(batch, manifest):
+    if type(manifest["version"]) is not int or manifest["version"] != 2:
+        raise ValueError("unsupported manifest version")
+    for table in TABLES:
+        columns = V2_COLUMNS[table].split()
+        fields = set(columns)
+        if table == "attachment":
+            fields = fields - {"url", "size_bytes"} | {"source_key", "sha256", "data_hex"}
+        if table == "chat_message":
+            fields = fields - {"sender_id"} | {"sender"}
+        rows = manifest[table]
+        for row in rows:
+            if row.keys() != fields:
+                raise ValueError(f"unexpected fields in {table}")
+            for name, value in row.items():
+                if (name == "id" or name.endswith("_id")) and value is not None:
+                    if str(UUID(value)) != value:
+                        raise ValueError(f"noncanonical UUID in {table}")
+            UUID(row["id"])
+        for row in ordered_rows(table, rows):
+            row = row.copy()
+            blob = None
+            if table == "issue":
+                row["metadata"] = json.dumps(row["metadata"], ensure_ascii=False)
+            if table == "chat_message":
+                sender = row.pop("sender")
+                row["sender_id"] = None
+                if sender is not None:
+                    kind = {"user": "member", "assistant": "agent"}[row["role"]]
+                    if sender.keys() != {"type", "id"} or sender["type"] != kind:
+                        raise ValueError("invalid message sender type")
+                    sender_id = str(UUID(sender["id"]))
+                    if kind == "member":
+                        row["sender_id"] = sender_id
+            if table == "attachment":
+                blob = bytes.fromhex(row.pop("data_hex"))
+                if hashlib.sha256(blob).hexdigest() != row["sha256"]:
+                    raise ValueError("attachment digest mismatch")
+                if not any(row[key] for key in ("issue_id", "comment_id",
+                                               "chat_session_id", "chat_message_id")):
+                    raise ValueError("attachment needs a parent")
+                row["size_bytes"] = len(blob)
+                row["url"] = f"/uploads/history-import-v2/{batch}/{row['id']}"
+            yield table, row["id"], (", ".join(columns), [row[col] for col in columns]), blob
+
+
+def check_v2_links(batch, manifest):
+    checks = []
+    for (table, column), (target, scope) in SCOPED_REFERENCES.items():
+        checks.append(f"""
+IF EXISTS (SELECT FROM {table} r JOIN history_import_row l
+           ON l.row_id = r.id AND l.table_name = '{table}' AND l.import_batch_id = '{batch}'
+           JOIN {target} t ON t.id = r.{column} WHERE r.{scope} <> t.{scope}) THEN
+    RAISE EXCEPTION 'out-of-scope relationship in {table}.{column}';
+END IF;""")
+    workspace = {
+        "chat_message": "(SELECT workspace_id FROM chat_session WHERE id = chat_message.chat_session_id)",
+    }
+    identities = [
+        ("issue", "creator", manifest["issue"]),
+        ("comment", "author", manifest["comment"]),
+        ("attachment", "uploader", manifest["attachment"]),
+        ("chat_session", "creator", manifest["chat_session"]),
+        ("chat_message", "sender", manifest["chat_message"]),
+    ]
+    for table, prefix, rows in identities:
+        for row in rows:
+            if table == "chat_message":
+                if row["sender"] is None:
+                    continue
+                kind, identity = row["sender"]["type"], row["sender"]["id"]
+            else:
+                kind, identity = row.get(f"{prefix}_type", "member"), row[f"{prefix}_id"]
+            identity = UUID(identity)
+            if kind == "system":
+                if table != "comment" or identity.int != 0:
+                    raise ValueError("system author requires a zero UUID")
+                continue
+            target, column = {"agent": ("agent", "id"), "member": ("member", "user_id")}[kind]
+            row_id = UUID(row["id"])
+            scope = workspace.get(table, "workspace_id")
+            checks.append(f"""
+IF NOT EXISTS (SELECT FROM {target}
+               WHERE {column} = '{identity}' AND workspace_id =
+                   (SELECT {scope} FROM {table} WHERE id = '{row_id}')) THEN
+    RAISE EXCEPTION 'unmapped identity in {table}.{prefix}';
+END IF;""")
+    checks.append(f"""
+IF EXISTS (SELECT FROM attachment a JOIN history_import_row l
+           ON l.row_id = a.id AND l.table_name = 'attachment' AND l.import_batch_id = '{batch}'
+           LEFT JOIN comment c ON c.id = a.comment_id
+           LEFT JOIN chat_message m ON m.id = a.chat_message_id
+           LEFT JOIN chat_session s ON s.id = m.chat_session_id
+           WHERE (a.issue_id IS NOT NULL AND a.issue_id <> c.issue_id)
+              OR (a.chat_session_id IS NOT NULL AND a.chat_session_id <> m.chat_session_id)
+              OR (a.workspace_id <> s.workspace_id)) THEN
+    RAISE EXCEPTION 'inconsistent attachment relationships';
+END IF;""")
+    return "DO $links$ BEGIN " + "\n".join(checks) + " END $links$;"
+
+
+def v2_begin(marker):
+    sql = BEGIN.replace("nex4129_isolated", "nex4149_isolated")
+    sql = sql.replace("issue_child_event", "webhook_delivery").replace("child_events", "webhooks")
+    sql = sql.replace("purpose = 'NEX-4129'", f"purpose = 'NEX-4149:{marker}'")
+    return sql + """
+ALTER TABLE history_import_batch ADD COLUMN IF NOT EXISTS manifest jsonb;
+"""
+
+
+def v2_import(batch, manifest):
+    if manifest.keys() != {"version", *TABLES}:
+        raise ValueError("unexpected manifest fields")
+    payload = json.dumps(manifest, sort_keys=True, ensure_ascii=False)
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    records = list(manifest_records(batch, manifest))
+    stored = {**manifest, "attachment": [
+        {key: value for key, value in row.items() if key != "data_hex"}
+        for row in manifest["attachment"]
+    ]}
+    statements = [batch_start(batch, digest)]
+    for table, row_id, (columns, values), blob in records:
+        statements.append(insert(table, columns, values))
+        data = f"decode('{blob.hex()}', 'hex')" if blob is not None else "NULL"
+        statements.append(
+            f"INSERT INTO history_import_row VALUES ('{batch}', '{table}', '{row_id}', {data});"
+        )
+    statements.extend([
+        check_v2_links(batch, manifest),
+        f"UPDATE history_import_batch SET manifest = {literal(json.dumps(stored))}::jsonb "
+        f"WHERE id = '{batch}';",
+        f"SELECT json_build_object('inserted', {len(records)});",
+        r"\else" + "\nSELECT json_build_object('inserted', 0);\n" + r"\endif",
+    ])
+    return "\n".join(statements)
+
+
+def v2_snapshot(batch):
+    return f"""
+SELECT json_build_object('manifest', b.manifest, 'files', coalesce((
+    SELECT json_object_agg(row_id, encode(attachment_data, 'hex'))
+    FROM history_import_row
+    WHERE import_batch_id = b.id AND table_name = 'attachment'
+), '{{}}'::json)) FROM history_import_batch b WHERE b.id = '{batch}';
+"""
+
+
+def write_file(path, data):
+    with path.open("wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def reconcile_files(root, batch, manifest):
+    directory = root / str(batch)
+    staging = root / f".{batch}.staging"
+    for path in (staging, directory):
+        if path.is_symlink():
+            raise ValueError("batch directory cannot be a symbolic link")
+    if staging.exists():
+        shutil.rmtree(staging)
+    if manifest is None:
+        if directory.exists():
+            directory.rename(staging)
+            sync_directory(root)
+            shutil.rmtree(staging)
+            sync_directory(root)
+        return 0
+    objects = {}
+    for row in manifest["attachment"]:
+        key = str(UUID(row["id"]))
+        contents = bytes.fromhex(row["data_hex"])
+        if hashlib.sha256(contents).hexdigest() != row["sha256"]:
+            raise ValueError("stored attachment digest mismatch")
+        objects[key] = contents
+        objects[key + ".meta.json"] = json.dumps({
+            "filename": row["filename"], "content_type": row["content_type"],
+        }).encode()
+    if not objects and not directory.exists():
+        return 0
+    if directory.exists():
+        actual = {path.name for path in directory.iterdir()}
+        if actual - objects.keys():
+            raise ValueError("unexpected files in the batch directory")
+        if actual == objects.keys() and all(
+            not (directory / key).is_symlink() and (directory / key).read_bytes() == contents
+            for key, contents in objects.items()
+        ):
+            return len(manifest["attachment"])
+    staging.mkdir()
+    for key, contents in objects.items():
+        write_file(staging / key, contents)
+    sync_directory(staging)
+    if directory.exists():
+        shutil.rmtree(directory)
+    staging.rename(directory)
+    sync_directory(root)
+    return len(manifest["attachment"])
+
+
+def run_v2(args, parser):
+    root = args.upload_root.resolve(strict=True)
+    marker_file = root / ".history-import-v2-isolation"
+    batch_root = root / "history-import-v2"
+    if marker_file.is_symlink() or batch_root.is_symlink():
+        raise ValueError("isolation marker and batch root cannot be symbolic links")
+    with marker_file.open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        marker = UUID(lock.read().strip())
+        operation = args.operation
+        batch = args.batch
+        sql = v2_begin(marker)
+        if operation == "import":
+            manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+            sql += v2_import(batch, manifest)
+        elif operation == "rollback":
+            sql += rollback_batch(batch)
+        sql += "\n" + v2_snapshot(batch) + END.replace(
+            "issue_child_event", "webhook_delivery"
+        ).replace("child_events", "webhooks")
+        result = subprocess.run(V2_PSQL, input=sql, text=True, capture_output=True)
+        if result.returncode:
+            parser.exit(result.returncode, "격리 DB 트랜잭션 실패. 같은 명령으로 재시도할 수 있습니다.\n")
+
+        output = [json.loads(line) for line in result.stdout.splitlines() if line]
+        snapshot = next((row for row in output if "manifest" in row), None)
+        manifest = None
+        if snapshot is not None:
+            manifest = snapshot["manifest"]
+            for row in manifest["attachment"]:
+                row["data_hex"] = snapshot["files"][row["id"]]
+        if operation == "export":
+            if manifest is None:
+                parser.exit(1, "배치가 존재하지 않습니다.\n")
+            print(json.dumps(manifest, ensure_ascii=False))
+            return
+        try:
+            batch_root.mkdir(exist_ok=True)
+            sync_directory(root)
+            count = reconcile_files(batch_root, batch, manifest)
+        except (OSError, ValueError):
+            parser.exit(1, "DB 커밋 완료, 파일 동기화 실패. 원인을 조치한 뒤 같은 배치에 sync를 실행하세요.\n")
+        for row in output:
+            if "manifest" not in row:
+                print(json.dumps(row))
+        print(json.dumps({"attachment_files": count}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
     load = commands.add_parser("import")
-    load.add_argument("--fixture", type=Path, required=True)
-    load.add_argument("--mapping", type=Path, required=True)
-    for command in (load, commands.add_parser("rollback")):
+    inputs = load.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--fixture", type=Path)
+    inputs.add_argument("--manifest", type=Path)
+    load.add_argument("--mapping", type=Path)
+    rollback = commands.add_parser("rollback")
+    export = commands.add_parser("export")
+    sync = commands.add_parser("sync")
+    for command in (load, rollback, export, sync):
         command.add_argument("--batch", type=UUID, required=True)
+        command.add_argument("--upload-root", type=Path)
     args = parser.parse_args()
+    if args.upload_root or args.operation in {"export", "sync"} or getattr(args, "manifest", None):
+        if not args.upload_root or (args.operation == "import" and not args.manifest):
+            parser.error("manifest operations require --upload-root and import requires --manifest")
+        try:
+            run_v2(args, parser)
+        except (OSError, ValueError, KeyError, TypeError):
+            parser.exit(1, "격리 업로드 경로 또는 manifest 형식이 올바르지 않습니다.\n")
+        return
     if args.operation == "import":
+        if not args.mapping:
+            parser.error("--fixture requires --mapping")
         sql = import_batch(args.batch, json.loads(args.fixture.read_text()),
                            json.loads(args.mapping.read_text()))
     else:

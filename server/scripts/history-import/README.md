@@ -14,3 +14,49 @@ python3 history_import.py rollback --batch <UUID>
 ```
 
 같은 배치 ID와 동일 입력의 재실행은 0행을 추가한다. 입력이 바뀐 재실행, ID 충돌, 배치 밖 참조가 걸린 롤백은 트랜잭션을 중단한다. 롤백은 첨부 → 메시지 → 세션 → 댓글 → 이슈 순으로 지우며 배치 원장을 마지막에 제거한다. 백엔드가 쓰기를 받는 환경에서는 이 리허설 도구를 사용하지 않는다.
+
+## NEX-4149 버전 2 manifest
+
+격리된 로컬 스토리지와 PostgreSQL에서만 실행한다. 기존 SQLite 리허설 명령은 위 절차를 사용한다. 버전 2는 `nex4149-postgres` 컨테이너의 `nex4149_isolated` DB를 사용한다. DB와 업로드 루트가 한 쌍임을 확인하기 위해 같은 UUID를 두 곳에 등록한다.
+
+- DB의 `history_import_isolation(purpose text PRIMARY KEY)`에 `NEX-4149:<UUID>` 행을 둔다.
+- 전용 로컬 업로드 루트의 `.history-import-v2-isolation` 파일에 같은 UUID를 한 줄로 저장한다.
+- 앱 쓰기, 데몬 및 발송을 비활성화한 상태에서 실행하고, 종료 코드 0을 확인한 뒤에만 격리 환경에서 읽기를 검증한다. 모든 작업은 동일한 업로드 루트와 파일 잠금을 공유해야 한다.
+
+UTF-8 JSON 최상위 키는 `version: 2`와 아래 다섯 배열이다. 각 배열의 객체는 표의 필드를 모두 포함한다. 선택적 관계나 설명이 없으면 JSON `null`을 사용한다. DB의 대상 UUID를 정규형 소문자로 적고, 모든 식별자 매핑은 이 파일을 만들기 전에 확정한다.
+
+| 배열 | 객체 필드 |
+| --- | --- |
+| `issue` | `id`, `workspace_id`, `parent_issue_id`, `creator_type`, `creator_id`, `title`, `description`, `status`, `priority`, `number`, `created_at`, `updated_at`, `metadata` |
+| `comment` | `id`, `workspace_id`, `issue_id`, `parent_id`, `author_type`, `author_id`, `type`, `content`, `created_at`, `updated_at` |
+| `chat_session` | `id`, `workspace_id`, `creator_id`, `agent_id`, `title`, `status`, `created_at`, `updated_at` |
+| `chat_message` | `id`, `chat_session_id`, `role`, `sender` (`{type,id}` 또는 원본 미상인 경우 `null`), `content`, `created_at` |
+| `attachment` | `id`, `workspace_id`, `issue_id`, `comment_id`, `chat_session_id`, `chat_message_id`, `uploader_type`, `uploader_id`, `filename`, `content_type`, `created_at`, `source_key`, `sha256`, `data_hex` |
+
+- `member`의 ID는 대상 사용자 UUID다. 현재 대상 워크스페이스 멤버십을 확인한다. `agent`는 대상 에이전트 UUID이며 워크스페이스가 일치해야 한다. 시스템 댓글은 `system`과 0 UUID를 사용한다. 매핑할 수 없는 탈퇴 계정이나 삭제된 에이전트는 이관 전에 별도로 결정한다.
+- 부모 이슈와 댓글은 같은 배치 안에서 입력 순서와 무관하게 먼저 삽입한다. 다른 배치의 부모는 대상 DB에 먼저 있어야 한다. 역순 롤백 시 외부 참조가 있으면 실패한다.
+- 채팅 메시지 배열은 원본 순서로 작성한다. `export`는 배열 순서를 유지한다. 사용자 발신자는 `sender_id`에, 에이전트 발신자는 manifest에 보존하며 대상 채팅 행의 에이전트는 세션에 연결된다. 앱의 시각 기반 조회에서 같은 `created_at`을 가진 메시지의 표시 순서는 별도 검증이 필요하다.
+- 첨부는 최소 하나의 연결을 가진다. 같은 객체의 이슈/댓글 또는 세션/메시지 연결을 함께 보존한다. 원본 키는 manifest에만 남기고 대상 경로는 `history-import-v2/<batch UUID>/<attachment UUID>`로 생성한다. 첨부 본문과 다운로드 이름·MIME용 메타데이터를 같은 배치 경로에 쓴다.
+
+```sh
+python3 history_import.py import --batch <UUID> --upload-root <path> --manifest <manifest.json>
+python3 history_import.py export --batch <UUID> --upload-root <path> > round-trip.json
+python3 history_import.py rollback --batch <UUID> --upload-root <path>
+python3 history_import.py sync --batch <UUID> --upload-root <path>
+```
+
+DB 트랜잭션에는 대상 행, 배치 원장, manifest와 첨부 바이트가 포함된다. 삽입 또는 롤백 중 SQL 오류가 나면 파일 단계는 실행되지 않는다. 커밋 이후 파일 쓰기가 중단될 수 있으므로 두 단계가 끝날 때까지 격리 상태를 유지한다. 같은 배치로 `sync`를 실행하면 커밋된 배치의 파일을 복원하고, 롤백되어 원장이 사라진 배치의 파일을 제거한다. 같은 입력으로 재실행하면 DB 0행을 추가하며 파일을 다시 확인한다. `export`는 가져온 manifest와 원장의 바이트를 출력하므로 격리 저장소에서만 사용한다.
+
+### 합성 통합 테스트
+
+신규 네트워크 격리 PostgreSQL 17 컨테이너에서 저장소의 마이그레이션을 적용한 후 실행한다. 테스트는 실행마다 새 합성 워크스페이스와 업로드 루트를 만든다.
+
+```sh
+docker run -d --name nex4149-postgres --network none -e POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:pg17
+docker exec nex4149-postgres createdb -U postgres nex4149_isolated
+cat server/migrations/*.up.sql | docker exec -i nex4149-postgres psql -Xq -v ON_ERROR_STOP=1 -U postgres -d nex4149_isolated
+cd server/scripts/history-import
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_history_import
+```
+
+전체 매핑 전에는 원본 권한과 범위를 확인한다. 이슈 번호 충돌, 접근이 제한된 채팅과 미확인 소유자·작성자, 첨부 원본 키·크기·해시, 부모 및 참조 관계를 대조하고, 배치별 첨부 바이트와 메모리 사용량을 제한한다. 통합 테스트는 합성 데이터의 명령 경로와 파일 무결성을 검증한다.
