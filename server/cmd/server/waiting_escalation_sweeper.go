@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -18,7 +20,7 @@ const (
 	// waitingRecallAfterSeconds / waitingReassignAfterSeconds implement the
 	// NEX-1043 ownership SLA: an issue whose metadata says an agent is
 	// holding the ball (waiting_on = "agent:<id>") gets recalled 48h after
-	// waiting_since, then reassigned to the CEO queue 24h after that recall
+	// waiting_since, then routed for reassignment 24h after that recall
 	// if nothing on the issue changed in between. waiting_on = "ceo" never
 	// matches either sweep (see issue_waiting_escalation.sql), which is what
 	// keeps the CEO queue silent per condition 5.
@@ -73,7 +75,7 @@ func recallWaitingIssue(ctx context.Context, queries *db.Queries, taskSvc *servi
 	}
 
 	content := fmt.Sprintf(
-		"⏰ NEX-1043 자동 재호출: `waiting_on=agent:%s`가 48시간을 초과했습니다 (waiting_since=%s).\n\nunblock_condition: %s\n\n[@담당 봇](mention://agent/%s) 진행 상황을 갱신하거나 완료하십시오. 이후 24시간 동안 변화가 없으면 대표님 큐(`waiting_on=ceo`)로 자동 재배정됩니다.",
+		"⏰ NEX-1043 자동 재호출: `waiting_on=agent:%s`가 48시간을 초과했습니다 (waiting_since=%s).\n\nunblock_condition: %s\n\n[@담당 봇](mention://agent/%s) 진행 상황을 갱신하거나 완료하십시오. 이후 24시간 동안 변화가 없으면 라우터 재배정 대기(`waiting_on=router`)로 전환됩니다.",
 		agentIDStr, meta["waiting_since"], meta["unblock_condition"], agentIDStr,
 	)
 	comment, err := queries.CreateComment(ctx, db.CreateCommentParams{
@@ -110,7 +112,7 @@ func recallWaitingIssue(ctx context.Context, queries *db.Queries, taskSvc *servi
 
 // sweepWaitingReassignments finds recalled issues where the reassign
 // threshold has since elapsed with no observable change, and reassigns each
-// one to the CEO queue.
+// one to the routing queue.
 func sweepWaitingReassignments(ctx context.Context, queries *db.Queries) {
 	candidates, err := queries.SelectIssuesNeedingWaitingReassign(ctx, waitingReassignAfterSeconds)
 	if err != nil {
@@ -122,32 +124,31 @@ func sweepWaitingReassignments(ctx context.Context, queries *db.Queries) {
 	}
 }
 
-// reassignWaitingIssue moves ownership to the CEO queue (waiting_on=ceo) and
-// leaves an audit comment. It deliberately does NOT @mention a human here:
-// auto-notifying a person the moment an issue enters the CEO queue is
-// exactly what NEX-1043 completion condition 5 forbids — waiting_on=ceo
-// issues are meant to be pulled from the single CEO view, never pushed.
+// reassignWaitingIssue preserves the unblock condition and queues routing
+// through the chain controller. The system comment is only an audit.
 func reassignWaitingIssue(ctx context.Context, queries *db.Queries, issue db.Issue) {
 	issueIDStr := util.UUIDToString(issue.ID)
 	meta := parseWaitingMetadata(issue.Metadata)
 	previousWaitingOn := meta["waiting_on"]
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
-	updated, err := queries.ReassignIssueWaitingToCeo(ctx, db.ReassignIssueWaitingToCeoParams{
-		UnblockCondition: fmt.Sprintf("대표님 확인 필요 — 48h 재호출 후 24h 무응답 (기존 담당 %s)", previousWaitingOn),
-		WaitingSince:     nowStr,
-		ReassignedFrom:   previousWaitingOn,
-		ReassignedAt:     nowStr,
-		ID:               issue.ID,
-		WorkspaceID:      issue.WorkspaceID,
+	updated, err := queries.ReassignIssueWaitingToRouter(ctx, db.ReassignIssueWaitingToRouterParams{
+		WaitingSince:      nowStr,
+		ReassignedFrom:    previousWaitingOn,
+		ID:                issue.ID,
+		WorkspaceID:       issue.WorkspaceID,
+		ExpectedUpdatedAt: issue.UpdatedAt,
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
 	if err != nil {
-		slog.Warn("waiting escalation: failed to reassign issue to ceo queue", "issue_id", issueIDStr, "error", err)
+		slog.Warn("waiting escalation: failed to queue issue for routing", "issue_id", issueIDStr, "error", err)
 		return
 	}
 
 	content := fmt.Sprintf(
-		"🔁 NEX-1043 자동 재배정: 48시간 재호출 후 24시간 동안 변화가 없어 `waiting_on=ceo`로 전환했습니다 (기존: `%s`).",
+		"🔁 NEX-1043 자동 재배정: 48시간 재호출 후 24시간 동안 변화가 없어 `waiting_on=router`로 전환했습니다 (기존: `%s`).",
 		previousWaitingOn,
 	)
 	if _, err := queries.CreateComment(ctx, db.CreateCommentParams{
@@ -161,7 +162,7 @@ func reassignWaitingIssue(ctx context.Context, queries *db.Queries, issue db.Iss
 		slog.Warn("waiting escalation: failed to post reassign comment", "issue_id", issueIDStr, "error", err)
 	}
 
-	slog.Info("waiting escalation: reassigned to ceo queue", "issue_id", issueIDStr, "previous_waiting_on", previousWaitingOn)
+	slog.Info("waiting escalation: queued for routing", "issue_id", issueIDStr, "previous_waiting_on", previousWaitingOn)
 }
 
 func waitingEscalationAuthorID() pgtype.UUID {

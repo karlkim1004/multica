@@ -11,42 +11,37 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const reassignIssueWaitingToCeo = `-- name: ReassignIssueWaitingToCeo :one
+const reassignIssueWaitingToRouter = `-- name: ReassignIssueWaitingToRouter :one
 UPDATE issue SET
     metadata = (metadata - 'escalation_recalled_at') || jsonb_build_object(
-        'waiting_on', 'ceo',
-        'unblock_condition', $1::text,
-        'waiting_since', $2::text,
-        'escalation_reassigned_from', $3::text,
-        'escalation_reassigned_at', $4::text
+        'waiting_on', 'router',
+        'waiting_since', $1::text,
+        'escalation_reassigned_from', $2::text,
+        'escalation_reassigned_at', $1::text
     ),
     updated_at = now()
-WHERE id = $5 AND workspace_id = $6
+WHERE id = $3 AND workspace_id = $4
+  AND updated_at = $5
+  AND metadata->>'waiting_on' = $2::text
 RETURNING id, workspace_id, title, description, status, priority, assignee_type, assignee_id, creator_type, creator_id, parent_issue_id, acceptance_criteria, context_refs, position, due_date, created_at, updated_at, number, project_id, origin_type, origin_id, first_executed_at, start_date, metadata, stage, auto_close_allowed, implementation_agent_id, current_ref, external_validation_required, auto_close_criteria_version
 `
 
-type ReassignIssueWaitingToCeoParams struct {
-	UnblockCondition string      `json:"unblock_condition"`
-	WaitingSince     string      `json:"waiting_since"`
-	ReassignedFrom   string      `json:"reassigned_from"`
-	ReassignedAt     string      `json:"reassigned_at"`
-	ID               pgtype.UUID `json:"id"`
-	WorkspaceID      pgtype.UUID `json:"workspace_id"`
+type ReassignIssueWaitingToRouterParams struct {
+	WaitingSince      string             `json:"waiting_since"`
+	ReassignedFrom    string             `json:"reassigned_from"`
+	ID                pgtype.UUID        `json:"id"`
+	WorkspaceID       pgtype.UUID        `json:"workspace_id"`
+	ExpectedUpdatedAt pgtype.Timestamptz `json:"expected_updated_at"`
 }
 
-// escalation_recalled_at is removed (not left stale) so the row stops
-// matching SelectIssuesNeedingWaitingReassign, and waiting_on = "ceo" drops
-// it out of SelectIssuesNeedingWaitingRecall's agent:% predicate — together
-// these guarantee no further automatic recall/reassign fires once a wait is
-// CEO-owned (completion condition 5).
-func (q *Queries) ReassignIssueWaitingToCeo(ctx context.Context, arg ReassignIssueWaitingToCeoParams) (Issue, error) {
-	row := q.db.QueryRow(ctx, reassignIssueWaitingToCeo,
-		arg.UnblockCondition,
+// A version change after selection means the current owner wins.
+func (q *Queries) ReassignIssueWaitingToRouter(ctx context.Context, arg ReassignIssueWaitingToRouterParams) (Issue, error) {
+	row := q.db.QueryRow(ctx, reassignIssueWaitingToRouter,
 		arg.WaitingSince,
 		arg.ReassignedFrom,
-		arg.ReassignedAt,
 		arg.ID,
 		arg.WorkspaceID,
+		arg.ExpectedUpdatedAt,
 	)
 	var i Issue
 	err := row.Scan(
