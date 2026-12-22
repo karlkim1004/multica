@@ -114,14 +114,13 @@ func RecoverWatchdogChat(ctx context.Context, starter TxStarter, sessionID, task
 		}
 		return result, nil
 	}
-	if (parent.Status != "failed" && parent.Status != "cancelled") || !parent.CompletedAt.Valid ||
-		time.Since(messageAt) < 510*time.Second {
+	if parent.Status != "failed" || !parent.CompletedAt.Valid ||
+		parent.Attempt >= parent.MaxAttempts || time.Since(messageAt) < 510*time.Second {
 		return result, nil
 	}
 	// Native retry owns retryable failures while it has budget. This avoids
 	// racing its enqueue without changing the existing retry path.
-	if parent.Status == "failed" && retryableReasons[parent.FailureReason.String] &&
-		parent.Attempt < parent.MaxAttempts {
+	if retryableReasons[parent.FailureReason.String] {
 		return result, nil
 	}
 	terminatedAt := parent.CompletedAt.Time.UTC()

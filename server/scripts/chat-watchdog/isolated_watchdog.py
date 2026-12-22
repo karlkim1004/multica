@@ -1,4 +1,4 @@
-"""Run the verified NEX-4161 v4 scan in the disposable NEX-4205 daemon container."""
+"""Run the v5 watchdog in the disposable Linux daemon container."""
 
 import argparse
 import os

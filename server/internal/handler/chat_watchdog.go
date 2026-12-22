@@ -20,7 +20,8 @@ func (h *Handler) ChatWatchdog(w http.ResponseWriter, r *http.Request) {
 	sessionID := chi.URLParam(r, "sessionId")
 	if !slices.Contains(strings.Fields(os.Getenv("MULTICA_CHAT_WATCHDOG_SESSIONS")), sessionID) ||
 		r.Header.Get("X-Actor-Source") == "task_token" ||
-		r.Header.Get("X-Actor-Source") == "external_relay" {
+		r.Header.Get("X-Actor-Source") == "external_relay" ||
+		r.Header.Get("X-Agent-ID") != "" {
 		writeError(w, http.StatusForbidden, "chat watchdog access denied")
 		return
 	}

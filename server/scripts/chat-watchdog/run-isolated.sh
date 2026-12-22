@@ -127,7 +127,7 @@ second_task=$(jq -er .task_id "$out/input-two.json")
 wait_until provider_waiting
 # A preceding assistant notice arrives after the second input. It does not
 # complete that task and must not prevent watchdog detection.
-pg -c "INSERT INTO chat_message(chat_session_id,role,content,task_id,failure_reason) VALUES ('$retry','assistant','Fixture intermediate notice','$second_task','fixture_notice')"
+pg -c "INSERT INTO chat_message(chat_session_id,role,content,task_id) VALUES ('$retry','assistant','Fixture intermediate notice','$second_task')"
 second_message=$(jq -er .message_id "$out/input-two.json")
 request POST "$retry" "$second_task" "$second_message" | jq -e '.status == "ineligible"'
 request GET "$retry" "$second_task" "$second_message" | jq -e '.status == "pending" and (has("answer_id")|not)'

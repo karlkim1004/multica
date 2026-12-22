@@ -64,6 +64,23 @@ func TestChatWatchdogPreservesNativeRetries(t *testing.T) {
 			if err != nil || outcome.Status != "ineligible" || outcome.ReplacementTaskID != "" {
 				t.Fatalf("watchdog must leave native retry eligible: %+v, %v", outcome, err)
 			}
+			if kind == "chat" {
+				// Cancellation by the session owner must not be undone by a delayed
+				// watchdog request for an input that is already past its threshold.
+				if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue
+					SET status = 'cancelled', failure_reason = NULL WHERE id = $1`, parent); err != nil {
+					t.Fatal(err)
+				}
+				cancelled, err := service.RecoverWatchdogChat(ctx, testPool, util.MustParseUUID(session),
+					taskID, util.MustParseUUID(input), true)
+				if err != nil || cancelled.Status != "ineligible" || cancelled.ReplacementTaskID != "" {
+					t.Fatalf("watchdog must respect cancellation: %+v, %v", cancelled, err)
+				}
+				if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue
+					SET status = 'failed', failure_reason = 'timeout' WHERE id = $1`, parent); err != nil {
+					t.Fatal(err)
+				}
+			}
 			task, err := testHandler.Queries.GetAgentTask(ctx, taskID)
 			if err != nil {
 				t.Fatal(err)
