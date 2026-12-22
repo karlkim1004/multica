@@ -6,6 +6,13 @@ import watchdog
 
 
 class WatchdogRecoveryTests(unittest.TestCase):
+    def test_server_order_disambiguates_inputs_in_the_same_second(self):
+        earlier = {"role": "user", "id": "z", "task_id": "old", "created_at": "2026-12-22T06:08:33Z"}
+        latest = dict(earlier, id="a", task_id="new")
+        notice = dict(latest, role="assistant")
+        self.assertIs(watchdog.pending_input({"id": "new"}, [earlier, latest, notice]), latest)
+        self.assertIsNone(watchdog.pending_input({"id": "old"}, [earlier, latest, notice]))
+
     @patch.object(watchdog, "SESSION", "10000000-0000-4000-8000-000000000001")
     @patch.object(watchdog, "build_opener")
     @patch.object(watchdog.time, "sleep")

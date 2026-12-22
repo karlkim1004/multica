@@ -123,11 +123,10 @@ def watchdog_request(task_id, message_id, method):
 
 
 def pending_input(task, messages):
-    users = [msg for msg in messages if msg.get("role") == "user"]
-    if not users:
-        return None
-    latest = max(users, key=lambda msg: (stamp(msg["created_at"]), msg.get("id", "")))
-    if latest.get("task_id") == task["id"]:
+    # The API orders the rows by the database timestamp. Its serialized
+    # timestamps have second precision, so sorting again can reorder inputs.
+    latest = next((msg for msg in reversed(messages) if msg.get("role") == "user"), None)
+    if latest and latest.get("task_id") == task["id"]:
         return latest
     return None
 
