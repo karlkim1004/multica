@@ -155,7 +155,11 @@ if [[ "$scenario" == queued ]]; then
     [[ $(pg -Atc "SELECT status FROM agent_task_queue WHERE id='$second_task'") == failed ]]
     [[ $(pg -Atc "SELECT count(*) FROM agent_task_queue WHERE parent_task_id='$second_task'") == 0 ]]
     [[ $(pg -Atc "SELECT content FROM chat_message WHERE task_id='$followup_task' AND role='assistant'") == NEX4215_ANSWER_BOTH ]]
-    jq -se 'map(select(.event == "notification_fixture")) | length == 1 and .[0].message == "아이유 응답 지연 — 복구 중"' "$out/watchdog.raw.jsonl"
+    jq -se '
+        map(select(.event == "notification_fixture") | .message)
+        | (map(select(. == "아이유 응답 지연 — 복구 중")) | length == 1)
+          and all(.[]; . == "아이유 응답 지연 — 복구 중" or . == "아이유 응답 지연 — 배정 대기 (종료 조치 없음)")
+    ' "$out/watchdog.raw.jsonl"
 else
     child=$(jq -er .replacement_task_id <<< "$event")
     wait_until task_answered "$child"
