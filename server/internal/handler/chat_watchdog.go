@@ -48,7 +48,7 @@ func (h *Handler) ChatWatchdog(w http.ResponseWriter, r *http.Request) {
 		outcome = "error"
 	}
 	if recover {
-		slog.Info("chat watchdog recovery", "outcome", outcome, "actor_id", userID,
+		slog.Info("chat watchdog recovery", "outcome", outcome, "reason", result.Reason, "actor_id", userID,
 			"workspace_id", workspaceID, "session_id", sessionID, "task_id", uuidToString(task),
 			"message_id", uuidToString(message), "replacement_task_id", result.ReplacementTaskID)
 	}

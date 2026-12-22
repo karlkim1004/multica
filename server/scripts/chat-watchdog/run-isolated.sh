@@ -133,6 +133,9 @@ if [[ "$scenario" == queued ]]; then
     followup_task=$(jq -er .task_id "$out/followup.json")
     [[ "$followup_task" != "$second_task" ]]
     [[ $(pg -Atc "SELECT status FROM agent_task_queue WHERE id='$followup_task'") == queued ]]
+    # The queued task owns the follow-up even if the original has no retry budget.
+    pg -c "UPDATE agent_task_queue SET max_attempts=attempt WHERE id='$second_task'"
+
 fi
 # An intermediate notice does not complete the stalled task.
 pg -c "INSERT INTO chat_message(chat_session_id,role,content,task_id) VALUES ('$retry','assistant','Fixture intermediate notice','$second_task')"
@@ -171,5 +174,6 @@ if [[ "$scenario" == retry ]]; then
     grep -q 'outcome=recovered' "$out/audit.raw.txt"
     echo 'PASS: exactly one recovery, duplicate ID stable, answered input skipped'
 else
+    grep -q 'reason=followup_pending' "$out/audit.raw.txt"
     echo 'PASS: original stalled task detected, no duplicate, queued task received both unanswered inputs, no resend notification'
 fi

@@ -115,17 +115,6 @@ func RecoverWatchdogChat(ctx context.Context, starter TxStarter, sessionID, task
 		}
 		return result, nil
 	}
-	if parent.Status != "failed" || !parent.CompletedAt.Valid ||
-		parent.Attempt >= parent.MaxAttempts || time.Since(messageAt) < 510*time.Second {
-		return result, nil
-	}
-	// Native retry owns retryable failures while it has budget. This avoids
-	// racing its enqueue without changing the existing retry path.
-	if retryableReasons[parent.FailureReason.String] {
-		return result, nil
-	}
-	terminatedAt := parent.CompletedAt.Time.UTC()
-	result.TerminatedAt = &terminatedAt
 	var eligible, followupPending bool
 	err = tx.QueryRow(ctx, `SELECT
 		EXISTS (SELECT 1 FROM agent WHERE id = $3 AND runtime_id = $4 AND archived_at IS NULL)
@@ -141,10 +130,21 @@ func RecoverWatchdogChat(ctx context.Context, starter TxStarter, sessionID, task
 	if err != nil {
 		return result, err
 	}
+	if followupPending {
+		result.Reason = "followup_pending"
+	}
+	if parent.Status != "failed" || !parent.CompletedAt.Valid ||
+		parent.Attempt >= parent.MaxAttempts || time.Since(messageAt) < 510*time.Second {
+		return result, nil
+	}
+	// Native retry owns retryable failures while it has budget. This avoids
+	// racing its enqueue without changing the existing retry path.
+	if retryableReasons[parent.FailureReason.String] {
+		return result, nil
+	}
+	terminatedAt := parent.CompletedAt.Time.UTC()
+	result.TerminatedAt = &terminatedAt
 	if !eligible {
-		if followupPending {
-			result.Reason = "followup_pending"
-		}
 		return result, nil
 	}
 
