@@ -432,30 +432,32 @@ func TestCommentTriggerOnAssignNoStatusGate(t *testing.T) {
 	}
 }
 
-// TestCommentTriggerOnMentionNoStatusGate verifies that @mentioning an agent
-// on a done issue still triggers the agent (no status gate on on_mention).
-func TestCommentTriggerOnMentionNoStatusGate(t *testing.T) {
+// TestCommentTriggerMentionUnassignedAgentOnDoneIssue verifies that an explicit
+// mention cannot wake an unassigned agent on a done issue.
+func TestCommentTriggerMentionUnassignedAgentOnDoneIssue(t *testing.T) {
 	agentID := getAgentID(t)
 
 	// Create a done issue (not assigned to agent).
 	issueID := createIssue(t, "On-mention done issue test")
-	resp := authRequest(t, "PUT", "/api/issues/"+issueID, map[string]any{
-		"status": "done",
-	})
-	resp.Body.Close()
-
 	t.Cleanup(func() {
 		clearTasks(t, issueID)
 		resp := authRequest(t, "DELETE", "/api/issues/"+issueID, nil)
 		resp.Body.Close()
 	})
 
-	// @mention the agent on a done issue — should still trigger.
+	resp := authRequest(t, "PUT", "/api/issues/"+issueID, map[string]any{
+		"status": "done",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mark issue done: expected 200, got %d", resp.StatusCode)
+	}
+
 	content := fmt.Sprintf("[@Agent](mention://agent/%s) found a problem here", agentID)
 	postComment(t, issueID, content, nil)
 
-	if n := countPendingTasks(t, issueID); n != 1 {
-		t.Errorf("expected 1 pending task after @mention on done issue, got %d", n)
+	if n := countPendingTasks(t, issueID); n != 0 {
+		t.Errorf("expected 0 pending tasks after @mention on done issue, got %d", n)
 	}
 }
 
@@ -603,32 +605,32 @@ func TestCommentTriggerCoalescing(t *testing.T) {
 	}
 }
 
-// TestCommentTriggerMentionAssigneeDoneIssue verifies that @mentioning the
-// assigned agent on a done issue still triggers execution. Previously the
-// assignee was unconditionally skipped in the mention path (assuming
-// on_comment handled it), but on_comment is suppressed for terminal statuses.
+// TestCommentTriggerMentionAssigneeDoneIssue verifies that an explicit
+// mention cannot wake the assignee on a done issue.
 func TestCommentTriggerMentionAssigneeDoneIssue(t *testing.T) {
 	agentID := getAgentID(t)
 
 	// Create an issue assigned to the agent, then mark it done.
 	issueID := createIssueAssignedToAgent(t, "Mention-assignee-done test", agentID)
-	clearTasks(t, issueID) // clear any tasks from assignment
-	resp := authRequest(t, "PUT", "/api/issues/"+issueID, map[string]any{
-		"status": "done",
-	})
-	resp.Body.Close()
-
 	t.Cleanup(func() {
 		clearTasks(t, issueID)
 		resp := authRequest(t, "DELETE", "/api/issues/"+issueID, nil)
 		resp.Body.Close()
 	})
 
-	// @mention the assigned agent on the done issue — should trigger.
+	clearTasks(t, issueID) // clear any tasks from assignment
+	resp := authRequest(t, "PUT", "/api/issues/"+issueID, map[string]any{
+		"status": "done",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mark issue done: expected 200, got %d", resp.StatusCode)
+	}
+
 	content := fmt.Sprintf("[@Agent](mention://agent/%s) reopen this please", agentID)
 	postComment(t, issueID, content, nil)
 
-	if n := countPendingTasks(t, issueID); n != 1 {
-		t.Errorf("expected 1 pending task after @mention of assignee on done issue, got %d", n)
+	if n := countPendingTasks(t, issueID); n != 0 {
+		t.Errorf("expected 0 pending tasks after @mention of assignee on done issue, got %d", n)
 	}
 }
