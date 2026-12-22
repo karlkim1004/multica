@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """NEX-1561: CLI-only chat observation; fail closed on ambiguous process identity."""
 import argparse, datetime as dt, fcntl, json, logging, os, pathlib, re, signal, subprocess, sys, time, uuid, shutil
+from http.client import IncompleteRead
 from logging.handlers import RotatingFileHandler
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -39,32 +40,50 @@ def preserve_stderr(args, code, stderr, client_call_id, started_at, duration_ms)
     finally:
         handler.close()
         if path.exists(): path.chmod(0o600)
-def run(args):
+class CommandTimedOut(RuntimeError):
+    pass
+
+def run(args, *, timeout=20):
     client_call_id=str(uuid.uuid4())
     started_at=dt.datetime.now(dt.timezone.utc).isoformat()
     started=time.monotonic()
     command_group='multica' if args[0]==CLI else pathlib.Path(args[0]).name
+    if args[:len(CLI_PREFIX)+2] == CLI_PREFIX + ['chat', 'messages']:
+        operation = 'chat_messages'
+    elif args[:len(SNAPSHOT_PREFIX)+2] == SNAPSHOT_PREFIX + ['agent', 'scheduling-tasks']:
+        operation = 'scheduling_tasks'
+    else:
+        operation = command_group
     try:
         kwargs={}
         if command_group=='multica':
             kwargs['env']={**os.environ, 'MULTICA_WATCHDOG_CALL_ID':client_call_id}
-        result=subprocess.check_output(args, timeout=20, text=True,stderr=subprocess.PIPE, **kwargs)
-        if command_group=='multica': log('command_succeeded',scan_id=CURRENT_SCAN_ID,client_call_id=client_call_id,request_started_at=started_at,duration_ms=round((time.monotonic()-started)*1000,3),command_group=command_group)
+        result=subprocess.check_output(args, timeout=timeout, text=True,stderr=subprocess.PIPE, **kwargs)
+        if command_group=='multica': log('command_succeeded',operation=operation,scan_id=CURRENT_SCAN_ID,client_call_id=client_call_id,request_started_at=started_at,duration_ms=round((time.monotonic()-started)*1000,3),command_group=command_group)
         return result
     except subprocess.TimeoutExpired as exc:
         duration_ms=(time.monotonic()-started)*1000
         stderr=exc.stderr.decode(errors='replace') if isinstance(exc.stderr,bytes) else exc.stderr
         preserve_stderr(args,124,stderr,client_call_id,started_at,duration_ms)
-        log('command_failed',category='timeout',exit_code=124,scan_id=CURRENT_SCAN_ID,client_call_id=client_call_id,request_started_at=started_at,duration_ms=round(duration_ms,3),command_group=command_group)
-        raise RuntimeError('command timed out') from None
+        log('command_failed',operation=operation,category='timeout',exit_code=124,scan_id=CURRENT_SCAN_ID,client_call_id=client_call_id,request_started_at=started_at,duration_ms=round(duration_ms,3),command_group=command_group)
+        raise CommandTimedOut('command timed out') from None
     except subprocess.CalledProcessError as exc:
         duration_ms=(time.monotonic()-started)*1000
         preserve_stderr(args,exc.returncode,exc.stderr,client_call_id,started_at,duration_ms)
         category='server_unavailable' if 'temporarily unavailable' in (exc.stderr or '') else 'connection_failed' if 'Could not connect' in (exc.stderr or '') else 'cli_error'
-        log('command_failed',category=category,command_group=command_group,exit_code=exc.returncode,scan_id=CURRENT_SCAN_ID,client_call_id=client_call_id,request_started_at=started_at,duration_ms=round(duration_ms,3))
+        log('command_failed',operation=operation,category=category,command_group=command_group,exit_code=exc.returncode,scan_id=CURRENT_SCAN_ID,client_call_id=client_call_id,request_started_at=started_at,duration_ms=round(duration_ms,3))
         if args[:2]==['/usr/bin/python3',str(BASE/'scripts/telegram_send.py')] and 'Connection reset by peer' in (exc.stderr or ''):
             raise ConnectionResetError('telegram connection reset') from None
         raise RuntimeError('command failed; exit_code='+str(exc.returncode)) from None
+
+def read_chat_messages(session):
+    args = CLI_PREFIX + ['chat', 'messages', session, '--output', 'json']
+    try:
+        output = run(args)
+    except CommandTimedOut:
+        log('chat_messages_retry', scan_id=CURRENT_SCAN_ID, timeout_sec=5)
+        output = run(args, timeout=5)
+    return json.loads(output)
 
 def host_resources():
     sample={}
@@ -115,7 +134,7 @@ def watchdog_request(task_id, message_id, method):
         except HTTPError as exc:
             if exc.code not in (429, 500, 502, 503, 504):
                 raise RuntimeError("watchdog API rejected request") from None
-        except (URLError, TimeoutError, ConnectionError):
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead):
             pass
         if attempt < 2:
             time.sleep(attempt + 1)
@@ -131,6 +150,10 @@ def pending_input(task, messages):
     return None
 
 
+class AnswerLookupFailed(RuntimeError):
+    pass
+
+
 def stall_age(task, messages, now):
     if task.get("status") != "running":
         return None
@@ -142,7 +165,12 @@ def stall_age(task, messages, now):
         return age
     if age < 510:
         return age
-    status = watchdog_request(task["id"], message["id"], "GET")["status"]
+    try:
+        status = watchdog_request(task["id"], message["id"], "GET")["status"]
+        if status not in ("pending", "already_answered", "recovered", "ineligible"):
+            raise ValueError("unexpected status")
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+        raise AnswerLookupFailed("final answer lookup failed") from exc
     return age if status == "pending" else None
 
 
@@ -256,12 +284,12 @@ def queued_age(task, messages, now):
            and m.get('task_id')==task['id'] and m.get('chat_session_id')==SESSION]
     return now-min(times) if times else None
 
-def alert_delay(task, age, reason, state, statepath, now):
+def alert_delay(task, age, reason, state, statepath, now, *, alert_key=None):
     if age is None or age<510: return
     alerts=state.setdefault('delay_alerts',{})
     for key in list(alerts):
         if now-alerts[key]['at']>86400: del alerts[key]
-    key=task['id']
+    key=alert_key or task['id']
     previous=alerts.get(key,{})
     stale_pending=previous.get('status')=='pending' and now-previous.get('at',now)>300
     if previous and ((previous['status']!='failed' and not stale_pending) or previous['attempt']>=2):
@@ -273,20 +301,35 @@ def alert_delay(task, age, reason, state, statepath, now):
         tmp.write_text(json.dumps(state))
         tmp.replace(statepath)
     persist()
-    log('delay_warning',task=key,reason=reason,stall_age_sec=round(age,3),attempt=entry['attempt'])
+    log('delay_warning',task=task['id'],reason=reason,stall_age_sec=round(age,3),attempt=entry['attempt'])
     try:
         notify('아이유 응답 지연 — '+reason+' (종료 조치 없음)')
     except Exception as exc:
         entry['status']='failed'
-        log('notification_failed',task=key,error=type(exc).__name__)
+        log('notification_failed',task=task['id'],error=type(exc).__name__)
     else:
         entry['status']='sent'
     persist()
 
-def safe_alert_delay(*a):
+def safe_alert_delay(*args, **kwargs):
     # Delay warnings must never block the stall recovery path.
-    try: alert_delay(*a)
+    try: alert_delay(*args, **kwargs)
     except Exception as exc: log('delay_alert_error',error=type(exc).__name__)
+
+def scan_stall_age(task, messages, now, state, statepath, apply):
+    try:
+        return stall_age(task, messages, now)
+    except AnswerLookupFailed:
+        message = pending_input(task, messages)
+        log("answer_lookup_failed", scan_id=CURRENT_SCAN_ID, task=task["id"], message=message["id"])
+        if apply:
+            age = now - stamp(message["created_at"])
+            safe_alert_delay(
+                task, age, "최종 답변 조회 장애로 자동 복구를 보류했습니다",
+                state, statepath, now, alert_key=f"answer_lookup:{message['id']}",
+            )
+        return None
+
 
 def same(rows, pid, identity):
     return pid in rows and all(rows[pid][k] == identity[k] for k in ('born','comm'))
@@ -357,7 +400,7 @@ def main():
         queued=[t for t in tasks if args.kind=='chat' and t.get('kind')=='chat'
                 and t.get('status') in ('queued','dispatched','waiting_local_directory') and t.get('created_at')
                 and time.time()-stamp(t['created_at'])>=510 and t.get('chat_session_id') in (None,SESSION)]
-        messages=json.loads(run(CLI_PREFIX+['chat','messages',SESSION,'--output','json'])) if (candidates or queued) and args.kind=='chat' else [dict(role='user',task_id=t['id'],created_at=t['started_at']) for t in candidates]
+        messages=read_chat_messages(session) if (candidates or queued) and args.kind=='chat' else [dict(role='user',task_id=t['id'],created_at=t['started_at']) for t in candidates]
         now=time.time()
         if args.apply:
             for task in queued:
@@ -366,7 +409,7 @@ def main():
                     log('delay_alert_error',error=type(exc).__name__); continue
                 safe_alert_delay(task,qage,'배정 대기',state,statepath,now)
         for task in candidates:
-            age=stall_age(task,messages,now)
+            age=scan_stall_age(task,messages,now,state,statepath,args.apply)
             if age is None or age<510: continue
             if still_working(task,age,now):
                 if args.apply and args.kind=='chat':
@@ -391,24 +434,28 @@ def main():
                     notify(('[NEX-1561 테스트] ' if args.kind=='direct' else '')+'아이유 반복 멈춤 — 원인 후보: '+', '.join(names))
                     previous['repeat_alerted']=True
             else:
-                # Persist cooldown before side effects to avoid repeated kills after a crash.
-                previous=dict(recovered_at=now,repeat_alerted=False,task=task['id'])
-                task_state[task_id] = previous
-                tmp=statepath.with_suffix('.tmp'); tmp.write_text(json.dumps(state)); tmp.replace(statepath)
-                try: notify(('[NEX-1561 테스트] ' if args.kind=='direct' else '')+'아이유 응답 지연 — 복구 중')
-                except Exception as exc: log('notification_failed', error=type(exc).__name__)
                 fresh_tasks=scheduling_tasks('--task-id', task['id'])
                 fresh=next((t for t in fresh_tasks if t['id']==task['id'] and t['status']=='running'),None)
-                fresh_messages=json.loads(run(CLI_PREFIX+['chat','messages',SESSION,'--output','json'])) if args.kind=='chat' else messages
+                fresh_messages=read_chat_messages(session) if args.kind=='chat' else messages
                 original = pending_input(task, messages) if args.kind == 'chat' else None
                 current = pending_input(task, fresh_messages) if args.kind == 'chat' else None
                 if args.kind == 'chat' and (not current or not original or current['id'] != original['id']):
                     log('recovery_aborted_stale',task=task_id); continue
+                checked_at = time.time()
+                fresh_age = scan_stall_age(fresh, fresh_messages, checked_at, state, statepath, True) if fresh else None
+                if fresh_age is None or fresh_age < 510 or still_working(fresh, fresh_age, checked_at):
+                    log('recovery_aborted_stale',task=task_id); continue
                 fresh_rows=processes()
-                if not fresh or not overdue(fresh,fresh_messages,time.time()) or not same(fresh_rows,root,rows[root]) or match(fresh,fresh_rows)!=root:
-                    log('recovery_aborted_stale',task=task['id']); continue
+                if not same(fresh_rows,root,rows[root]) or match(fresh,fresh_rows)!=root:
+                    log('recovery_aborted_stale',task=task_id); continue
+                # Persist cooldown before attempting termination.
+                previous=dict(recovered_at=now,repeat_alerted=False,task=task_id)
+                task_state[task_id] = previous
+                tmp=statepath.with_suffix('.tmp'); tmp.write_text(json.dumps(state)); tmp.replace(statepath)
                 try:
                     terminate(root,fresh_rows)
+                    try: notify(('[NEX-1561 테스트] ' if args.kind=='direct' else '')+'아이유 응답 지연 — 복구 중')
+                    except Exception as exc: log('notification_failed', error=type(exc).__name__)
                     for attempt in range(4):
                         after=scheduling_tasks('--task-id', task['id'])
                         status=next((t['status'] for t in after if t['id']==task['id']),'missing')
