@@ -134,3 +134,21 @@ func TestRedisWebhookIPRateLimiter_HasSeparateBudgetFromTokenLimiter(t *testing.
 		t.Fatal("IP limiter third request should be rejected")
 	}
 }
+
+func TestRedisWebhookRateLimiter_CountsRequestsWithSameScore(t *testing.T) {
+	rdb := newRedisTestClient(t)
+	defer rdb.Close()
+
+	ctx := context.Background()
+	for index, member := range []string{"first", "second", "third"} {
+		want := 1
+		if index == 2 {
+			want = 0
+		}
+		got, err := webhookLimiterAllowScript.Run(ctx, rdb, []string{"same-score"},
+			int64(1760000000000000000), int64(1759999940000000000), 2, 120, member).Int()
+		if err != nil || got != want {
+			t.Fatalf("request %d: got %d, error %v, want %d", index+1, got, err, want)
+		}
+	}
+}

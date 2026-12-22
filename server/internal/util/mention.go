@@ -1,6 +1,9 @@
 package util
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
 
 // Mention represents a parsed @mention from markdown content.
 type Mention struct {
@@ -44,4 +47,26 @@ func HasMentionAll(mentions []Mention) bool {
 		}
 	}
 	return false
+}
+
+// CommentCanWakeAgent prevents comments from resurrecting work on terminal
+// issues. While blocked, only a member's explicit agent mention can wake work;
+// controller notices, agent comments, and unmentioned comments stay silent.
+func CommentCanWakeAgent(status, actorType, content string) bool {
+	switch status {
+	case "done", "cancelled":
+		return false
+	case "blocked":
+		if actorType != "member" || strings.HasSuffix(strings.TrimSpace(content), "<!-- chain-controller -->") {
+			return false
+		}
+		for _, mention := range ParseMentions(content) {
+			if mention.Type == "agent" {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }

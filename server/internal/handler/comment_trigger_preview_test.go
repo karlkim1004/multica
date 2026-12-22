@@ -645,3 +645,37 @@ func TestCommentTriggerWaitsForConcurrentIssueCompletion(t *testing.T) {
 		t.Fatalf("comment queued %d tasks after issue completion; want 0", queued)
 	}
 }
+
+func TestBlockedIssueIgnoresControllerNoticeButStartsMemberMention(t *testing.T) {
+	ctx := context.Background()
+	agentID := seededReadyAgentID(t)
+	issueID := createCommentTriggerPreviewIssue(t, "blocked issue notice", "agent", agentID)
+	if _, err := testPool.Exec(ctx, "UPDATE issue SET status = 'blocked' WHERE id = $1", issueID); err != nil {
+		t.Fatal(err)
+	}
+
+	mention := "[@Worker](mention://agent/" + agentID + ") please check"
+	notice := mention + "\n\n<!-- chain-controller -->"
+	preview := previewCommentTriggersForTest(t, issueID, map[string]any{"content": notice})
+	commentID := postCommentForTriggerPreviewTest(t, issueID, map[string]any{"content": notice})
+	if count := taskCountFor(t, issueID, agentID); commentID == "" || count != 0 || len(preview.Agents) != 0 {
+		t.Fatalf("controller notice: comment=%q tasks=%d preview=%+v", commentID, count, preview)
+	}
+
+	preview = previewCommentTriggersForTest(t, issueID, map[string]any{"content": mention})
+	commentID = postCommentForTriggerPreviewTest(t, issueID, map[string]any{"content": mention})
+	if count := taskCountFor(t, issueID, agentID); count != 1 || len(preview.Agents) != 1 {
+		t.Fatalf("member mention: tasks=%d preview=%+v", count, preview)
+	}
+	var taskID string
+	if err := testPool.QueryRow(ctx, `
+		UPDATE agent_task_queue SET status = 'dispatched', dispatched_at = now()
+		WHERE trigger_comment_id = $1 AND status = 'queued' RETURNING id
+	`, commentID).Scan(&taskID); err != nil {
+		t.Fatal(err)
+	}
+	task, err := testHandler.TaskService.StartTask(ctx, parseUUID(taskID))
+	if err != nil || task.Status != "running" || !task.StartedAt.Valid {
+		t.Fatalf("start explicit member mention: task=%+v err=%v", task, err)
+	}
+}
