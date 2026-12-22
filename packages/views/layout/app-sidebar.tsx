@@ -1,9 +1,11 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { cn } from "@multica/ui/lib/utils";
 import { useScrollFade } from "@multica/ui/hooks/use-scroll-fade";
 import { AppLink, useNavigation } from "../navigation";
+import { useAttachmentPreview } from "../editor/attachment-preview-modal";
 import { HelpLauncher } from "./help-launcher";
 import {
   DndContext,
@@ -70,14 +72,14 @@ import { useCurrentWorkspace, useWorkspacePaths, paths } from "@multica/core/pat
 import { workspaceListOptions, myInvitationListOptions, workspaceKeys } from "@multica/core/workspace/queries";
 import { resolvePublicFileUrl } from "@multica/core/workspace/avatar-url";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { inboxKeys, deduplicateInboxItems } from "@multica/core/inbox/queries";
+import { useInboxUnreadCount } from "@multica/core/inbox/queries";
 import { api, ApiError } from "@multica/core/api";
 import { useModalStore } from "@multica/core/modals";
 import { useConfigStore } from "@multica/core/config";
 import { useMyRuntimesNeedUpdate } from "@multica/core/runtimes/hooks";
 import { pinListOptions } from "@multica/core/pins/queries";
 import { useDeletePin, useReorderPins } from "@multica/core/pins/mutations";
-import { issueDetailOptions } from "@multica/core/issues/queries";
+import { issueAttachmentsOptions, issueDetailOptions } from "@multica/core/issues/queries";
 import { projectDetailOptions } from "@multica/core/projects/queries";
 
 const NEXAI_WORDMARK = "NexAI";
@@ -102,7 +104,6 @@ function isNavActive(pathname: string, href: string): boolean {
 const EMPTY_PINS: PinnedItem[] = [];
 const EMPTY_WORKSPACES: Awaited<ReturnType<typeof api.listWorkspaces>> = [];
 const EMPTY_INVITATIONS: Awaited<ReturnType<typeof api.listMyInvitations>> = [];
-const EMPTY_INBOX: Awaited<ReturnType<typeof api.listInbox>> = [];
 
 // Nav items reference WorkspacePaths method names so they can be resolved
 // against the current workspace slug at render time (see AppSidebar body).
@@ -354,6 +355,51 @@ interface AppSidebarProps {
   headerStyle?: React.CSSProperties;
 }
 
+const SEO_DASHBOARD_WORKSPACE_ID = "4f5aea5a-329e-402f-90a5-152e1fac78ff";
+const SEO_DASHBOARD_ISSUE_ID = "12b59e10-79a3-4df6-8394-cfa5a909a65d";
+const SEO_DASHBOARD_FILENAME = "SEO_GEO_Dashboard.html";
+
+function SeoDashboardMenuItem() {
+  const { t } = useT("layout");
+  const { t: tEditor } = useT("editor");
+  const preview = useAttachmentPreview();
+  const queryClient = useQueryClient();
+  const openDashboard = useMutation({
+    mutationFn: async () => {
+      const attachments = await queryClient.fetchQuery({
+        ...issueAttachmentsOptions(SEO_DASHBOARD_ISSUE_ID),
+        staleTime: 0,
+      });
+      // The issue attachments endpoint returns oldest first.
+      const latest = attachments.slice().reverse().find(
+        (attachment) =>
+          attachment.filename === SEO_DASHBOARD_FILENAME &&
+          attachment.content_type?.split(";")[0]?.trim().toLowerCase() === "text/html",
+      );
+      if (!latest) throw new Error("SEO Dashboard attachment unavailable");
+      return latest;
+    },
+  });
+
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton
+        disabled={openDashboard.isPending}
+        aria-busy={openDashboard.isPending}
+        onClick={() => openDashboard.mutate(undefined, {
+          onSuccess: (attachment) => preview.open({ kind: "full", attachment }),
+          onError: () => toast.error(tEditor(($) => $.attachment.preview_failed)),
+        })}
+        className="text-muted-foreground hover:bg-sidebar-accent/70"
+      >
+        <BarChart3 />
+        <span>{t(($) => $.nav.seo_dashboard)}</span>
+      </SidebarMenuButton>
+      {preview.modal}
+    </SidebarMenuItem>
+  );
+}
+
 export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }: AppSidebarProps = {}) {
   const { t } = useT("layout");
   const { pathname, push } = useNavigation();
@@ -370,15 +416,7 @@ export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }
   const workspaceCreationDisabled = useConfigStore((s) => s.workspaceCreationDisabled);
 
   const wsId = workspace?.id;
-  const { data: inboxItems = EMPTY_INBOX } = useQuery({
-    queryKey: wsId ? inboxKeys.list(wsId) : ["inbox", "disabled"],
-    queryFn: () => api.listInbox(),
-    enabled: !!wsId,
-  });
-  const unreadCount = React.useMemo(
-    () => deduplicateInboxItems(inboxItems).filter((i) => !i.read).length,
-    [inboxItems],
-  );
+  const unreadCount = useInboxUnreadCount(wsId);
   const hasRuntimeUpdates = useMyRuntimesNeedUpdate(wsId);
   const { data: pinnedItems = EMPTY_PINS } = useQuery({
     ...pinListOptions(wsId ?? "", userId ?? ""),
@@ -673,6 +711,9 @@ export function AppSidebar({ topSlot, searchSlot, headerClassName, headerStyle }
                     </SidebarMenuItem>
                   );
                 })}
+                {workspace?.id === SEO_DASHBOARD_WORKSPACE_ID && (
+                  <SeoDashboardMenuItem key={workspace.slug} />
+                )}
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>

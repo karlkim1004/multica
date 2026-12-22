@@ -4,7 +4,7 @@ SELECT i.*,
 FROM inbox_item i
 LEFT JOIN issue iss ON iss.id = i.issue_id
 WHERE i.workspace_id = $1 AND i.recipient_type = $2 AND i.recipient_id = $3 AND i.archived = false
-ORDER BY i.created_at DESC;
+ORDER BY i.created_at DESC, i.id DESC;
 
 -- name: GetInboxItem :one
 SELECT * FROM inbox_item
@@ -44,6 +44,15 @@ RETURNING recipient_type, recipient_id;
 -- name: CountUnreadInbox :one
 SELECT count(*) FROM inbox_item
 WHERE workspace_id = $1 AND recipient_type = $2 AND recipient_id = $3 AND read = false AND archived = false;
+
+-- name: CountUnreadInboxGroups :one
+SELECT count(*) FROM (
+    SELECT DISTINCT ON (COALESCE(issue_id, id)) read
+    FROM inbox_item
+    WHERE workspace_id = $1 AND recipient_type = $2 AND recipient_id = $3 AND archived = false
+    ORDER BY COALESCE(issue_id, id), created_at DESC, id DESC
+) AS latest
+WHERE NOT latest.read;
 
 -- name: MarkAllInboxRead :execrows
 UPDATE inbox_item SET read = true

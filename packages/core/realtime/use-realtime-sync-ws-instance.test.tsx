@@ -60,6 +60,57 @@ describe("useRealtimeSync — ws instance change", () => {
     invalidateSpy = vi.spyOn(qc, "invalidateQueries");
   });
 
+  it("does not retain workspace task output when no timeline is mounted", () => {
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const receive = vi.mocked(ws.on).mock.calls.find(([type]) => type === "task:message")![1];
+    receive({ task_id: "other", seq: 1 });
+    expect(qc.getQueryState(chatKeys.taskMessages("other"))).toBeUndefined();
+
+    const key = chatKeys.taskMessages("seen");
+    qc.setQueryData(key, [{ task_id: "seen", seq: 1 }]);
+    receive({ task_id: "seen", seq: 2 });
+    expect(qc.getQueryData(key)).toHaveLength(1);
+    expect(qc.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
+  it("does not let a late response hide missed frames after closing", async () => {
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const key = chatKeys.taskMessages("closing");
+    let finish!: (data: number[]) => void;
+    const pending = new Promise<number[]>((resolve) => { finish = resolve; });
+    const queryFn = vi.fn().mockReturnValueOnce(pending).mockResolvedValue([1, 2]);
+    const open = () => renderHook(
+      () => useQuery({ queryKey: key, queryFn, staleTime: Infinity }),
+      { wrapper: createWrapper(qc) },
+    );
+    open().unmount();
+    const receive = vi.mocked(ws.on).mock.calls.find(([type]) => type === "task:message")![1];
+    receive({ task_id: "closing", seq: 2 });
+    finish([1]);
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+    const reopened = open();
+    await waitFor(() => expect(reopened.result.current.data).toEqual([1, 2]));
+    reopened.unmount();
+  });
+
+  it("keeps a read-only transcript live only while mounted", () => {
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const key = chatKeys.taskMessages("open");
+    const dialog = renderHook(() => useQuery({ queryKey: key, enabled: false }), {
+      wrapper: createWrapper(qc),
+    });
+    const receive = vi.mocked(ws.on).mock.calls.find(([type]) => type === "task:message")![1];
+    for (const seq of [2, 1, 2]) receive({ task_id: "open", seq });
+    expect(qc.getQueryData(key)).toEqual([{ task_id: "open", seq: 1 }, { task_id: "open", seq: 2 }]);
+    dialog.unmount();
+    receive({ task_id: "open", seq: 3 });
+    expect(qc.getQueryData(key)).toHaveLength(2);
+    expect(qc.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
   it("converges active issue, inbox and failed-task consumers after a disconnected interval", async () => {
     const sockets: FakeSocket[] = [];
     class FakeSocket {

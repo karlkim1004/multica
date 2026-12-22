@@ -112,12 +112,17 @@ export function pendingChatTaskOptions(sessionId: string) {
 /**
  * Timeline for a single task — rendered by both the live chat view (while a
  * task is running) and AssistantMessage (for completed tasks). WS
- * `task:message` events seed this cache in real time via useRealtimeSync.
+ * `task:message` events update mounted timelines in real time via useRealtimeSync.
  */
 export function taskMessagesOptions(taskId: string) {
   return queryOptions({
     queryKey: chatKeys.taskMessages(taskId),
-    queryFn: () => api.listTaskMessages(taskId),
+    queryFn: async ({ client, queryKey }) => {
+      const messages = await api.listTaskMessages(taskId);
+      // Live frames may have arrived while the initial load or backfill ran.
+      const live = client.getQueryData<TaskMessagePayload[]>(queryKey);
+      return live ? mergeTaskMessagesBySeq(live, messages) : messages;
+    },
     enabled: isTaskMessageTaskId(taskId),
     staleTime: Infinity,
   });
