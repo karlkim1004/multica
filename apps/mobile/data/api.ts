@@ -99,6 +99,7 @@ import {
   EMPTY_USER,
   EMPTY_WORKSPACE_LIST,
   InboxListSchema,
+  InboxUnreadCountSchema,
   NotificationPreferenceResponseSchema,
   ListLabelsResponseSchema,
   ListProjectResourcesResponseSchema,
@@ -426,6 +427,15 @@ class ApiClient {
     return parseWithFallback(raw, InboxListSchema, EMPTY_INBOX_LIST, {
       endpoint: "listInbox",
     });
+  }
+
+  async getInboxUnreadCount(opts?: { signal?: AbortSignal }): Promise<{ count: number }> {
+    return this.fetchValidated(
+      "/api/inbox/unread-count?grouped=true",
+      InboxUnreadCountSchema,
+      { count: 0 },
+      opts,
+    );
   }
 
   async markInboxRead(id: string): Promise<InboxItem> {

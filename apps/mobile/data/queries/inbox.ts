@@ -1,5 +1,5 @@
 import { queryOptions } from "@tanstack/react-query";
-import { api } from "@/data/api";
+import { api } from "../api";
 
 /**
  * Inbox cache key factory.
@@ -12,11 +12,20 @@ export const inboxKeys = {
   all: (wsId: string | null) => ["inbox", wsId] as const,
   list: (wsId: string | null) =>
     [...inboxKeys.all(wsId), "list"] as const,
+  unreadCount: (wsId: string | null) =>
+    [...inboxKeys.all(wsId), "unread-count"] as const,
 };
 
-export const inboxListOptions = (wsId: string | null) =>
+export const inboxListOptions = (wsId: string | null, isFocused: boolean) =>
   queryOptions({
     queryKey: inboxKeys.list(wsId),
     queryFn: ({ signal }) => api.listInbox({ signal }),
+    enabled: !!wsId && isFocused,
+  });
+
+export const inboxUnreadCountOptions = (wsId: string | null) =>
+  queryOptions({
+    queryKey: inboxKeys.unreadCount(wsId),
+    queryFn: ({ signal }) => api.getInboxUnreadCount({ signal }),
     enabled: !!wsId,
   });

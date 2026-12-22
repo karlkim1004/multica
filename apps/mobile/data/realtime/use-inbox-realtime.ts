@@ -3,7 +3,7 @@
  *
  * Two subscription groups:
  *
- * 1. `inbox:*` events → invalidate the inbox query. inbox payloads are
+ * 1. `inbox:*` events → invalidate the inbox queries. inbox payloads are
  *    small and (apart from inbox:new) rare, so refetching is cheaper than
  *    maintaining per-event patchers. Multi-device parity: subscribing to
  *    inbox:read / inbox:archived means a read/archive on web reaches
@@ -19,7 +19,7 @@
  *        issue, otherwise tapping the orphan row 404s on issue/[id].
  *    Web does the same in `packages/core/inbox/ws-updaters.ts`.
  *
- * Reconnect: invalidate the list (we may have missed events while down;
+ * Reconnect: invalidate the inbox queries (we may have missed events while down;
  * no replay buffer in v1).
  */
 import { useQueryClient } from "@tanstack/react-query";
@@ -36,10 +36,10 @@ export function useInboxRealtime() {
   useWSSubscriptions(
     (ws, wsId) => {
       const invalidate = () =>
-        qc.invalidateQueries({ queryKey: inboxKeys.list(wsId) });
+        qc.invalidateQueries({ queryKey: inboxKeys.all(wsId) });
 
       return [
-        // Inbox-domain events: refetch the small inbox list.
+        // Refresh the badge and the list when its tab is focused.
         ws.on("inbox:new", invalidate),
         ws.on("inbox:read", invalidate),
         ws.on("inbox:archived", invalidate),
@@ -57,6 +57,7 @@ export function useInboxRealtime() {
         }),
         ws.on("issue:deleted", (payload) => {
           dropInboxItemsByIssue(qc, wsId, payload.issue_id);
+          qc.invalidateQueries({ queryKey: inboxKeys.unreadCount(wsId) });
         }),
 
         // After a reconnect we don't know what we missed during the
