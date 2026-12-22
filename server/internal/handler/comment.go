@@ -1200,26 +1200,9 @@ func (h *Handler) triggerTasksForComment(ctx context.Context, issue db.Issue, co
 		}
 		issue = latest
 	}
-	if !commentCanWakeAgent(issue.Status, actorType, comment.Content) || isNoteComment(comment.Content) {
-		return
-	}
 	triggers := h.computeCommentAgentTriggers(ctx, issue, comment.Content, parentComment, actorType, actorID, commentTriggerComputeOptions{})
 	triggers = filterSuppressedCommentAgentTriggers(triggers, suppressAgentIDs)
-	// Trigger computation can query several related records. Re-check the
-	// issue immediately before enqueue so a status transition during that work
-	// cannot wake an issue from a stale snapshot.
-	if h.Queries != nil {
-		latest, err := h.Queries.GetIssue(ctx, issue.ID)
-		if err != nil {
-			slog.Warn("reload issue before comment-trigger enqueue failed",
-				"issue_id", uuidToString(issue.ID), "error", err)
-			return
-		}
-		if !commentCanWakeAgent(latest.Status, actorType, comment.Content) {
-			return
-		}
-	}
-	h.enqueueCommentAgentTriggers(ctx, issue, comment.ID, triggers)
+	h.enqueueCommentAgentTriggers(ctx, issue, comment, actorType, triggers)
 }
 
 // commentCanWakeAgent prevents comments from resurrecting work on terminal
@@ -1267,43 +1250,22 @@ func filterSuppressedCommentAgentTriggers(triggers []commentAgentTrigger, suppre
 	return filtered
 }
 
-func (h *Handler) enqueueCommentAgentTriggers(ctx context.Context, issue db.Issue, triggerCommentID pgtype.UUID, triggers []commentAgentTrigger) {
+func (h *Handler) enqueueCommentAgentTriggers(ctx context.Context, issue db.Issue, comment db.Comment, actorType string, triggers []commentAgentTrigger) {
+	canWake := func(status string) bool {
+		return commentCanWakeAgent(status, actorType, comment.Content)
+	}
 	for _, trigger := range triggers {
-		switch trigger.Source {
-		case commentTriggerSourceIssueAssignee:
-			if trigger.Squad != nil {
-				if _, err := h.TaskService.EnqueueTaskForSquadLeader(ctx, issue, trigger.Agent.ID, triggerCommentID); err != nil {
-					slog.Warn("enqueue squad leader task failed",
-						"issue_id", uuidToString(issue.ID),
-						"squad_id", uuidToString(trigger.Squad.ID),
-						"leader_id", uuidToString(trigger.Agent.ID),
-						"error", err)
-				}
-				continue
-			}
-			if _, err := h.TaskService.EnqueueTaskForIssue(ctx, issue, triggerCommentID); err != nil {
-				slog.Warn("enqueue agent task on comment failed", "issue_id", uuidToString(issue.ID), "error", err)
-			}
-		case commentTriggerSourceMentionSquadLeader:
-			if _, err := h.TaskService.EnqueueTaskForSquadLeader(ctx, issue, trigger.Agent.ID, triggerCommentID); err != nil {
-				slog.Warn("enqueue squad leader mention task failed",
-					"issue_id", uuidToString(issue.ID),
-					"agent_id", uuidToString(trigger.Agent.ID),
-					"error", err)
-			}
-		case commentTriggerSourceMentionAgent:
-			if _, err := h.TaskService.EnqueueTaskForMention(ctx, issue, trigger.Agent.ID, triggerCommentID); err != nil {
-				slog.Warn("enqueue mention agent task failed",
-					"issue_id", uuidToString(issue.ID),
-					"agent_id", uuidToString(trigger.Agent.ID),
-					"error", err)
-			}
+		if err := h.TaskService.EnqueueTaskForComment(ctx, issue, trigger.Agent.ID, comment.ID, trigger.Squad != nil, canWake); err != nil {
+			slog.Warn("enqueue comment-triggered task failed",
+				"issue_id", uuidToString(issue.ID),
+				"agent_id", uuidToString(trigger.Agent.ID),
+				"error", err)
 		}
 	}
 }
 
 func (h *Handler) computeCommentAgentTriggers(ctx context.Context, issue db.Issue, content string, parentComment *db.Comment, actorType, actorID string, opts commentTriggerComputeOptions) []commentAgentTrigger {
-	if isNoteComment(content) {
+	if isNoteComment(content) || !commentCanWakeAgent(issue.Status, actorType, content) {
 		return nil
 	}
 
