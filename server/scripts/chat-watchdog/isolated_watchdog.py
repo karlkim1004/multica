@@ -40,6 +40,6 @@ if __name__ == "__main__":
     watchdog.host_resources = lambda: {}
     watchdog.watchdog_endpoint = lambda: "http://server:8080"
     watchdog.match = match_fixture
-    watchdog.notify = lambda _: watchdog.log("notification_fixture")
+    watchdog.notify = lambda message: watchdog.log("notification_fixture", message=message)
     sys.argv = [sys.argv[0], "--apply"]
     watchdog.main()

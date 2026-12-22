@@ -14,6 +14,7 @@ import (
 
 type ChatWatchdogRecovery struct {
 	Status            string     `json:"status"`
+	Reason            string     `json:"reason,omitempty"`
 	MessageID         string     `json:"message_id,omitempty"`
 	MessageAt         *time.Time `json:"message_at,omitempty"`
 	OriginalTaskID    string     `json:"original_task_id"`
@@ -125,16 +126,26 @@ func RecoverWatchdogChat(ctx context.Context, starter TxStarter, sessionID, task
 	}
 	terminatedAt := parent.CompletedAt.Time.UTC()
 	result.TerminatedAt = &terminatedAt
-	var eligible bool
+	var eligible, followupPending bool
 	err = tx.QueryRow(ctx, `SELECT
 		EXISTS (SELECT 1 FROM agent WHERE id = $3 AND runtime_id = $4 AND archived_at IS NULL)
 		AND NOT EXISTS (SELECT 1 FROM chat_message WHERE chat_session_id = $1 AND role = 'user'
 			AND (created_at, id) > ($5, $6))
 		AND NOT EXISTS (SELECT 1 FROM agent_task_queue WHERE chat_session_id = $1
-			AND (parent_task_id = $2 OR status IN ('queued','dispatched','running','waiting_local_directory')))`,
-		sessionID, taskID, parent.AgentID, parent.RuntimeID, messageAt, messageID).Scan(&eligible)
-	if err != nil || !eligible {
+			AND (parent_task_id = $2 OR status IN ('queued','dispatched','running','waiting_local_directory'))),
+        EXISTS (SELECT 1 FROM chat_message m
+            JOIN agent_task_queue t ON t.id = m.task_id AND t.chat_session_id = m.chat_session_id
+            WHERE m.chat_session_id = $1 AND m.role = 'user' AND (m.created_at, m.id) > ($5, $6)
+            AND t.id <> $2 AND t.status IN ('queued','dispatched','running','waiting_local_directory','completed'))`,
+		sessionID, taskID, parent.AgentID, parent.RuntimeID, messageAt, messageID).Scan(&eligible, &followupPending)
+	if err != nil {
 		return result, err
+	}
+	if !eligible {
+		if followupPending {
+			result.Reason = "followup_pending"
+		}
+		return result, nil
 	}
 
 	child, err := q.CreateRetryTask(ctx, taskID)

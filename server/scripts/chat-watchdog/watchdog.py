@@ -83,7 +83,10 @@ def read_chat_messages(session):
     except CommandTimedOut:
         log('chat_messages_retry', scan_id=CURRENT_SCAN_ID, timeout_sec=5)
         output = run(args, timeout=5)
-    return json.loads(output)
+    messages = json.loads(output)
+    if not isinstance(messages, list):
+        raise ValueError("invalid chat message list")
+    return messages
 
 def host_resources():
     sample={}
@@ -144,10 +147,8 @@ def watchdog_request(task_id, message_id, method):
 def pending_input(task, messages):
     # The API orders the rows by the database timestamp. Its serialized
     # timestamps have second precision, so sorting again can reorder inputs.
-    latest = next((msg for msg in reversed(messages) if msg.get("role") == "user"), None)
-    if latest and latest.get("task_id") == task["id"]:
-        return latest
-    return None
+    return next((msg for msg in messages
+                 if msg.get("role") == "user" and msg.get("task_id") == task["id"]), None)
 
 
 class AnswerLookupFailed(RuntimeError):
@@ -179,6 +180,8 @@ def recover_chat(task_id, message_id):
         result = watchdog_request(task_id, message_id, "POST")
         log("server_chat_recovery", **result)
         if result["status"] in ("recovered", "already_answered"):
+            return
+        if result["status"] == "ineligible" and result.get("reason") == "followup_pending":
             return
         reason = "ineligible"
     except Exception:
@@ -316,6 +319,33 @@ def safe_alert_delay(*args, **kwargs):
     try: alert_delay(*args, **kwargs)
     except Exception as exc: log('delay_alert_error',error=type(exc).__name__)
 
+def persist_state(state, statepath):
+    tmp = statepath.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state))
+    tmp.replace(statepath)
+
+
+def scan_chat_messages(session, state, statepath, apply):
+    try:
+        return read_chat_messages(session)
+    except (RuntimeError, OSError, ValueError) as exc:
+        log("chat_messages_failed", scan_id=CURRENT_SCAN_ID, error=type(exc).__name__)
+        if not apply:
+            return None
+        outage = state.setdefault("chat_messages_outage", {})
+        outage["failed_scans"] = min(3, outage.get("failed_scans", 0) + 1)
+        persist_state(state, statepath)
+        if outage["failed_scans"] == 3 and not outage.get("notified"):
+            try:
+                notify("아이유 응답 지연 — 메시지 목록 조회 장애로 자동 복구를 보류했습니다.")
+            except Exception as notify_error:
+                log("notification_failed", error=type(notify_error).__name__)
+            else:
+                outage["notified"] = True
+                persist_state(state, statepath)
+        return None
+
+
 def scan_stall_age(task, messages, now, state, statepath, apply):
     try:
         return stall_age(task, messages, now)
@@ -400,7 +430,13 @@ def main():
         queued=[t for t in tasks if args.kind=='chat' and t.get('kind')=='chat'
                 and t.get('status') in ('queued','dispatched','waiting_local_directory') and t.get('created_at')
                 and time.time()-stamp(t['created_at'])>=510 and t.get('chat_session_id') in (None,SESSION)]
-        messages=read_chat_messages(session) if (candidates or queued) and args.kind=='chat' else [dict(role='user',task_id=t['id'],created_at=t['started_at']) for t in candidates]
+        read_messages = args.kind == 'chat' and bool(candidates or queued)
+        if read_messages:
+            messages = scan_chat_messages(session, state, statepath, args.apply)
+            if messages is None:
+                return
+        else:
+            messages = [dict(role='user', task_id=t['id'], created_at=t['started_at']) for t in candidates]
         now=time.time()
         if args.apply:
             for task in queued:
@@ -436,7 +472,9 @@ def main():
             else:
                 fresh_tasks=scheduling_tasks('--task-id', task['id'])
                 fresh=next((t for t in fresh_tasks if t['id']==task['id'] and t['status']=='running'),None)
-                fresh_messages=read_chat_messages(session) if args.kind=='chat' else messages
+                fresh_messages = scan_chat_messages(session, state, statepath, True) if read_messages else messages
+                if fresh_messages is None:
+                    return
                 original = pending_input(task, messages) if args.kind == 'chat' else None
                 current = pending_input(task, fresh_messages) if args.kind == 'chat' else None
                 if args.kind == 'chat' and (not current or not original or current['id'] != original['id']):
@@ -474,6 +512,8 @@ def main():
                         alert_recovery_failure(task_id, "terminal_state_unconfirmed")
             task_state[task_id] = previous
             tmp=statepath.with_suffix('.tmp'); tmp.write_text(json.dumps(state)); tmp.replace(statepath)
+        if read_messages and args.apply and state.pop("chat_messages_outage", None) is not None:
+            persist_state(state, statepath)
         log('scan',scan_id=scan_id,running_chats=len(candidates),apply=args.apply)
 if __name__=='__main__':
     try: main()

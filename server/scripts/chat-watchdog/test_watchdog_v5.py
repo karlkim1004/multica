@@ -17,7 +17,7 @@ class WatchdogRecoveryTests(unittest.TestCase):
         latest = dict(earlier, id="a", task_id="new")
         notice = dict(latest, role="assistant")
         self.assertIs(watchdog.pending_input({"id": "new"}, [earlier, latest, notice]), latest)
-        self.assertIsNone(watchdog.pending_input({"id": "old"}, [earlier, latest, notice]))
+        self.assertIs(watchdog.pending_input({"id": "old"}, [earlier, latest, notice]), earlier)
 
     @patch.object(watchdog, "SESSION", "10000000-0000-4000-8000-000000000001")
     @patch.object(watchdog, "build_opener")
@@ -63,7 +63,8 @@ class WatchdogRecoveryTests(unittest.TestCase):
 
 class WatchdogScanTests(unittest.TestCase):
     def setUp(self):
-        stack = self.enterContext(ExitStack())
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         self.base = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         (self.base / "state").mkdir()
         self.statepath = self.base / "state/chat-watchdog.json"
@@ -146,6 +147,46 @@ class WatchdogScanTests(unittest.TestCase):
         self.terminate.assert_called_once()
         self.notify.assert_called_once()
         self.assertIn("복구 중", self.notify.call_args.args[0])
+
+    def test_pending_followup_keeps_original_eligible_for_detection(self):
+        followup = dict(self.message, id="followup", task_id="queued")
+        with patch.object(watchdog, "read_chat_messages", return_value=[self.message, followup]):
+            self.open.side_effect = [
+                StringIO('{"status":"pending"}'), StringIO('{"status":"pending"}'),
+                StringIO('{"status":"ineligible","reason":"followup_pending"}'),
+            ]
+            self.tasks.side_effect = [[self.task], [self.task], [dict(self.task, status="failed")]]
+            watchdog.main()
+        self.terminate.assert_called_once()
+        self.assertEqual(self.methods(), ["GET", "GET", "POST"])
+        self.assertTrue(all(call.args[0].full_url.endswith(self.message_id)
+                            for call in self.open.call_args_list))
+        self.notify.assert_called_once()
+        self.assertIn("복구 중", self.notify.call_args.args[0])
+
+    def test_message_list_outage_counts_scans_until_recovery(self):
+        failure = RuntimeError("private fixture")
+        with patch.object(watchdog, "read_chat_messages", side_effect=[
+            failure, failure, failure, failure, [], failure, failure, failure,
+        ]):
+            for expected in [0, 0, 1, 1, 1, 1, 1, 2]:
+                watchdog.main()
+                self.assertEqual(self.notify.call_count, expected)
+        self.assertIn("메시지 목록 조회 장애", self.notify.call_args.args[0])
+        self.assertNotIn("private", self.notify.call_args.args[0])
+        self.terminate.assert_not_called()
+        self.open.assert_not_called()
+
+    def test_message_list_revalidation_failures_count_once_per_scan(self):
+        self.open.side_effect = lambda *_args, **_kwargs: StringIO('{"status":"pending"}')
+        with patch.object(watchdog, "read_chat_messages", side_effect=[
+            [self.message], RuntimeError("fixture"),
+        ] * 4):
+            for expected in [0, 0, 1, 1]:
+                watchdog.main()
+                self.assertEqual(self.notify.call_count, expected)
+        self.assertEqual(self.methods(), ["GET"] * 4)
+        self.terminate.assert_not_called()
 
     def test_direct_issue_does_not_call_chat_api(self):
         direct = dict(self.task, kind="direct", issue_id="fixture", started_at=self.message["created_at"])

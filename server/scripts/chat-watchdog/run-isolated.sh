@@ -3,6 +3,8 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 out=$(realpath -m "${1:-$(mktemp -d /tmp/nex4215.XXXXXX)}")
+scenario=${2:-queued}
+[[ "$scenario" == queued || "$scenario" == retry ]] || { echo 'Expected queued or retry.' >&2; exit 1; }
 mkdir -p "$out"
 [[ -z "$(ls -A "$out")" ]] || { echo 'Use an empty output directory.' >&2; exit 1; }
 tag="nex4215-$(basename "$(mktemp -d /tmp/nex4205-id.XXXXXX)" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
@@ -56,6 +58,7 @@ cp "$root/server/scripts/chat-watchdog/"{isolated_watchdog,watchdog}.py "$out/"
 install -m 0755 "$root/server/scripts/chat-watchdog/fixture_claude.py" "$out/bin/claude"
 printf '%s\n' NEX4205_INPUT_ONE > "$out/input-one"
 printf '%s\n' NEX4205_INPUT_TWO > "$out/input-two"
+printf '%s\n' NEX4215_FOLLOWUP > "$out/followup"
 
 docker run --rm --mount "$fixture_mount" --mount "type=bind,source=$root/server,target=/src,readonly" -w /src "$go_image" \
     sh -ec 'go build -o /fixture/bin/ ./cmd/migrate ./cmd/server ./cmd/multica
@@ -125,8 +128,13 @@ wait_until task_answered "$first_task"
 multica chat send "$retry" --content-file /fixture/input-two | tee "$out/input-two.json"
 second_task=$(jq -er .task_id "$out/input-two.json")
 wait_until provider_waiting
-# A preceding assistant notice arrives after the second input. It does not
-# complete that task and must not prevent watchdog detection.
+if [[ "$scenario" == queued ]]; then
+    multica chat send "$retry" --content-file /fixture/followup | tee "$out/followup.json"
+    followup_task=$(jq -er .task_id "$out/followup.json")
+    [[ "$followup_task" != "$second_task" ]]
+    [[ $(pg -Atc "SELECT status FROM agent_task_queue WHERE id='$followup_task'") == queued ]]
+fi
+# An intermediate notice does not complete the stalled task.
 pg -c "INSERT INTO chat_message(chat_session_id,role,content,task_id) VALUES ('$retry','assistant','Fixture intermediate notice','$second_task')"
 second_message=$(jq -er .message_id "$out/input-two.json")
 request POST "$retry" "$second_task" "$second_message" | jq -e '.status == "ineligible"'
@@ -136,18 +144,32 @@ sleep 510
 docker exec "${cli_env[@]}" "$tag-daemon" \
     python3 /fixture/isolated_watchdog.py "$agent" "$retry" | tee "$out/watchdog.raw.jsonl"
 event=$(jq -ces 'map(select(.event == "server_chat_recovery")) | if length == 1 then .[0] else error("expected one recovery") end' "$out/watchdog.raw.jsonl")
-child=$(jq -er .replacement_task_id <<< "$event")
-wait_until task_answered "$child"
-request POST "$retry" "$second_task" "$second_message" | tee "$out/duplicate-and-answer.json"
-jq -e --arg original "$second_task" --arg child "$child" --arg message "$(jq -er .message_id "$out/input-two.json")" \
-    '.status == "recovered" and .original_task_id == $original and .message_id == $message and .replacement_task_id == $child and .answer_id' "$out/duplicate-and-answer.json" >/dev/null
+if [[ "$scenario" == queued ]]; then
+    jq -e --arg task "$second_task" --arg message "$second_message" \
+        '.status == "ineligible" and .reason == "followup_pending" and .original_task_id == $task and .message_id == $message and (has("replacement_task_id")|not)' <<< "$event"
+    wait_until task_answered "$followup_task"
+    jq -e --arg task "$followup_task" '.task == $task and .both_pending_inputs' "$out/provider-state/followup.json"
+    [[ $(pg -Atc "SELECT status FROM agent_task_queue WHERE id='$second_task'") == failed ]]
+    [[ $(pg -Atc "SELECT count(*) FROM agent_task_queue WHERE parent_task_id='$second_task'") == 0 ]]
+    [[ $(pg -Atc "SELECT content FROM chat_message WHERE task_id='$followup_task' AND role='assistant'") == NEX4215_ANSWER_BOTH ]]
+    jq -se 'map(select(.event == "notification_fixture")) | length == 1 and .[0].message == "아이유 응답 지연 — 복구 중"' "$out/watchdog.raw.jsonl"
+else
+    child=$(jq -er .replacement_task_id <<< "$event")
+    wait_until task_answered "$child"
+    request POST "$retry" "$second_task" "$second_message" | tee "$out/duplicate-and-answer.json"
+    jq -e --arg original "$second_task" --arg child "$child" --arg message "$second_message" \
+        '.status == "recovered" and .original_task_id == $original and .message_id == $message and .replacement_task_id == $child and .answer_id' "$out/duplicate-and-answer.json" >/dev/null
+    [[ $(pg -Atc "SELECT count(*) FROM agent_task_queue WHERE parent_task_id='$second_task'") == 1 ]]
+    [[ $(pg -Atc "SELECT content FROM chat_message WHERE task_id='$child' AND role='assistant'") == NEX4205_ANSWER_TWO ]]
+fi
 pg -P pager=off -c "SELECT id, status, parent_task_id, runtime_id, created_at, started_at, completed_at FROM agent_task_queue ORDER BY created_at" \
     -c "SELECT id, role, task_id, failure_reason, btrim(content,E'\n') AS content, created_at FROM chat_message ORDER BY created_at" | tee "$out/postgres.raw.txt"
-[[ $(pg -Atc "SELECT count(*) FROM agent_task_queue WHERE parent_task_id='$second_task'") == 1 ]]
 [[ $(pg -Atc "SELECT count(*) FROM agent_task_queue WHERE parent_task_id='$control_task'") == 0 ]]
-[[ $(pg -Atc "SELECT count(*) FROM chat_message WHERE chat_session_id='$retry' AND role='user'") == 2 ]]
-[[ $(pg -Atc "SELECT content FROM chat_message WHERE task_id='$child' AND role='assistant'") == NEX4205_ANSWER_TWO ]]
 docker logs "$tag-server" 2>&1 | awk -v message="$second_message" '/chat watchdog recovery/ && index($0,message) {print}' | tee "$out/audit.raw.txt"
-grep -q 'outcome=recovered' "$out/audit.raw.txt"
 grep -q 'outcome=ineligible' "$out/audit.raw.txt"
-echo 'PASS: exactly one recovery, duplicate ID stable, answered input skipped, dedicated daemon consumed recovery'
+if [[ "$scenario" == retry ]]; then
+    grep -q 'outcome=recovered' "$out/audit.raw.txt"
+    echo 'PASS: exactly one recovery, duplicate ID stable, answered input skipped'
+else
+    echo 'PASS: original stalled task detected, no duplicate, queued task received both unanswered inputs, no resend notification'
+fi
