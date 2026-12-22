@@ -379,3 +379,80 @@ func TestStartTaskRechecksBlockedIssue(t *testing.T) {
 		t.Fatalf("task status=%s started=%v err=%v", task.Status, task.StartedAt.Valid, err)
 	}
 }
+
+func TestResumeBlockedIssueEnqueue(t *testing.T) {
+	agentID := seededReadyAgentID(t)
+	for _, mode := range []string{"single", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			update := func(issueID string, body map[string]any, taskID string) {
+				t.Helper()
+				w := httptest.NewRecorder()
+				req := withURLParam(newRequest("PATCH", "/api/issues/"+issueID, body), "id", issueID)
+				handler := testHandler.UpdateIssue
+				if mode == "batch" {
+					req = newRequest("POST", "/api/issues/batch-update?workspace_id="+testWorkspaceID, map[string]any{
+						"issue_ids": []string{issueID}, "updates": body,
+					})
+					handler = testHandler.BatchUpdateIssues
+				}
+				if taskID != "" {
+					req.Header.Set("X-Agent-ID", agentID)
+					req.Header.Set("X-Task-ID", taskID)
+				}
+				handler(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("update: %d %s", w.Code, w.Body)
+				}
+				if mode == "batch" {
+					var result struct {
+						Updated int `json:"updated"`
+					}
+					if err := json.NewDecoder(w.Body).Decode(&result); err != nil || result.Updated != 1 {
+						t.Fatalf("batch updated %d issues, decode error: %v", result.Updated, err)
+					}
+				}
+			}
+
+			t.Run("member resumes once", func(t *testing.T) {
+				issue := createIssueForTest(t, map[string]any{"title": "resume after parked assignment", "status": "blocked"})
+				update(issue.ID, map[string]any{"assignee_type": "agent", "assignee_id": agentID}, "")
+				if got := taskCountFor(t, issue.ID, agentID); got != 0 {
+					t.Fatalf("blocked assignment queued %d tasks, want 0", got)
+				}
+
+				preview := previewIssueTrigger(t, map[string]any{"issue_ids": []string{issue.ID}, "status": "todo"})
+				update(issue.ID, map[string]any{"status": "todo"}, "")
+				if got := taskCountFor(t, issue.ID, agentID); got != 1 || preview.TotalCount != 1 {
+					t.Fatalf("resume queued %d tasks and previewed %d, want 1 each", got, preview.TotalCount)
+				}
+				update(issue.ID, map[string]any{"status": "todo"}, "")
+				if got := taskCountFor(t, issue.ID, agentID); got != 1 {
+					t.Fatalf("repeated todo left %d tasks, want 1", got)
+				}
+			})
+
+			t.Run("agent does not trigger itself", func(t *testing.T) {
+				issue := createIssueForTest(t, map[string]any{
+					"title": "resume from current task", "status": "todo",
+					"assignee_type": "agent", "assignee_id": agentID,
+				})
+				ctx := context.Background()
+				var taskID string
+				if err := testPool.QueryRow(ctx, `
+					UPDATE agent_task_queue SET status = 'running', started_at = now()
+					WHERE issue_id = $1 AND agent_id = $2 RETURNING id
+				`, issue.ID, agentID).Scan(&taskID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := testPool.Exec(ctx, "UPDATE issue SET status = 'blocked' WHERE id = $1", issue.ID); err != nil {
+					t.Fatal(err)
+				}
+
+				update(issue.ID, map[string]any{"status": "todo"}, taskID)
+				if got := taskCountFor(t, issue.ID, agentID); got != 1 {
+					t.Fatalf("agent resume left %d tasks, want only the running task", got)
+				}
+			})
+		})
+	}
+}

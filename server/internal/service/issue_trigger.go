@@ -16,7 +16,7 @@ const (
 	// is being handed to an agent/squad in an active status.
 	RunSourceAssign RunEnqueueSource = "assign"
 	// RunSourceStatus covers promoting an already-assigned issue out of
-	// backlog into an active status.
+	// backlog into an active status, or resuming a blocked issue as todo.
 	RunSourceStatus RunEnqueueSource = "status"
 )
 
@@ -30,8 +30,8 @@ const (
 // gate so it never leaks a private agent's readiness to a member who cannot
 // see it. A nil func is treated as allow-all.
 //
-// IsSelfLoop reports whether promoting this issue out of backlog would be the
-// calling agent re-triggering its own running task. Only the status source
+// IsSelfLoop reports whether a status change would cause the calling agent
+// to re-trigger its own running task. Only the status source
 // consults it; create and assign never do. A nil func means "not a self-loop".
 type IssueTriggerProbe struct {
 	CanAccessAgent func(agent db.Agent) bool
@@ -84,7 +84,7 @@ func allowAllAgents(db.Agent) bool { return true }
 // a run that the write path then drops. In particular:
 //   - assign source (create / assignee change) cancels existing tasks before
 //     enqueuing, so a pre-existing pending task is moot — not checked here.
-//   - status source (backlog → active) enqueues without cancelling, so a live
+//   - status source (backlog → active or blocked → todo) enqueues without cancelling, so a live
 //     pending task would be blocked by the (issue_id, agent_id) unique index;
 //     reflected by the pending check below.
 func (s *IssueService) WillEnqueueRun(ctx context.Context, in IssueTriggerInput, probe IssueTriggerProbe) (IssueRunTrigger, bool) {
@@ -101,7 +101,8 @@ func (s *IssueService) WillEnqueueRun(ctx context.Context, in IssueTriggerInput,
 	switch {
 	case in.IsCreate || in.AssigneeChanged:
 		source = RunSourceAssign
-	case in.StatusChanged && in.PrevStatus == "backlog":
+	case in.StatusChanged && (in.PrevStatus == "backlog" ||
+		(in.PrevStatus == "blocked" && issue.Status == "todo")):
 		if probe.IsSelfLoop != nil && probe.IsSelfLoop() {
 			return IssueRunTrigger{}, false
 		}
