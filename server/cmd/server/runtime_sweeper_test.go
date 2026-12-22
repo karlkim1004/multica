@@ -758,7 +758,7 @@ func TestSweepSilentQuotaLimitRetries(t *testing.T) {
 	queries := db.New(testPool)
 	taskSvc := &service.TaskService{Queries: queries, Bus: events.New()}
 
-	t.Run("no comment since retry started: fails and auto-retries again", func(t *testing.T) {
+	t.Run("no comment since retry started: fails without requeue", func(t *testing.T) {
 		issueID := mkIssue(t)
 		parentID := mkParent(issueID)
 		var childID string
@@ -787,8 +787,8 @@ func TestSweepSilentQuotaLimitRetries(t *testing.T) {
 		if err := testPool.QueryRow(ctx, `SELECT count(*) FROM agent_task_queue WHERE parent_task_id = $1`, childID).Scan(&grandchildCount); err != nil {
 			t.Fatalf("failed to count grandchild retries: %v", err)
 		}
-		if grandchildCount != 1 {
-			t.Errorf("expected the silent retry itself to be auto-retried exactly once, got %d", grandchildCount)
+		if grandchildCount != 0 {
+			t.Errorf("expected zero automatic retries of the silent retry, got %d", grandchildCount)
 		}
 	})
 
