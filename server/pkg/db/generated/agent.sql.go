@@ -2997,6 +2997,21 @@ func (q *Queries) LockAgentTaskStartBudget(ctx context.Context, dollar_1 string)
 	return err
 }
 
+const lockIssueStatusForTaskStart = `-- name: LockIssueStatusForTaskStart :one
+SELECT issue.status
+FROM issue
+JOIN agent_task_queue task ON task.issue_id = issue.id
+WHERE task.id = $1
+FOR NO KEY UPDATE OF issue
+`
+
+func (q *Queries) LockIssueStatusForTaskStart(ctx context.Context, id pgtype.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, lockIssueStatusForTaskStart, id)
+	var status string
+	err := row.Scan(&status)
+	return status, err
+}
+
 const markAgentTaskWaitingLocalDirectory = `-- name: MarkAgentTaskWaitingLocalDirectory :one
 UPDATE agent_task_queue
 SET status = 'waiting_local_directory',

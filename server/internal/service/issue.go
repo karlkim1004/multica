@@ -666,12 +666,9 @@ func (s *IssueService) maybeEnqueueOnAssign(ctx context.Context, issue db.Issue,
 }
 
 // shouldEnqueueAgentTask returns true when an issue create or assignment
-// should trigger the assigned agent. Backlog issues are skipped — backlog
-// acts as a parking lot for pre-assigning without immediate execution.
-// Mirrors handler.shouldEnqueueAgentTask; kept here to make the service
-// self-contained, since both code paths must move together.
+// should trigger the assigned agent. Inactive issues can be assigned silently.
 func (s *IssueService) shouldEnqueueAgentTask(ctx context.Context, issue db.Issue) bool {
-	if issue.Status == "backlog" {
+	if !issueAllowsAssignmentRun(issue.Status) {
 		return false
 	}
 	return s.isAgentAssigneeReady(ctx, issue)
@@ -689,7 +686,7 @@ func (s *IssueService) isAgentAssigneeReady(ctx context.Context, issue db.Issue)
 }
 
 func (s *IssueService) shouldEnqueueSquadLeaderOnAssign(ctx context.Context, issue db.Issue) bool {
-	if issue.Status == "backlog" {
+	if !issueAllowsAssignmentRun(issue.Status) {
 		return false
 	}
 	return s.isSquadLeaderReady(ctx, issue)

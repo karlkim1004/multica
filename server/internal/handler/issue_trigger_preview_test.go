@@ -332,3 +332,50 @@ func TestPreviewIssueTrigger_MalformedBody(t *testing.T) {
 		t.Fatalf("malformed body: expected 400, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestBlockedIssueDoesNotEnqueueOnReassignment(t *testing.T) {
+	agentID := seededReadyAgentID(t)
+	for _, status := range []string{"blocked", "done", "cancelled", "todo"} {
+		t.Run(status, func(t *testing.T) {
+			issue := createIssueForTest(t, map[string]any{"title": "parked assignment " + status, "status": status})
+			body := map[string]any{"assignee_type": "agent", "assignee_id": agentID}
+			preview := previewIssueTrigger(t, map[string]any{"issue_ids": []string{issue.ID}, "assignee_type": "agent", "assignee_id": agentID})
+			resp := httptest.NewRecorder()
+			req := newRequest("PATCH", "/api/issues/"+issue.ID, body)
+			testHandler.UpdateIssue(resp, withURLParam(req, "id", issue.ID))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("assign issue: %d %s", resp.Code, resp.Body)
+			}
+			want := 0
+			if status == "todo" {
+				want = 1
+			}
+			if count := taskCountFor(t, issue.ID, agentID); count != want || preview.TotalCount != want {
+				t.Fatalf("status=%s enqueue=%d preview=%d want=%d", status, count, preview.TotalCount, want)
+			}
+		})
+	}
+}
+
+func TestStartTaskRechecksBlockedIssue(t *testing.T) {
+	ctx := context.Background()
+	agentID := seededReadyAgentID(t)
+	issue := createIssueForTest(t, map[string]any{"title": "assignment queued before block", "status": "todo", "assignee_type": "agent", "assignee_id": agentID})
+	var taskID pgtype.UUID
+	if err := testPool.QueryRow(ctx, `
+   UPDATE agent_task_queue SET status = 'dispatched', dispatched_at = now()
+   WHERE issue_id = $1 AND status = 'queued' RETURNING id
+ `, issue.ID).Scan(&taskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testPool.Exec(ctx, "UPDATE issue SET status = 'blocked' WHERE id = $1", issue.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testHandler.TaskService.StartTask(ctx, taskID); err == nil {
+		t.Fatal("start allowed after issue became blocked")
+	}
+	task, err := testHandler.Queries.GetAgentTask(ctx, taskID)
+	if err != nil || task.Status != "cancelled" || task.StartedAt.Valid {
+		t.Fatalf("task status=%s started=%v err=%v", task.Status, task.StartedAt.Valid, err)
+	}
+}

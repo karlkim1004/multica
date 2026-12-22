@@ -1205,28 +1205,6 @@ func (h *Handler) triggerTasksForComment(ctx context.Context, issue db.Issue, co
 	h.enqueueCommentAgentTriggers(ctx, issue, comment, actorType, triggers)
 }
 
-// commentCanWakeAgent prevents comments from resurrecting work on terminal
-// issues. While blocked, only a member's explicit agent mention can wake work;
-// agent-authored and unmentioned comments remain suppressed to avoid loops.
-func commentCanWakeAgent(status, actorType, content string) bool {
-	switch status {
-	case "done", "cancelled":
-		return false
-	case "blocked":
-		if actorType != "member" {
-			return false
-		}
-		for _, mention := range util.ParseMentions(content) {
-			if mention.Type == "agent" {
-				return true
-			}
-		}
-		return false
-	default:
-		return true
-	}
-}
-
 func filterSuppressedCommentAgentTriggers(triggers []commentAgentTrigger, suppressAgentIDs []pgtype.UUID) []commentAgentTrigger {
 	if len(triggers) == 0 || len(suppressAgentIDs) == 0 {
 		return triggers
@@ -1252,7 +1230,7 @@ func filterSuppressedCommentAgentTriggers(triggers []commentAgentTrigger, suppre
 
 func (h *Handler) enqueueCommentAgentTriggers(ctx context.Context, issue db.Issue, comment db.Comment, actorType string, triggers []commentAgentTrigger) {
 	canWake := func(status string) bool {
-		return commentCanWakeAgent(status, actorType, comment.Content)
+		return util.CommentCanWakeAgent(status, actorType, comment.Content)
 	}
 	for _, trigger := range triggers {
 		if err := h.TaskService.EnqueueTaskForComment(ctx, issue, trigger.Agent.ID, comment.ID, trigger.Squad != nil, canWake); err != nil {
@@ -1265,7 +1243,7 @@ func (h *Handler) enqueueCommentAgentTriggers(ctx context.Context, issue db.Issu
 }
 
 func (h *Handler) computeCommentAgentTriggers(ctx context.Context, issue db.Issue, content string, parentComment *db.Comment, actorType, actorID string, opts commentTriggerComputeOptions) []commentAgentTrigger {
-	if isNoteComment(content) || !commentCanWakeAgent(issue.Status, actorType, content) {
+	if isNoteComment(content) || !util.CommentCanWakeAgent(issue.Status, actorType, content) {
 		return nil
 	}
 

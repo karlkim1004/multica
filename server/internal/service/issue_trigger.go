@@ -13,7 +13,7 @@ type RunEnqueueSource string
 
 const (
 	// RunSourceAssign covers issue creation and assignee changes — the issue
-	// is being handed to an agent/squad. Parks silently on backlog.
+	// is being handed to an agent/squad in an active status.
 	RunSourceAssign RunEnqueueSource = "assign"
 	// RunSourceStatus covers promoting an already-assigned issue out of
 	// backlog into an active status.
@@ -59,6 +59,15 @@ type IssueRunTrigger struct {
 	Source       RunEnqueueSource
 }
 
+func issueAllowsAssignmentRun(status string) bool {
+	switch status {
+	case "backlog", "blocked", "done", "cancelled":
+		return false
+	default:
+		return true
+	}
+}
+
 func allowAllAgents(db.Agent) bool { return true }
 
 // WillEnqueueRun is the single predicate answering "will this issue write
@@ -68,9 +77,8 @@ func allowAllAgents(db.Agent) bool { return true }
 // omitted, four entry points inconsistent — see MUL-3375).
 //
 // It is intentionally a distinct predicate from the comment trigger
-// (shouldEnqueueOnComment): issue writes park on backlog while comments fire
-// in any status. The two only share leaf readiness checks (AgentReadiness,
-// the pending-task dedup), not the top-level decision.
+// (shouldEnqueueOnComment). Issue writes park in inactive statuses; comment
+// triggers have their own eligibility rules.
 //
 // The decision must equal the real enqueue conditions so preview never claims
 // a run that the write path then drops. In particular:
@@ -81,7 +89,7 @@ func allowAllAgents(db.Agent) bool { return true }
 //     reflected by the pending check below.
 func (s *IssueService) WillEnqueueRun(ctx context.Context, in IssueTriggerInput, probe IssueTriggerProbe) (IssueRunTrigger, bool) {
 	issue := in.Issue
-	if !issue.AssigneeType.Valid || !issue.AssigneeID.Valid {
+	if !issueAllowsAssignmentRun(issue.Status) || !issue.AssigneeType.Valid || !issue.AssigneeID.Valid {
 		return IssueRunTrigger{}, false
 	}
 	canAccess := probe.CanAccessAgent
@@ -92,13 +100,8 @@ func (s *IssueService) WillEnqueueRun(ctx context.Context, in IssueTriggerInput,
 	var source RunEnqueueSource
 	switch {
 	case in.IsCreate || in.AssigneeChanged:
-		// Backlog is the parking lot: assigning into backlog never starts a run.
-		if issue.Status == "backlog" {
-			return IssueRunTrigger{}, false
-		}
 		source = RunSourceAssign
-	case in.StatusChanged && in.PrevStatus == "backlog" &&
-		issue.Status != "done" && issue.Status != "cancelled":
+	case in.StatusChanged && in.PrevStatus == "backlog":
 		if probe.IsSelfLoop != nil && probe.IsSelfLoop() {
 			return IssueRunTrigger{}, false
 		}
