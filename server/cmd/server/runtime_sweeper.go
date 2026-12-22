@@ -289,13 +289,9 @@ func sweepStaleTasks(ctx context.Context, queries *db.Queries, taskSvc *service.
 	taskSvc.HandleFailedTasks(ctx, failedTasks)
 }
 
-// sweepSilentQuotaLimitRetries fails a running task retried after a
-// provider_quota_limit failure (NEX-897) when the issue has had no new
-// comment since the retry started — the "success = observable output"
-// check the run-started/started status alone cannot make. Failing it with
-// reason 'timeout' routes it back through HandleFailedTasks' existing
-// auto-retry path (see retryableReasons in task.go), same as any other
-// stale-task sweep.
+// sweepSilentQuotaLimitRetries fails legacy running quota retries that
+// produced no issue comment. CreateRetryTask prevents a further retry of
+// those tasks even though the failure itself is recorded as a timeout.
 func sweepSilentQuotaLimitRetries(ctx context.Context, queries *db.Queries, taskSvc *service.TaskService) {
 	failedTasks, err := queries.FailSilentQuotaLimitRetries(ctx, quotaLimitRetrySilenceTimeoutSeconds)
 	if err != nil {

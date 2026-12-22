@@ -389,14 +389,16 @@ describe("handleInboxNew", () => {
     qc.setQueryData(notificationPreferenceKeys.all("ws-a"), {
       preferences: { system_notifications: "all" },
     });
-    const invalidate = vi.spyOn(qc, "invalidateQueries");
+    qc.setQueryData(inboxKeys.list("ws-a"), []);
+    qc.setQueryData(inboxKeys.unreadCount("ws-a"), { count: 0 });
+    qc.setQueryData(inboxKeys.unreadCount("ws-b"), { count: 0 });
     const showNotification = stubDesktopAPI();
 
     await handleInboxNew(qc, inboxItem());
 
-    expect(invalidate).toHaveBeenCalledWith({
-      queryKey: inboxKeys.list("ws-a"),
-    });
+    expect(qc.getQueryState(inboxKeys.list("ws-a"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(inboxKeys.unreadCount("ws-a"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(inboxKeys.unreadCount("ws-b"))?.isInvalidated).toBe(false);
     expect(showNotification).toHaveBeenCalledWith(
       expect.objectContaining({ slug: "workspace-a" }),
     );

@@ -1110,6 +1110,17 @@ SELECT
     p.is_leader_task
 FROM agent_task_queue p
 WHERE p.id = $1
+  AND NOT EXISTS (
+    WITH RECURSIVE ancestors AS (
+        SELECT p.parent_task_id, p.failure_reason
+        UNION ALL
+        SELECT a.parent_task_id, a.failure_reason
+        FROM agent_task_queue a
+        JOIN ancestors ON a.id = ancestors.parent_task_id
+    )
+    SELECT 1 FROM ancestors
+    WHERE failure_reason = 'agent_error.provider_quota_limit'
+)
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, running_lease_expires_at, execution_policy
 `
 
@@ -1495,13 +1506,7 @@ WHERE status = 'running'
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, running_lease_expires_at, execution_policy
 `
 
-// NEX-897: a provider_quota_limit failure (e.g. a Claude Code session/usage
-// window limit) is now auto-retried (see retryableReasons in task.go), but
-// the retried run can itself stall without ever producing a visible result —
-// that gap, not the retry itself, caused the 4h27m silent stretch on
-// NEX-893. Internal provider/session activity does NOT satisfy this check;
-// only a new comment FROM THE OWNING AGENT on the issue does, per the
-// "success = observable output, not run-started" requirement.
+// Clean up legacy retries descended from a provider quota failure.
 //
 // Two validator-caught gaps fixed here (both PLAUSIBLE→CONFIRMED against
 // 7e1b584e):
@@ -1530,25 +1535,8 @@ RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, c
 // failure rather than every running task: a blanket "no comment in N
 // minutes" rule would misfire on ordinary long-running tasks that
 // legitimately work silently before posting a single result comment.
-// failure_reason is set to 'timeout' (not a new taxonomy value) so it lands
-// in the existing retryableReasons allow-list and HandleFailedTasks
-// auto-retries it again, same as any other stale-task sweep — including any
-// further silent generation, via the lineage walk above.
-//
-// Completion race (validator REJECT, 2026-08-14 06:50Z, against b04fcef4): the
-// `lineage` CTE's `status = 'running'` filter only reflects a snapshot taken
-// when the CTE runs. If the daemon completes this same task (status ->
-// 'completed') between that snapshot and this UPDATE actually visiting the
-// row, the row is still in the CTE's materialized `retry_id` list, and
-// neither `id IN (...)` nor the `NOT EXISTS (comment ...)` clause re-checks
-// status — so a task that finished a split second earlier could be flipped
-// back to 'failed' and spuriously auto-retried. `status = 'running'` is
-// re-added directly on the target table in the UPDATE's own WHERE clause so
-// Postgres re-evaluates it (EvalPlanQual) against the row's current,
-// possibly-concurrently-committed version, not just the CTE's stale
-// snapshot — the same reason FailStaleTasks and ExpireStaleQueuedTasks key
-// their UPDATE WHERE clauses directly off status rather than trusting an
-// upstream candidate list alone.
+// Record the silence as a timeout. CreateRetryTask guards the lineage
+// against automatic requeue.
 func (q *Queries) FailSilentQuotaLimitRetries(ctx context.Context, silenceTimeoutSecs float64) ([]AgentTaskQueue, error) {
 	rows, err := q.db.Query(ctx, failSilentQuotaLimitRetries, silenceTimeoutSecs)
 	if err != nil {

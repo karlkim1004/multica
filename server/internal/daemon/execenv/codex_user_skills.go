@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// seedUserCodexSkills copies user-installed skill directories from the shared
+// seedUserCodexSkills seeds user-installed skill directories from the shared
 // ~/.codex/skills/ into the per-task CODEX_HOME so the codex CLI discovers
 // them natively. Codex is the only runtime whose HOME is redirected to a
 // per-task directory (via the CODEX_HOME env var), so without this step the
@@ -83,7 +83,7 @@ func seedUserCodexSkills(codexHome string, workspaceSkills []SkillContextForEnv,
 	return nil
 }
 
-// copyDirTree walks src recursively and copies every regular file under it
+// copyDirTree walks src recursively and clones or copies every regular file
 // to the matching path under dst. Nested symlinks are ignored to keep the
 // per-task home self-contained; the caller is expected to resolve the root
 // before calling.
@@ -109,6 +109,6 @@ func copyDirTree(src, dst string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		return copyFile(path, target)
+		return cloneOrCopyCodexSkillFile(path, target)
 	})
 }

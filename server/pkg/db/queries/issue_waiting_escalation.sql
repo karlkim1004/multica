@@ -44,20 +44,17 @@ WHERE status IN ('blocked', 'in_review')
 ORDER BY (CASE WHEN metadata->>'escalation_recalled_at' ~ '^\d{4}-\d{2}-\d{2}'
        THEN (metadata->>'escalation_recalled_at')::timestamptz END) ASC;
 
--- name: ReassignIssueWaitingToCeo :one
--- escalation_recalled_at is removed (not left stale) so the row stops
--- matching SelectIssuesNeedingWaitingReassign, and waiting_on = "ceo" drops
--- it out of SelectIssuesNeedingWaitingRecall's agent:% predicate — together
--- these guarantee no further automatic recall/reassign fires once a wait is
--- CEO-owned (completion condition 5).
+-- name: ReassignIssueWaitingToRouter :one
+-- A version change after selection means the current owner wins.
 UPDATE issue SET
     metadata = (metadata - 'escalation_recalled_at') || jsonb_build_object(
-        'waiting_on', 'ceo',
-        'unblock_condition', @unblock_condition::text,
+        'waiting_on', 'router',
         'waiting_since', @waiting_since::text,
         'escalation_reassigned_from', @reassigned_from::text,
-        'escalation_reassigned_at', @reassigned_at::text
+        'escalation_reassigned_at', @waiting_since::text
     ),
     updated_at = now()
 WHERE id = @id AND workspace_id = @workspace_id
+  AND updated_at = @expected_updated_at
+  AND metadata->>'waiting_on' = @reassigned_from::text
 RETURNING *;
