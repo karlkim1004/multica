@@ -531,6 +531,7 @@ const InboxItemSchema: z.ZodType<InboxItem> = z.object({
 
 export const InboxListSchema = z.array(InboxItemSchema).default([]);
 export const EMPTY_INBOX_LIST: InboxItem[] = [];
+export const InboxUnreadCountSchema = z.object({ count: z.number().int().nonnegative() });
 
 export const MemberWithUserSchema: z.ZodType<MemberWithUser> = z.object({
   id: z.string(),
