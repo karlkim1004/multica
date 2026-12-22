@@ -1793,6 +1793,19 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 			// URL alone is signed and 30-min expiring on the private CDN.
 			if msgs, err := h.Queries.ListChatMessages(r.Context(), cs.ID); err == nil && len(msgs) > 0 {
 				history, unanswered := splitChatMessages(msgs)
+				if target, ok := watchdogChatTarget(task); ok {
+					history, unanswered = nil, nil
+					for i, message := range msgs {
+						if message.ID == target && message.Role == "user" && message.TaskID == task.ParentTaskID {
+							history, unanswered = msgs[:i], msgs[i:i+1]
+							break
+						}
+					}
+					if len(unanswered) == 0 {
+						writeError(w, http.StatusConflict, "watchdog chat input unavailable")
+						return
+					}
+				}
 				parts := make([]string, 0, len(unanswered))
 				for _, m := range unanswered {
 					if strings.TrimSpace(m.Content) != "" {
@@ -2216,6 +2229,17 @@ func (h *Handler) ResolveTaskSkillBundles(w http.ResponseWriter, r *http.Request
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"bundles": resolved})
+}
+
+func watchdogChatTarget(task *db.AgentTaskQueue) (pgtype.UUID, bool) {
+	var marker struct {
+		MessageID string `json:"watchdog_message_id"`
+	}
+	if !task.ParentTaskID.Valid || !task.ForceFreshSession || json.Unmarshal(task.Context, &marker) != nil {
+		return pgtype.UUID{}, false
+	}
+	id, err := util.ParseUUID(marker.MessageID)
+	return id, err == nil
 }
 
 // splitChatMessages keeps scheduled reports in history so they cannot

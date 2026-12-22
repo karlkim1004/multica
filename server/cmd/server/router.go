@@ -1007,6 +1007,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Get("/messages/page", h.ListChatMessagesPage)
 					r.Get("/pending-task", h.GetPendingChatTask)
 					r.Post("/read", h.MarkChatSessionRead)
+					r.Get("/watchdog/{taskId}/{messageId}", h.ChatWatchdog)
+					r.Post("/watchdog/{taskId}/{messageId}", h.ChatWatchdog)
 				})
 			})
 			r.Get("/api/chat/pending-tasks", h.ListPendingChatTasks)
