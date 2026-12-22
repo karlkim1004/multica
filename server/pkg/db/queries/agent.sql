@@ -450,6 +450,13 @@ WHERE id = $1
   AND started_at IS NULL
 RETURNING *;
 
+-- name: LockIssueStatusForTaskStart :one
+SELECT issue.status
+FROM issue
+JOIN agent_task_queue task ON task.issue_id = issue.id
+WHERE task.id = $1
+FOR NO KEY UPDATE OF issue;
+
 -- name: StartAgentTask :one
 -- Transitions a task to running. Accepts either 'dispatched' (the normal
 -- claim → run flow) or 'waiting_local_directory' (the daemon held the row in

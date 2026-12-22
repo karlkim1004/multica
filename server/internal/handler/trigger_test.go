@@ -399,6 +399,7 @@ func TestCommentCanWakeAgentBlockedPolicy(t *testing.T) {
 		{name: "done member agent mention", status: "done", actorType: "member", content: agentMention, want: false},
 		{name: "cancelled member agent mention", status: "cancelled", actorType: "member", content: agentMention, want: false},
 		{name: "blocked member agent mention", status: "blocked", actorType: "member", content: agentMention, want: true},
+		{name: "blocked controller notice posted as member", status: "blocked", actorType: "member", content: agentMention + "\n\n<!-- chain-controller -->", want: false},
 		{name: "blocked member plain comment", status: "blocked", actorType: "member", content: "please check", want: false},
 		{name: "blocked member member mention", status: "blocked", actorType: "member", content: "[@Human](mention://member/" + memberID + ") please check", want: false},
 		{name: "blocked agent agent mention", status: "blocked", actorType: "agent", content: agentMention, want: false},
@@ -406,8 +407,8 @@ func TestCommentCanWakeAgentBlockedPolicy(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := commentCanWakeAgent(tc.status, tc.actorType, tc.content); got != tc.want {
-				t.Fatalf("commentCanWakeAgent(%q, %q, %q) = %v, want %v", tc.status, tc.actorType, tc.content, got, tc.want)
+			if got := util.CommentCanWakeAgent(tc.status, tc.actorType, tc.content); got != tc.want {
+				t.Fatalf("util.CommentCanWakeAgent(%q, %q, %q) = %v, want %v", tc.status, tc.actorType, tc.content, got, tc.want)
 			}
 		})
 	}

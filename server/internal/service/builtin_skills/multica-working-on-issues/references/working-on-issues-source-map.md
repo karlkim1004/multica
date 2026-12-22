@@ -100,16 +100,14 @@ Net: a bare title prefix (`MUL-2759: ...`) or a branch ref links only;
 
 | Behavior | File:line | Drifted from |
 |---|---|---|
-| Create-time: agent-assigned, non-backlog issue enqueues immediately | `server/internal/handler/issue.go:2263-2264` | new citation |
-| `shouldEnqueueAgentTask` returns false for `backlog` (parking lot) | `server/internal/handler/issue.go:2644-2648` | new citation |
-| Backlog → non-backlog (not done/cancelled) enqueues on update | `server/internal/handler/issue.go:2537-2540` | `:2523` |
-| Same contract in batch update | `server/internal/handler/issue.go:3021-3024` | new citation |
+| Create-time: active agent assignment can enqueue immediately | `server/internal/handler/issue.go:2269` (`IssueService.Create`) | moved into service |
+| Assignment guards and status trigger selection | `server/internal/service/issue_trigger.go:62-114` (`issueAllowsAssignmentRun`, `WillEnqueueRun`) | shared predicate |
+| Single update, batch update, and preview share the status trigger | `server/internal/handler/issue.go:2785`, `:3304`, and `server/internal/handler/issue_trigger.go:147` | shared predicate |
 | Child → `done` notifies + wakes the parent, gated by the stage barrier | `server/internal/handler/issue_child_done.go:66` (`notifyParentOfChildDone`; doc comment at `:15`; barrier gate at `:115`) | func def `:51` |
 
-Creation with `--status todo` (or any non-backlog status) on an agent-assigned
-issue fires the agent immediately; `--status backlog` parks it with the assignee
-set but no trigger. Promoting `backlog → todo` later fires it then (update path,
-line 2537).
+Active assignments such as `--status todo` can enqueue immediately. Backlog
+promotion to an active status and blocked resumption to `todo` both use the
+status trigger, including the self-loop and pending-task checks.
 
 ## Sub-issue stages (barrier wake)
 
@@ -146,7 +144,7 @@ grep -n 'pull-requests <id>'                 cmd/multica/cmd_issue.go
 grep -n 'ListPullRequestsForIssue'           cmd/server/router.go internal/handler/github.go
 grep -n 'func issuePullRequestRowToResponse\|type GitHubPullRequestResponse struct\|func derivePRState\|func extractIdentifiers\|func extractClosingIdentifiers\|closingIdentifierRe' internal/handler/github.go
 grep -n 'extractIdentifiers(\|extractClosingIdentifiers(\|derivePRState(' internal/handler/github.go
-grep -n 'prevIssue.Status == "backlog"\|func (h \*Handler) shouldEnqueueAgentTask' internal/handler/issue.go
+grep -n 'WillEnqueueRun\|issueAllowsAssignmentRun' internal/service/issue_trigger.go internal/handler/issue.go internal/handler/issue_trigger.go
 grep -n 'func notifyParentOfChildDone'       internal/handler/issue_child_done.go
 ```
 

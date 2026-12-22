@@ -1365,8 +1365,36 @@ func (s *TaskService) maybeLogClaimSlow(agentID pgtype.UUID, outcome string, sta
 func (s *TaskService) StartTask(ctx context.Context, taskID pgtype.UUID) (*db.AgentTaskQueue, error) {
 	var task db.AgentTaskQueue
 	var startedIssue db.Issue
+	var rejectedStatus string
 	err := s.runInTx(ctx, func(q *db.Queries) error {
-		var err error
+		// Lock the issue before touching the task so a status transition and
+		// starting its queued work cannot pass each other.
+		status, err := q.LockIssueStatusForTaskStart(ctx, taskID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if status == "blocked" || status == "done" || status == "cancelled" {
+			pending, err := q.GetAgentTask(ctx, taskID)
+			if err != nil {
+				return err
+			}
+			if pending.Status != "dispatched" && pending.Status != "waiting_local_directory" {
+				return pgx.ErrNoRows
+			}
+			allowed := false
+			if status == "blocked" && pending.TriggerCommentID.Valid {
+				comment, err := q.GetComment(ctx, pending.TriggerCommentID)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+				allowed = err == nil && util.CommentCanWakeAgent(status, comment.AuthorType, comment.Content)
+			}
+			if !allowed {
+				rejectedStatus = status
+				task, err = q.CancelAgentTask(ctx, taskID)
+				return err
+			}
+		}
 		task, err = q.StartAgentTask(ctx, db.StartAgentTaskParams{
 			ID:               taskID,
 			RunningLeaseSecs: runningLeaseDuration.Seconds(),
@@ -1385,6 +1413,10 @@ func (s *TaskService) StartTask(ctx context.Context, taskID pgtype.UUID) (*db.Ag
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start task: %w", err)
+	}
+	if rejectedStatus != "" {
+		s.BroadcastCancelledTasks(ctx, []db.AgentTaskQueue{task})
+		return nil, fmt.Errorf("issue status %q does not allow task start", rejectedStatus)
 	}
 	if startedIssue.ID.Valid && s.Bus != nil {
 		s.broadcastIssueUpdated(startedIssue)
