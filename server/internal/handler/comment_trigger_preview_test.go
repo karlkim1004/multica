@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func createCommentTriggerPreviewIssue(t *testing.T, title string, assigneeType, assigneeID string) string {
@@ -569,5 +570,78 @@ func TestPreviewCommentTriggers_MentionedSquadLeaderAndSuppress(t *testing.T) {
 	})
 	if got := countQueuedCommentTriggerTasks(t, issueID, leaderID); got != 0 {
 		t.Fatalf("suppressed mentioned squad leader queued tasks = %d, want 0", got)
+	}
+}
+
+func TestCommentTriggerPreviewMatchesSavedCommentOnDoneIssue(t *testing.T) {
+	f := newSelfMentionFixture(t)
+	if _, err := testPool.Exec(context.Background(), "UPDATE issue SET status = 'done' WHERE id = $1", f.IssueAID); err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"content": f.CommentA.Content}
+	preview := previewCommentTriggersForTest(t, f.IssueAID, body)
+	postCommentForTriggerPreviewTest(t, f.IssueAID, body)
+	if queued := countQueuedCommentTriggerTasks(t, f.IssueAID, f.JID); len(preview.Agents) != 0 || queued != 0 {
+		t.Fatalf("done issue: preview returned %d agents, posting queued %d tasks; want 0 for both", len(preview.Agents), queued)
+	}
+}
+
+func TestCommentTriggerWaitsForConcurrentIssueCompletion(t *testing.T) {
+	f := newSelfMentionFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+
+	var completionPID int32
+	if err := tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&completionPID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, "UPDATE issue SET status = 'done' WHERE id = $1", f.IssueA.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	dispatched := make(chan struct{})
+	go func() {
+		defer close(dispatched)
+		testHandler.triggerTasksForComment(ctx, f.IssueA, f.CommentA, nil, "member", testUserID, nil)
+	}()
+	defer func() {
+		cancel()
+		<-dispatched
+	}()
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		err := testPool.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE $1 = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock')
+		`, completionPID).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case <-dispatched:
+			t.Fatal("comment dispatch completed before the concurrent status change committed")
+		case <-ctx.Done():
+			t.Fatal("comment dispatch did not wait for the status change")
+		case <-ticker.C:
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-dispatched
+	if queued := countQueuedCommentTriggerTasks(t, f.IssueAID, f.JID); queued != 0 {
+		t.Fatalf("comment queued %d tasks after issue completion; want 0", queued)
 	}
 }
