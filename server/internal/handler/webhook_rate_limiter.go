@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -87,7 +88,7 @@ func (l *memoryWebhookRateLimiter) Allow(_ context.Context, key string) bool {
 // ── Redis implementation ────────────────────────────────────────────────────
 
 // webhookLimiterKey:<token> is the ZSET we keep timestamps in. Members are
-// nanosecond timestamps as strings. Score = same value, so ZREMRANGEBYSCORE
+// request UUIDs scored by nanosecond timestamps, so ZREMRANGEBYSCORE
 // can drop everything older than the cutoff, then ZCARD tells us the
 // remaining count.
 const (
@@ -102,6 +103,7 @@ const (
 //	ARGV[2] = cutoff (unix nanos as string)
 //	ARGV[3] = limit
 //	ARGV[4] = expiry seconds (TTL refresh, larger than window)
+//	ARGV[5] = unique request member
 //
 // Returns 1 when the request is admitted, 0 when it should be rejected.
 //
@@ -119,7 +121,7 @@ local count = redis.call('ZCARD', key)
 if count >= limit then
     return 0
 end
-redis.call('ZADD', key, now, tostring(now))
+redis.call('ZADD', key, now, ARGV[5])
 redis.call('EXPIRE', key, ttl)
 return 1
 `
@@ -173,7 +175,7 @@ func (l *redisWebhookRateLimiter) Allow(ctx context.Context, key string) bool {
 		ctx,
 		l.rdb,
 		[]string{prefix + key},
-		now, cutoff, l.cfg.Limit, ttlSeconds,
+		now, cutoff, l.cfg.Limit, ttlSeconds, uuid.NewString(),
 	).Int()
 	if err != nil {
 		// Fail open on Redis errors — webhook ingress should keep working
