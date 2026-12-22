@@ -180,11 +180,7 @@ func TestTaskFailureClassifiers(t *testing.T) {
 		{reason: "iteration_limit", wantType: "agent_output", wantResumeOK: false, wantRetry: false},
 		{reason: "api_invalid_request", wantType: "agent_error", wantResumeOK: false, wantRetry: false},
 		{reason: "agent_error", wantType: "agent_error", wantResumeOK: true, wantRetry: false},
-		// NEX-897: a Claude session/usage-window limit classifies as
-		// agent_error.provider_quota_limit and must auto-retry — before this
-		// was retryable, a session-limited task sat "failed" until a human
-		// or another bot noticed (the 4h27m NEX-893 stall).
-		{reason: "agent_error.provider_quota_limit", wantType: "agent_error", wantResumeOK: true, wantRetry: true},
+		{reason: "agent_error.provider_quota_limit", wantType: "agent_error", wantResumeOK: true, wantRetry: false},
 	}
 
 	for _, tc := range cases {
@@ -199,5 +195,20 @@ func TestTaskFailureClassifiers(t *testing.T) {
 				t.Fatalf("retryableReasons[%q] = %v, want %v", tc.reason, got, tc.wantRetry)
 			}
 		})
+	}
+}
+
+func TestQuotaFailureDoesNotAutoRetry(t *testing.T) {
+	service := &TaskService{}
+	parent := db.AgentTaskQueue{
+		Status:        "failed",
+		FailureReason: pgtype.Text{String: "agent_error.provider_quota_limit", Valid: true},
+		IssueID:       pgtype.UUID{Bytes: [16]byte{1}, Valid: true},
+		Attempt:       1,
+		MaxAttempts:   2,
+	}
+	retry, err := service.MaybeRetryFailedTask(context.Background(), parent)
+	if err != nil || retry != nil {
+		t.Fatalf("quota failure created a retry: task=%v err=%v", retry, err)
 	}
 }
