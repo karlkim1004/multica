@@ -1188,12 +1188,43 @@ func isNoteComment(content string) bool {
 }
 
 func (h *Handler) triggerTasksForComment(ctx context.Context, issue db.Issue, comment db.Comment, parentComment *db.Comment, actorType, actorID string, suppressAgentIDs []pgtype.UUID) {
-	if isNoteComment(comment.Content) {
-		return
+	// Comment creation/dispatch can race with an issue status change. Re-read
+	// just before evaluating wake policy so a stale pre-write snapshot cannot
+	// enqueue work for an issue that has since become terminal or blocked.
+	if h.Queries != nil {
+		latest, err := h.Queries.GetIssue(ctx, issue.ID)
+		if err != nil {
+			slog.Warn("load latest issue before comment-trigger dispatch failed",
+				"issue_id", uuidToString(issue.ID), "error", err)
+			return
+		}
+		issue = latest
 	}
 	triggers := h.computeCommentAgentTriggers(ctx, issue, comment.Content, parentComment, actorType, actorID, commentTriggerComputeOptions{})
 	triggers = filterSuppressedCommentAgentTriggers(triggers, suppressAgentIDs)
-	h.enqueueCommentAgentTriggers(ctx, issue, comment.ID, triggers)
+	h.enqueueCommentAgentTriggers(ctx, issue, comment, actorType, triggers)
+}
+
+// commentCanWakeAgent prevents comments from resurrecting work on terminal
+// issues. While blocked, only a member's explicit agent mention can wake work;
+// agent-authored and unmentioned comments remain suppressed to avoid loops.
+func commentCanWakeAgent(status, actorType, content string) bool {
+	switch status {
+	case "done", "cancelled":
+		return false
+	case "blocked":
+		if actorType != "member" {
+			return false
+		}
+		for _, mention := range util.ParseMentions(content) {
+			if mention.Type == "agent" {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 func filterSuppressedCommentAgentTriggers(triggers []commentAgentTrigger, suppressAgentIDs []pgtype.UUID) []commentAgentTrigger {
@@ -1219,43 +1250,22 @@ func filterSuppressedCommentAgentTriggers(triggers []commentAgentTrigger, suppre
 	return filtered
 }
 
-func (h *Handler) enqueueCommentAgentTriggers(ctx context.Context, issue db.Issue, triggerCommentID pgtype.UUID, triggers []commentAgentTrigger) {
+func (h *Handler) enqueueCommentAgentTriggers(ctx context.Context, issue db.Issue, comment db.Comment, actorType string, triggers []commentAgentTrigger) {
+	canWake := func(status string) bool {
+		return commentCanWakeAgent(status, actorType, comment.Content)
+	}
 	for _, trigger := range triggers {
-		switch trigger.Source {
-		case commentTriggerSourceIssueAssignee:
-			if trigger.Squad != nil {
-				if _, err := h.TaskService.EnqueueTaskForSquadLeader(ctx, issue, trigger.Agent.ID, triggerCommentID); err != nil {
-					slog.Warn("enqueue squad leader task failed",
-						"issue_id", uuidToString(issue.ID),
-						"squad_id", uuidToString(trigger.Squad.ID),
-						"leader_id", uuidToString(trigger.Agent.ID),
-						"error", err)
-				}
-				continue
-			}
-			if _, err := h.TaskService.EnqueueTaskForIssue(ctx, issue, triggerCommentID); err != nil {
-				slog.Warn("enqueue agent task on comment failed", "issue_id", uuidToString(issue.ID), "error", err)
-			}
-		case commentTriggerSourceMentionSquadLeader:
-			if _, err := h.TaskService.EnqueueTaskForSquadLeader(ctx, issue, trigger.Agent.ID, triggerCommentID); err != nil {
-				slog.Warn("enqueue squad leader mention task failed",
-					"issue_id", uuidToString(issue.ID),
-					"agent_id", uuidToString(trigger.Agent.ID),
-					"error", err)
-			}
-		case commentTriggerSourceMentionAgent:
-			if _, err := h.TaskService.EnqueueTaskForMention(ctx, issue, trigger.Agent.ID, triggerCommentID); err != nil {
-				slog.Warn("enqueue mention agent task failed",
-					"issue_id", uuidToString(issue.ID),
-					"agent_id", uuidToString(trigger.Agent.ID),
-					"error", err)
-			}
+		if err := h.TaskService.EnqueueTaskForComment(ctx, issue, trigger.Agent.ID, comment.ID, trigger.Squad != nil, canWake); err != nil {
+			slog.Warn("enqueue comment-triggered task failed",
+				"issue_id", uuidToString(issue.ID),
+				"agent_id", uuidToString(trigger.Agent.ID),
+				"error", err)
 		}
 	}
 }
 
 func (h *Handler) computeCommentAgentTriggers(ctx context.Context, issue db.Issue, content string, parentComment *db.Comment, actorType, actorID string, opts commentTriggerComputeOptions) []commentAgentTrigger {
-	if isNoteComment(content) {
+	if isNoteComment(content) || !commentCanWakeAgent(issue.Status, actorType, content) {
 		return nil
 	}
 
@@ -1474,8 +1484,9 @@ func shouldInheritParentMentions(parentComment *db.Comment, replyMentions []util
 // a child-issue run notifying the parent issue whose assignee is the same
 // agent); runaway loops are prevented by HasPendingTaskForIssueAndAgent
 // dedupe and the natural queued/dispatched coalescing of the task queue.
-// Note: no status gate here — @mention is an explicit action and should work
-// even on done/cancelled issues (the agent can reopen the issue if needed).
+// The entry point applies the status gate before calling this function. In a
+// blocked issue, only an explicit agent mention in the current member comment
+// passes that gate; inherited parent mentions do not.
 func (h *Handler) computeMentionedAgentCommentTriggers(ctx context.Context, issue db.Issue, content string, parentComment *db.Comment, authorType, authorID string, opts commentTriggerComputeOptions) []commentAgentTrigger {
 	wsID := uuidToString(issue.WorkspaceID)
 	mentions := util.ParseMentions(content)
