@@ -1677,21 +1677,13 @@ func (s *TaskService) failTask(ctx context.Context, taskID pgtype.UUID, errMsg, 
 // retryableReasons enumerates failure reasons that the auto-retry path is
 // allowed to act on. Agent-side errors (compile failures, model rejections,
 // etc.) are intentionally excluded — those are real problems that the user
-// should see, not infrastructure flakiness.
-//
-// agent_error.provider_quota_limit (NEX-897) is the one agent-side exception:
-// it also fires for a Claude Code session/usage-window limit, which clears on
-// its own within hours, not just for a hard-exhausted paid quota. Before this
-// was retryable, a session-limited task just sat "failed" until a human or
-// another bot noticed and manually reassigned it — that's the root cause of
-// the 4h27m stall observed on NEX-893. max_attempts still bounds the blast
-// radius for the genuinely-exhausted-quota case, so this doesn't hot-loop.
+// should see, not infrastructure flakiness. Provider quota failures require
+// a verified reset time, which this retry path does not receive.
 var retryableReasons = map[string]bool{
 	"runtime_offline":           true,
 	"runtime_recovery":          true,
 	"timeout":                   true,
 	"codex_semantic_inactivity": true,
-	taskfailure.ReasonAgentProviderQuotaLimit.String(): true,
 }
 
 func resumeUnsafeFailureReason(reason string) bool {
@@ -1743,6 +1735,9 @@ func (s *TaskService) MaybeRetryFailedTask(ctx context.Context, parent db.AgentT
 	}
 
 	child, err := s.Queries.CreateRetryTask(ctx, parent.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
 		slog.Warn("task auto-retry failed",
 			"parent_task_id", util.UUIDToString(parent.ID),
