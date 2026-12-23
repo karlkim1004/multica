@@ -1659,6 +1659,10 @@ func (s *TaskService) CompleteTask(ctx context.Context, taskID pgtype.UUID, resu
 	// Reconcile agent status
 	s.ReconcileAgentStatus(ctx, task.AgentID)
 
+	// A queued follow-up for the same (issue, agent) became claimable; wake
+	// the runtime so it does not wait for the next poll.
+	s.notifyTaskAvailable(task)
+
 	// Broadcast
 	s.broadcastTaskEvent(ctx, protocol.EventTaskCompleted, task)
 
@@ -1817,6 +1821,10 @@ func (s *TaskService) failTask(ctx context.Context, taskID pgtype.UUID, errMsg, 
 	}
 	// Reconcile agent status
 	s.ReconcileAgentStatus(ctx, task.AgentID)
+
+	// A queued follow-up for the same (issue, agent) became claimable; wake
+	// the runtime so it does not wait for the next poll.
+	s.notifyTaskAvailable(task)
 
 	// Broadcast
 	s.broadcastTaskEvent(ctx, protocol.EventTaskFailed, task)
