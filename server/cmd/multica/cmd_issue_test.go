@@ -2430,3 +2430,43 @@ func TestRunIssueUpdateSendsValidatorPolicy(t *testing.T) {
 		t.Fatalf("auto_close_criteria_version = %v, want v1", got)
 	}
 }
+
+func TestRunIssueTimelineReturnsActivityActorAsJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/issues/MUL-1":
+			json.NewEncoder(w).Encode(map[string]any{"id": "issue-uuid", "identifier": "MUL-1"})
+		case "/api/issues/issue-uuid/timeline":
+			json.NewEncoder(w).Encode([]map[string]any{{
+				"type": "activity", "action": "status_changed", "actor_type": "agent",
+				"details": map[string]any{"from": "in_review", "to": "done"},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("MULTICA_SERVER_URL", srv.URL)
+	t.Setenv("MULTICA_WORKSPACE_ID", "ws-1")
+	t.Setenv("MULTICA_TOKEN", "test-token")
+
+	cmd := &cobra.Command{Use: "timeline"}
+	cmd.Flags().String("output", "json", "")
+	old := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	err := runIssueTimeline(cmd, []string{"MUL-1"})
+	_ = w.Close()
+	os.Stdout = old
+	out, _ := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("runIssueTimeline: %v", err)
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal(out, &entries); err != nil {
+		t.Fatalf("decode JSON output: %v\n%s", err, out)
+	}
+	if len(entries) != 1 || entries[0]["actor_type"] != "agent" {
+		t.Fatalf("unexpected timeline: %#v", entries)
+	}
+}

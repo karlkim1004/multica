@@ -67,6 +67,8 @@ func TestClassifyRules(t *testing.T) {
 
 		// 4. Provider quota / billing.
 		{"402", "API Error: 402 Payment Required", ReasonAgentProviderQuotaLimit},
+		{"workspace UUID does not imply 402", "write /home/agent/workspaces/4f5aea5a-329e-402f-90a5-152e1fac78ff/task: no space left on device", ReasonAgentUnknown},
+		{"workspace UUID with state DB timeout does not imply 402", "state DB backfill timeout at /workspaces/4f5aea5a-329e-402f-90a5-152e1fac78ff/state.db", ReasonAgentUnknown},
 		{"insufficient_balance", `{"error":{"code":"insufficient_balance"}}`, ReasonAgentProviderQuotaLimit},
 		{"balance is too low", "balance is too low to make this request", ReasonAgentProviderQuotaLimit},
 		{"monthly usage limit", "You've hit your org's monthly usage limit", ReasonAgentProviderQuotaLimit},

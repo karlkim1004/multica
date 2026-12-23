@@ -30,16 +30,11 @@ a pointer.
 
 | Fact | Source |
 | --- | --- |
-| `computeCommentAgentTriggers` is the shared comment trigger computation used by preview and enqueueing | `server/internal/handler/comment.go:1159-1195` |
-| `computeMentionedAgentCommentTriggers` builds the mention trigger set; `enqueueCommentAgentTriggers` is the shared enqueue helper | `server/internal/handler/comment.go:1381-1467,1124-1157` |
-| Comment creation runs `triggerTasksForComment`, which computes triggers, applies suppressions, then enqueues | `server/internal/handler/comment.go:1069,1092-1098` |
-| Comment edit re-triggering also runs `triggerTasksForComment` after cancelling old tasks for the edited comment | `server/internal/handler/comment.go:1577-1594` |
-| `squad` branch: resolve squad in workspace, read `LeaderID`, add the leader trigger | `server/internal/handler/comment.go:1397-1435` |
-| `squad` → shared enqueue helper calls `EnqueueTaskForSquadLeader` | `server/internal/handler/comment.go:1141-1147` |
-| Everything not `agent` after the squad branch is skipped: `if m.Type != "agent" { continue }` | `server/internal/handler/comment.go:1437-1439` |
-| `agent` branch: load agent in workspace, then add the agent trigger | `server/internal/handler/comment.go:1440-1464` |
-| `agent` → shared enqueue helper calls `EnqueueTaskForMention` (a run for that agent) | `server/internal/handler/comment.go:1148-1154` |
-| **`member` and `issue` mentions reach neither branch — they enqueue NOTHING.** A `member` mention fails the `!= "agent"` skip at lines 1437-1439 (the squad branch above it only matches `squad`); an `issue` mention does the same. | `server/internal/handler/comment.go:1397,1437-1439` |
+| `computeCommentAgentTriggers` applies the shared status policy in preview and dispatch | `server/internal/handler/comment.go:1208-1227,1267-1270` |
+| Comment create and edit call `triggerTasksForComment`, which computes triggers, filters suppressions, and enqueues | `server/internal/handler/comment.go:1107,1190-1206,1710` |
+| `computeMentionedAgentCommentTriggers` resolves explicit agent mentions and maps squad mentions to their leaders | `server/internal/handler/comment.go:1490-1576` |
+| `member` and `issue` mentions are skipped by the trigger calculation | `server/internal/handler/comment.go:1507-1548` |
+| The enqueue helper calls `EnqueueTaskForComment` for resolved targets. The status check and task insert are protected by the issue row lock | `server/internal/handler/comment.go:1253-1265`, `server/internal/service/task.go:576-581,654-685` |
 
 ## Preview and suppression
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"html"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,6 @@ const (
 	sharedMemoryTopN        = 8
 	sharedMemoryMaxTokens   = 1400
 	sharedMemorySearchLimit = 2 * time.Second
-	sharedMemoryPythonLimit = time.Second
 )
 
 type sharedMemoryFact struct {
@@ -77,11 +77,7 @@ func BuildSharedMemoryContext(task Task) string {
 	if script == "" {
 		script = filepath.Join(filepath.Dir(sharedMemoryDefaultRoot), "..", "scripts", "memory_search.py")
 	}
-	pythonLimit := sharedMemorySearchLimit
-	if task.BoundedChatContext {
-		pythonLimit = sharedMemoryPythonLimit
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), pythonLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), sharedMemorySearchLimit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, python, "-c", sharedMemorySearchPython, filepath.Clean(script), root, "8")
 	cmd.Stdin = strings.NewReader(query)
@@ -92,6 +88,18 @@ func BuildSharedMemoryContext(task Task) string {
 		}
 	}
 	if len(facts) == 0 {
+		if task.BoundedChatContext {
+			if ctx.Err() == context.DeadlineExceeded {
+				slog.Warn("shared memory Python search timed out; using BM25 fallback")
+			}
+			fallbackCtx, cancelFallback := context.WithTimeout(context.Background(), sharedMemorySearchLimit)
+			defer cancelFallback()
+			facts = searchSharedMemoryBM25(fallbackCtx, root, query, sharedMemoryTopN)
+			if len(facts) == 0 {
+				slog.Warn("bounded chat shared memory search returned no facts", "fallback_timed_out", fallbackCtx.Err() == context.DeadlineExceeded)
+			}
+			return renderSharedMemoryContext(facts)
+		}
 		facts = searchSharedMemoryBM25(ctx, root, query, sharedMemoryTopN)
 	}
 	if ctx.Err() != nil {
