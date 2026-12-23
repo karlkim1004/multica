@@ -275,6 +275,50 @@ def ordered_rows(table, rows):
     return [by_id[row_id] for row_id in graph.static_order()]
 
 
+EXCEPTION_LINKS = ("issue_id", "comment_id", "chat_session_id", "chat_message_id")
+EXCEPTION_FIELDS = {"id", "size_bytes", "http_status", "filename", *EXCEPTION_LINKS}
+
+
+def unique_ids(name, values):
+    for value in values:
+        if str(UUID(value)) != value:
+            raise ValueError(f"noncanonical UUID in {name}")
+    if len(set(values)) != len(values):
+        raise ValueError(f"duplicate ID in {name}")
+    return set(values)
+
+
+def reconcile_attachments(manifest, imported_ids):
+    """Require source IDs == imported IDs + exception ledger IDs, without overlap."""
+    ledger = manifest["attachment_exceptions"]
+    for row in ledger:
+        if row.keys() != EXCEPTION_FIELDS:
+            raise ValueError("unexpected fields in attachment_exceptions")
+        links = [row[key] for key in EXCEPTION_LINKS if row[key] is not None]
+        if not links:
+            raise ValueError("attachment exception needs a parent")
+        if any(str(UUID(link)) != link for link in links):
+            raise ValueError("noncanonical UUID in attachment_exceptions")
+        if type(row["size_bytes"]) is not int or row["size_bytes"] < 0:
+            raise ValueError("attachment exception needs the declared size")
+        if row["http_status"] != 404:
+            raise ValueError("only a 404 attachment can be excepted")
+        if row["filename"] is not None and not (isinstance(row["filename"], str) and row["filename"]):
+            raise ValueError("unknown filename must be null")
+    source = unique_ids("source_attachment_ids", manifest["source_attachment_ids"])
+    imported = unique_ids("attachment", list(imported_ids))
+    excepted = unique_ids("attachment_exceptions", [row["id"] for row in ledger])
+    union = imported | excepted
+    result = dict(source=len(source), imported=len(imported), exceptions=len(excepted),
+                  union=len(union), missing=len(source - union), extra=len(union - source),
+                  overlap=len(imported & excepted))
+    if result["missing"] or result["extra"] or result["overlap"]:
+        raise ValueError("attachment reconciliation failed: missing={missing} extra={extra} "
+                         "overlap={overlap}".format(**result))
+    named = sum(row["filename"] is not None for row in ledger)
+    return dict(result, filenames_recorded=named, filenames_unrecorded=len(ledger) - named)
+
+
 def manifest_records(batch, manifest):
     if type(manifest["version"]) is not int or manifest["version"] != 2:
         raise ValueError("unsupported manifest version")
@@ -373,6 +417,12 @@ IF EXISTS (SELECT FROM attachment a JOIN history_import_row l
               OR (a.workspace_id <> s.workspace_id)) THEN
     RAISE EXCEPTION 'inconsistent attachment relationships';
 END IF;""")
+    checks.append("""
+IF EXISTS (SELECT FROM history_import_batch b
+           CROSS JOIN LATERAL jsonb_array_elements(b.manifest->'attachment_exceptions') e
+           JOIN attachment a ON a.id = (e->>'id')::uuid) THEN
+    RAISE EXCEPTION 'excepted attachment exists as a row';
+END IF;""")
     return "DO $links$ BEGIN " + "\n".join(checks) + " END $links$;"
 
 
@@ -386,8 +436,9 @@ ALTER TABLE history_import_batch ADD COLUMN IF NOT EXISTS manifest jsonb;
 
 
 def v2_import(batch, manifest):
-    if manifest.keys() != {"version", *TABLES}:
+    if manifest.keys() != {"version", "source_attachment_ids", "attachment_exceptions", *TABLES}:
         raise ValueError("unexpected manifest fields")
+    reconcile_attachments(manifest, [row["id"] for row in manifest["attachment"]])
     payload = json.dumps(manifest, sort_keys=True, ensure_ascii=False)
     digest = hashlib.sha256(payload.encode()).hexdigest()
     records = list(manifest_records(batch, manifest))
@@ -403,9 +454,9 @@ def v2_import(batch, manifest):
             f"INSERT INTO history_import_row VALUES ('{batch}', '{table}', '{row_id}', {data});"
         )
     statements.extend([
-        check_v2_links(batch, manifest),
         f"UPDATE history_import_batch SET manifest = {literal(json.dumps(stored))}::jsonb "
         f"WHERE id = '{batch}';",
+        check_v2_links(batch, manifest),
         f"SELECT json_build_object('inserted', {len(records)});",
         r"\else" + "\nSELECT json_build_object('inserted', 0);\n" + r"\endif",
     ])
@@ -520,6 +571,10 @@ def run_v2(args, parser):
                 parser.exit(1, "배치가 존재하지 않습니다.\n")
             print(json.dumps(manifest, ensure_ascii=False))
             return
+        # Recheck against the IDs actually held by the committed batch ledger.
+        reconciliation = None
+        if manifest is not None:
+            reconciliation = reconcile_attachments(manifest, snapshot["files"])
         try:
             batch_root.mkdir(exist_ok=True)
             sync_directory(root)
@@ -529,6 +584,8 @@ def run_v2(args, parser):
         for row in output:
             if "manifest" not in row:
                 print(json.dumps(row))
+        if reconciliation is not None:
+            print(json.dumps({"attachment_reconciliation": reconciliation}))
         print(json.dumps({"attachment_files": count}))
 
 
@@ -552,8 +609,10 @@ def main():
             parser.error("manifest operations require --upload-root and import requires --manifest")
         try:
             run_v2(args, parser)
-        except (OSError, ValueError, KeyError, TypeError):
-            parser.exit(1, "격리 업로드 경로 또는 manifest 형식이 올바르지 않습니다.\n")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            # ValueError messages hold field names and counts only, never row content.
+            reason = f" ({error})" if type(error) is ValueError else ""
+            parser.exit(1, f"격리 업로드 경로 또는 manifest 형식이 올바르지 않습니다.{reason}\n")
         return
     if args.operation == "import":
         if not args.mapping:

@@ -23,7 +23,7 @@ python3 history_import.py rollback --batch <UUID>
 - 전용 로컬 업로드 루트의 `.history-import-v2-isolation` 파일에 같은 UUID를 한 줄로 저장한다.
 - 앱 쓰기, 데몬 및 발송을 비활성화한 상태에서 실행하고, 종료 코드 0을 확인한 뒤에만 격리 환경에서 읽기를 검증한다. 모든 작업은 동일한 업로드 루트와 파일 잠금을 공유해야 한다.
 
-UTF-8 JSON 최상위 키는 `version: 2`와 아래 다섯 배열이다. 각 배열의 객체는 표의 필드를 모두 포함한다. 선택적 관계나 설명이 없으면 JSON `null`을 사용한다. DB의 대상 UUID를 정규형 소문자로 적고, 모든 식별자 매핑은 이 파일을 만들기 전에 확정한다.
+UTF-8 JSON 최상위 키는 `version: 2`, 아래 다섯 배열, 그리고 `source_attachment_ids`와 `attachment_exceptions`다(뒤의 [첨부 예외 원장](#첨부-예외-원장) 참조). 각 배열의 객체는 표의 필드를 모두 포함한다. 선택적 관계나 설명이 없으면 JSON `null`을 사용한다. DB의 대상 UUID를 정규형 소문자로 적고, 모든 식별자 매핑은 이 파일을 만들기 전에 확정한다.
 
 | 배열 | 객체 필드 |
 | --- | --- |
@@ -46,6 +46,19 @@ python3 history_import.py sync --batch <UUID> --upload-root <path>
 ```
 
 DB 트랜잭션에는 대상 행, 배치 원장, manifest와 첨부 바이트가 포함된다. 삽입 또는 롤백 중 SQL 오류가 나면 파일 단계는 실행되지 않는다. 커밋 이후 파일 쓰기가 중단될 수 있으므로 두 단계가 끝날 때까지 격리 상태를 유지한다. 같은 배치로 `sync`를 실행하면 커밋된 배치의 파일을 복원하고, 롤백되어 원장이 사라진 배치의 파일을 제거한다. 같은 입력으로 재실행하면 DB 0행을 추가하며 파일을 다시 확인한다. `export`는 가져온 manifest와 원장의 바이트를 출력하므로 격리 저장소에서만 사용한다.
+
+### 첨부 예외 원장
+
+원본에서도 404인 첨부는 `attachment`에 넣지 않고 `attachment_exceptions`에 기록한다. 가짜 바이트나 해시를 만들지 않는다. 크기만 일치하는 후보도 원본으로 보지 않고 원장에 둔다.
+
+| 키 | 내용 |
+| --- | --- |
+| `source_attachment_ids` | 이 배치 범위의 원본 고유 첨부 ID 목록. manifest의 첨부·원장에서 만들지 말고 원본 인벤토리에서 따로 뽑는다. 그렇지 않으면 누락을 잡을 수 없다. |
+| `attachment_exceptions` | 객체 배열. 필드는 `id`, `issue_id`, `comment_id`, `chat_session_id`, `chat_message_id`, `size_bytes`(원본 선언 바이트), `http_status`(404만 허용), `filename`(미확보면 `null`). 연결 ID는 최소 하나가 필요하고 `sha256`·`data_hex` 등 다른 필드는 거부한다. |
+
+가져오기 전에 `원본 ID = 이관 ID ∪ 예외 ID`, `이관 ID ∩ 예외 ID = ∅`를 ID 단위로 확인한다. 누락, 원본 밖 ID, 중복, 겹침이 있으면 DB에 아무것도 쓰지 않는다. 원장은 배치의 manifest와 함께 DB에 저장되고 `export`로 다시 나오며 배치 롤백 때 함께 지워진다. 어느 배치의 예외 ID든 첨부 행으로 존재하면 트랜잭션을 중단한다. 성공하면 `attachment_reconciliation` 수치를 출력한다.
+
+검증은 배치 단위다. 여러 배치의 `source_attachment_ids` 합이 전체 원본 인벤토리와 같은지는 전체 이관 전에 별도로 대조해야 한다.
 
 ### 합성 통합 테스트
 

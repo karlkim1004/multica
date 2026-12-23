@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from history_import import V2_PSQL
+from history_import import V2_PSQL, reconcile_attachments
 
 
 def sql(query):
@@ -16,6 +16,68 @@ def sql(query):
     if result.returncode:
         raise AssertionError(result.stderr)
     return result.stdout.strip()
+
+
+def exception(**links):
+    parents = dict.fromkeys(("issue_id", "comment_id", "chat_session_id", "chat_message_id"))
+    base = dict(id=str(uuid4()), size_bytes=10, http_status=404, filename="lost.png")
+    return base | parents | {"issue_id": str(uuid4())} | links
+
+
+class ReconcileTest(unittest.TestCase):
+    """ID-set completeness. Pure function, no database."""
+
+    def setUp(self):
+        self.imported = str(uuid4())
+        self.lost = exception()
+        self.manifest = {"source_attachment_ids": [self.imported, self.lost["id"]],
+                         "attachment_exceptions": [self.lost]}
+
+    def rejects(self, message, imported=None):
+        with self.assertRaisesRegex(ValueError, message):
+            reconcile_attachments(self.manifest, [self.imported] if imported is None else imported)
+
+    def test_excepted_id_passes(self):
+        self.assertEqual(
+            reconcile_attachments(self.manifest, [self.imported]),
+            dict(source=2, imported=1, exceptions=1, union=2, missing=0, extra=0, overlap=0,
+                 filenames_recorded=1, filenames_unrecorded=0))
+
+    def test_id_in_neither_set_fails(self):
+        self.manifest["source_attachment_ids"].append(str(uuid4()))
+        self.rejects("missing=1 extra=0 overlap=0")
+
+    def test_dropped_exception_fails(self):
+        self.manifest["attachment_exceptions"] = []
+        self.rejects("missing=1 extra=0 overlap=0")
+
+    def test_id_outside_source_fails(self):
+        self.manifest["attachment_exceptions"].append(exception())
+        self.rejects("missing=0 extra=1 overlap=0")
+
+    def test_id_in_both_sets_fails(self):
+        self.rejects("missing=0 extra=0 overlap=1", [self.imported, self.lost["id"]])
+
+    def test_duplicate_ids_fail(self):
+        self.manifest["source_attachment_ids"].append(self.imported)
+        self.rejects("duplicate ID in source_attachment_ids")
+        self.manifest["source_attachment_ids"].pop()
+        self.manifest["attachment_exceptions"].append(self.lost)
+        self.rejects("duplicate ID in attachment_exceptions")
+
+    def test_malformed_entries_fail(self):
+        for change, message in [
+            (dict(sha256=""), "unexpected fields"),
+            (dict(data_hex=""), "unexpected fields"),
+            (dict(http_status=200), "404"),
+            (dict(size_bytes=None), "size"),
+            (dict(filename=""), "filename"),
+            (dict(issue_id=None), "parent"),
+            (dict(issue_id="not-a-uuid"), "UUID"),
+        ]:
+            with self.subTest(change=change):
+                self.manifest["attachment_exceptions"] = [self.lost | change]
+                self.rejects(message)
 
 
 class HistoryImportTest(unittest.TestCase):
@@ -48,8 +110,15 @@ class HistoryImportTest(unittest.TestCase):
                         sha256=hashlib.sha256(data).hexdigest(), data_hex=data.hex(),
                         **(parents | links))
 
+        # 149 synthetic exceptions shaped like the real ledger: 133 named, 16 chat without a name.
+        lost = [exception(issue_id=child, comment_id=reply) for _ in range(133)]
+        lost += [exception(issue_id=None, chat_session_id=session,
+                           chat_message_id=user_message, filename=None) for _ in range(16)]
+        files_ids = [issue_file, comment_file, chat_file, session_file]
         manifest = {
             "version": 2,
+            "source_attachment_ids": files_ids + [row["id"] for row in lost],
+            "attachment_exceptions": lost,
             "issue": [issue(child, parent, "agent", agent, 2),
                       issue(parent, None, "member", member, 1)],
             "comment": [note(reply, comment, "agent", agent, "comment"),
@@ -118,7 +187,39 @@ DELETE FROM history_import_isolation WHERE purpose = 'NEX-4149:{marker}';
                 self.assertIn(dict(inbox_before=0, inbox_after=0, tasks_before=0, tasks_after=0,
                                    webhooks_before=0, webhooks_after=0), output)
 
+            # An ID that is neither imported nor excepted stops the batch before any write.
+            dropped = manifest["attachment_exceptions"].pop()
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertIn("missing=1", load(ok=False))
+            self.assertEqual(sql(f"SELECT count(*) FROM issue WHERE workspace_id = '{workspace}';"), "0")
+            self.assertEqual(sql(f"SELECT count(*) FROM history_import_row WHERE import_batch_id = '{batch}';"), "0")
+            manifest["attachment_exceptions"].append(dropped)
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+
             first = load()
+            reconciled = dict(attachment_reconciliation=dict(
+                source=153, imported=4, exceptions=149, union=153, missing=0, extra=0, overlap=0,
+                filenames_recorded=133, filenames_unrecorded=16))
+            self.assertIn(reconciled, first)
+            ids = ",".join(f"'{row['id']}'" for row in lost)
+            self.assertEqual(sql(f"SELECT count(*) FROM attachment WHERE id IN ({ids});"), "0")
+            self.assertEqual(sql(f"""SELECT jsonb_array_length(manifest->'attachment_exceptions')
+                FROM history_import_batch WHERE id = '{batch}';"""), "149")
+
+            # A later batch cannot turn an excepted ID into an attachment row.
+            revived = attachment(lost[0]["id"], "member", member, issue_id=parent)
+            later_batch = {**{table: [] for table in ("issue", "comment", "chat_session", "chat_message")},
+                           "version": 2, "attachment": [revived],
+                           "source_attachment_ids": [revived["id"]], "attachment_exceptions": []}
+            later_path = root / "later.json"
+            later_path.write_text(json.dumps(later_batch), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(script), "import", "--batch", str(uuid4()),
+                 "--upload-root", str(root), "--manifest", str(later_path)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(sql(f"SELECT count(*) FROM attachment WHERE id = '{revived['id']}';"), "0")
             check_outputs(first, [{"inserted": 12}, {"attachment_files": 4}])
             self.assertEqual(run("export"), [manifest])
             targets = sql(f"""
@@ -147,6 +248,13 @@ SELECT chat_session_id, chat_message_id FROM attachment WHERE id = '{chat_file}'
             path.write_text(json.dumps(manifest), encoding="utf-8")
             load(ok=False)
             manifest["issue"][0]["title"] = "합성"
+            self.assertEqual(run("export"), [manifest])
+
+            # The ledger is part of the batch payload, so an edited ledger is a changed replay.
+            manifest["attachment_exceptions"][0]["size_bytes"] += 1
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            load(ok=False)
+            manifest["attachment_exceptions"][0]["size_bytes"] -= 1
             self.assertEqual(run("export"), [manifest])
 
             # Repair an interrupted file publish without rewriting the database.
