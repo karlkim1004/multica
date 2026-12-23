@@ -129,12 +129,20 @@ describe("useRealtimeSync — ws instance change", () => {
     ws.setAuth("synthetic-token", "test-ws");
     let issue = { id: "issue-1", status: "todo" };
     let inbox: { id: string; body: string; recipient_id: string }[] = [];
+    let inboxFetches = 0;
     let tasks = [{ id: "task-1", status: "running" }];
     const { result, unmount } = renderHook(() => {
       useRealtimeSync(ws, stores);
       const detail = useQuery({ queryKey: issueKeys.detail("ws-1", issue.id), queryFn: async () => issue, staleTime: Infinity });
       const list = useQuery({ queryKey: issueKeys.listSorted("ws-1"), queryFn: async () => [issue], staleTime: Infinity });
-      const notices = useQuery({ queryKey: inboxKeys.list("ws-1"), queryFn: async () => inbox, staleTime: Infinity });
+      const notices = useQuery({
+        queryKey: inboxKeys.list("ws-1"),
+        queryFn: async () => {
+          inboxFetches += 1;
+          return inbox;
+        },
+        staleTime: Infinity,
+      });
       const taskList = useQuery({ queryKey: issueKeys.tasks(issue.id), queryFn: async () => tasks, staleTime: Infinity });
       return { detail: detail.data, list: list.data, notices: notices.data, tasks: taskList.data };
     }, { wrapper: createWrapper(qc) });
@@ -155,18 +163,19 @@ describe("useRealtimeSync — ws instance change", () => {
       vi.useRealTimers();
       await act(async () => sockets[1]!.frame("auth_ack"));
       await waitFor(() => expect(result.current).toEqual({ detail: issue, list: [issue], notices: inbox, tasks }));
-      // Deliver duplicate notices through the real event handler with
-      // notifications suppressed; the active inbox consumer refetches once
-      // the canonical fixture changes, displaying only the canonical row.
+      // A complete inbox:new payload updates the active cache directly; it
+      // must not refetch the full inbox list, even when the same frame repeats.
       const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
       try {
         const notice = { id: "notice-2", workspace_id: "ws-1", recipient_type: "member", recipient_id: "u1", body: "synthetic notice" };
-        inbox = [...inbox, notice];
+        inbox = [notice, ...inbox];
+        const fetchesBeforeNewItem = inboxFetches;
         await act(async () => {
           sockets[1]!.frame("inbox:new", { item: notice });
           sockets[1]!.frame("inbox:new", { item: notice });
         });
         await waitFor(() => expect(result.current.notices).toEqual(inbox));
+        expect(inboxFetches).toBe(fetchesBeforeNewItem);
       } finally {
         focus.mockRestore();
       }
