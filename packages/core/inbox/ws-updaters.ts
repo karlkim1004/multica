@@ -5,9 +5,18 @@ import type { InboxItem, IssueStatus } from "../types";
 export function onInboxNew(
   qc: QueryClient,
   wsId: string,
-  _item: InboxItem,
+  item: InboxItem,
 ) {
-  onInboxInvalidate(qc, wsId);
+  // The event already carries the complete row. Patch a loaded inbox instead
+  // of downloading the user's entire history for every notification.
+  qc.setQueryData<InboxItem[]>(inboxKeys.list(wsId), (old) => {
+    if (!old) return old;
+    const next = [item, ...old.filter((current) => current.id !== item.id)];
+    return next.sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+    );
+  });
+  qc.invalidateQueries({ queryKey: inboxKeys.unreadCount(wsId) });
 }
 
 export function onInboxIssueStatusChanged(

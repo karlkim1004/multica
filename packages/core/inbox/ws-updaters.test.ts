@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import { onInboxIssueDeleted, onInboxIssueStatusChanged } from "./ws-updaters";
+import { onInboxIssueDeleted, onInboxIssueStatusChanged, onInboxNew } from "./ws-updaters";
 import { inboxKeys } from "./queries";
 import type { InboxItem } from "../types";
 
@@ -31,6 +31,28 @@ function makeItem(
     ...overrides,
   };
 }
+
+describe("onInboxNew", () => {
+  it("upserts the event row into a loaded list and refreshes only the count", () => {
+    const qc = new QueryClient();
+    const existing = makeItem("i1", "issue-a", { created_at: "2025-01-01T00:00:00Z" });
+    const incoming = makeItem("i2", "issue-b", { created_at: "2025-01-02T00:00:00Z" });
+    qc.setQueryData<InboxItem[]>(inboxKeys.list(wsId), [existing]);
+    qc.setQueryData(inboxKeys.unreadCount(wsId), { count: 1 });
+
+    onInboxNew(qc, wsId, incoming);
+
+    expect(qc.getQueryData<InboxItem[]>(inboxKeys.list(wsId))?.map((item) => item.id)).toEqual(["i2", "i1"]);
+    expect(qc.getQueryState(inboxKeys.list(wsId))?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(inboxKeys.unreadCount(wsId))?.isInvalidated).toBe(true);
+  });
+
+  it("does not create a list cache when no inbox view has loaded", () => {
+    const qc = new QueryClient();
+    onInboxNew(qc, wsId, makeItem("i1", "issue-a"));
+    expect(qc.getQueryData(inboxKeys.list(wsId))).toBeUndefined();
+  });
+});
 
 describe("onInboxIssueDeleted", () => {
   it("removes all inbox items referencing the deleted issue", () => {
