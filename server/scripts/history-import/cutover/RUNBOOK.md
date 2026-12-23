@@ -11,6 +11,11 @@
 - 덤프·배치·첨부에는 본문이 있다. 0700 경로에 두고 끝나면 지운다. 이슈에 붙이지 않는다.
 - 서버를 연(8단계) 뒤에는 도구 `rollback`을 쓰지 않는다.
 
+## 검증 범위
+
+- 격리 환경(`nex4330drill`, 자체 서버 스키마 + 합성 자료)에서 실행한 것: `cutover.sh`의 `precheck`~`revert`, 도구 `target-sql`/`build`/`apply`/`verify`, `abort`.
+- **실행하지 않은 것:** 맥(원본) 쪽 명령(1·2·4단계), 서버로의 전송, 404 원장·불일치 계정이 있는 실데이터. 실행 당일 처음 도는 명령이므로 출력을 확인하며 진행한다.
+
 ## 시작 전 조건
 
 1. 자체 서버 백엔드 태그가 `3792c765…`다. 다른 버전이면 NEX-4323 조건 4·5를 먼저 다시 시험하고 `EXPECT_TAG`를 바꾼다.
@@ -109,7 +114,8 @@ psq(){ docker exec -i nex4149-postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres
 원본 워크스페이스 `4f5aea5a-329e-402f-90a5-152e1fac78ff`, 대상은 자체 서버의 `3ef848ee-…`다. 전체 UUID와 NEX-4323 스크립트의 값이 같은지 확인한다.
 
 ```bash
-# 맥 (history-import 폴더에서). S=admin@nexai-server-1, D=/home/admin/multica-migration/stage11/src
+# 맥 (history-import 폴더에서)
+S=admin@nexai-server-1; D=/home/admin/multica-migration/stage11/src; B=~/nexai/state/multica-migration/stage11
 python3 history_batches.py dump-sql --workspace 4f5aea5a-329e-402f-90a5-152e1fac78ff \
   | docker exec -i aido-candidate-postgres sh -c 'psql -XqAt -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
   | ssh $S "umask 077; cat > $D/dump.jsonl"
