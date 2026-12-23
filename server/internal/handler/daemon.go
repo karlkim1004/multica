@@ -1788,11 +1788,38 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 			// answered). The unanswered set is the trailing run of user
 			// messages after the last chat reply. Scheduled reports can arrive
 			// while a chat task is queued and do not answer those messages.
+			// Notices from a failed or unfinished task also leave inputs unanswered.
 			// Attachments are collected from each included message so
 			// the agent can `multica attachment download <id>` — the markdown
 			// URL alone is signed and 30-min expiring on the private CDN.
 			if msgs, err := h.Queries.ListChatMessages(r.Context(), cs.ID); err == nil && len(msgs) > 0 {
-				history, unanswered := splitChatMessages(msgs)
+				history, unanswered := splitChatMessages(msgs, func(message db.ChatMessage) bool {
+					if !message.TaskID.Valid {
+						return true // Legacy replies have no task linkage.
+					}
+					replyTask, err := h.Queries.GetAgentTask(r.Context(), message.TaskID)
+					switch {
+					case err != nil || replyTask.Status == "cancelled":
+						return true // Preserve legacy boundaries and explicit stops.
+					case replyTask.Status == "completed":
+						return !replyTask.CompletedAt.Valid || !message.CreatedAt.Time.Before(replyTask.CompletedAt.Time)
+					default:
+						return false
+					}
+				})
+				if target, ok := watchdogChatTarget(task); ok {
+					history, unanswered = nil, nil
+					for i, message := range msgs {
+						if message.ID == target && message.Role == "user" && message.TaskID == task.ParentTaskID {
+							history, unanswered = msgs[:i], msgs[i:i+1]
+							break
+						}
+					}
+					if len(unanswered) == 0 {
+						writeError(w, http.StatusConflict, "watchdog chat input unavailable")
+						return
+					}
+				}
 				parts := make([]string, 0, len(unanswered))
 				for _, m := range unanswered {
 					if strings.TrimSpace(m.Content) != "" {
@@ -2218,13 +2245,24 @@ func (h *Handler) ResolveTaskSkillBundles(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"bundles": resolved})
 }
 
+func watchdogChatTarget(task *db.AgentTaskQueue) (pgtype.UUID, bool) {
+	var marker struct {
+		MessageID string `json:"watchdog_message_id"`
+	}
+	if !task.ParentTaskID.Valid || !task.ForceFreshSession || json.Unmarshal(task.Context, &marker) != nil {
+		return pgtype.UUID{}, false
+	}
+	id, err := util.ParseUUID(marker.MessageID)
+	return id, err == nil
+}
+
 // splitChatMessages keeps scheduled reports in history so they cannot
 // consume unanswered user messages. A debounced burst can contain several
 // unanswered messages, all of which belong in the next chat prompt.
-func splitChatMessages(msgs []db.ChatMessage) (history, unanswered []db.ChatMessage) {
+func splitChatMessages(msgs []db.ChatMessage, isReply func(db.ChatMessage) bool) (history, unanswered []db.ChatMessage) {
 	start := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != "user" && !msgs[i].AutopilotRunID.Valid {
+		if msgs[i].Role != "user" && !msgs[i].AutopilotRunID.Valid && !msgs[i].FailureReason.Valid && isReply(msgs[i]) {
 			start = i + 1
 			break
 		}
