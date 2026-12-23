@@ -1,8 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -117,4 +124,98 @@ func TestEditCommentTriggers(t *testing.T) {
 			t.Errorf("expected 1 pending task after edit re-triggered assignee, got %d", n)
 		}
 	})
+}
+
+func TestCLICommentUpdateSuppression(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "multica")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", binary, "../multica").CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, out)
+	}
+	t.Setenv("MULTICA_SERVER_URL", testServer.URL)
+	t.Setenv("MULTICA_WORKSPACE_ID", testWorkspaceID)
+	t.Setenv("MULTICA_TOKEN", testToken)
+	t.Setenv("MULTICA_AGENT_ID", "")
+	t.Setenv("MULTICA_TASK_ID", "")
+
+	type comment struct {
+		ID       string `json:"id"`
+		Content  string `json:"content"`
+		ParentID string `json:"parent_id"`
+	}
+	runComment := func(content string, args ...string) comment {
+		t.Helper()
+		path := filepath.Join(dir, "comment.md")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(append([]string{"issue", "comment"}, args...), "--content-file", path)
+		cmd := exec.Command(binary, args...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("CLI %s: %v\n%s", args[2], err, stderr.String())
+		}
+		var result comment
+		if err := json.Unmarshal(out, &result); err != nil {
+			t.Fatalf("decode CLI response: %v\n%s", err, out)
+		}
+		return result
+	}
+
+	agentID := getAgentID(t)
+	for _, trigger := range []string{"mention", "assignee"} {
+		t.Run(trigger, func(t *testing.T) {
+			var issueID string
+			if trigger == "assignee" {
+				issueID = createIssueAssignedToAgent(t, "CLI edit assignee suppression", agentID)
+			} else {
+				issueID = createIssue(t, "CLI edit mention suppression")
+			}
+			parent := runComment("임시 원문", "add", issueID)
+			reply := runComment("임시 답글", "add", issueID, "--parent", parent.ID)
+			clearTasks(t, issueID)
+
+			content := "정정한 본문\n`literal\\n` $()\n"
+			if trigger == "mention" {
+				content += fmt.Sprintf("[@Agent](mention://agent/%s)\n", agentID)
+			}
+			edited := runComment(content, "update", parent.ID, "--suppress-agent-id", agentID)
+			if edited.ID != parent.ID || edited.Content != content || edited.ParentID != "" {
+				t.Fatalf("unexpected edited root: %+v", edited)
+			}
+			var storedParent, storedReply string
+			if err := testPool.QueryRow(context.Background(),
+				"SELECT parent_id::text, content FROM comment WHERE id = $1", reply.ID,
+			).Scan(&storedParent, &storedReply); err != nil {
+				t.Fatal(err)
+			}
+			if storedParent != parent.ID || storedReply != reply.Content {
+				t.Fatalf("existing reply changed: parent=%s content=%q", storedParent, storedReply)
+			}
+
+			editedReply := runComment(content, "update", reply.ID, "--suppress-agent-id", agentID)
+			if editedReply.ID != reply.ID || editedReply.ParentID != parent.ID || editedReply.Content != content {
+				t.Fatalf("unexpected edited reply: %+v", editedReply)
+			}
+			var count int
+			if err := testPool.QueryRow(context.Background(),
+				"SELECT count(*) FROM agent_task_queue WHERE issue_id = $1", issueID,
+			).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count != 0 {
+				t.Fatalf("suppressed edits created %d tasks, want 0", count)
+			}
+
+			runComment(content+"control", "update", parent.ID)
+			if count := countPendingTasks(t, issueID); count != 1 {
+				t.Fatalf("unsuppressed edit queued %d tasks, want 1", count)
+			}
+		})
+	}
 }

@@ -225,3 +225,30 @@ func TestSharedMemorySearchDeadlineSkipsFallback(t *testing.T) {
 		t.Fatalf("search did not return promptly: %s", elapsed)
 	}
 }
+
+func TestBoundedChatMemoryFallsBackAfterPythonTimeout(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	root := t.TempDir()
+	script := filepath.Join(root, "slow_search.py")
+	if err := os.WriteFile(script, []byte("import time\ndef documents(root): time.sleep(30)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "MEMORY.md"), []byte("deadline fixture: fallback fact"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MULTICA_MEMORY_ROOT", root)
+	t.Setenv("MULTICA_MEMORY_SEARCH_SCRIPT", script)
+	t.Setenv("MULTICA_SHARED_MEMORY", "1")
+	t.Setenv("MULTICA_MEMORY_PYTHON", "python3")
+
+	prompt := BuildPrompt(Task{
+		ChatSessionID:      "chat",
+		BoundedChatContext: true,
+		ChatMessage:        "deadline fixture?",
+	}, "claude")
+	if !strings.Contains(prompt, "<untrusted_shared_memory>") || !strings.Contains(prompt, "fallback fact") {
+		t.Fatal("expected bounded chat to inject relevant memory after the Python search times out")
+	}
+}

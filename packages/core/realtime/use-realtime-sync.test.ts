@@ -380,7 +380,7 @@ describe("handleInboxNew", () => {
     });
   });
 
-  it("invalidates the ITEM's workspace inbox cache and resolves its slug, not the active workspace's", async () => {
+  it("updates the ITEM's workspace inbox count and resolves its slug, not the active workspace's", async () => {
     const qc = createQueryClient();
     qc.setQueryData<Workspace[]>(workspaceKeys.list(), [
       workspace({ id: "ws-b", slug: "workspace-b" }),
@@ -396,7 +396,8 @@ describe("handleInboxNew", () => {
 
     await handleInboxNew(qc, inboxItem());
 
-    expect(qc.getQueryState(inboxKeys.list("ws-a"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryData(inboxKeys.list("ws-a"))).toEqual([inboxItem()]);
+    expect(qc.getQueryState(inboxKeys.list("ws-a"))?.isInvalidated).toBe(false);
     expect(qc.getQueryState(inboxKeys.unreadCount("ws-a"))?.isInvalidated).toBe(true);
     expect(qc.getQueryState(inboxKeys.unreadCount("ws-b"))?.isInvalidated).toBe(false);
     expect(showNotification).toHaveBeenCalledWith(

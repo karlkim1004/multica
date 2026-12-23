@@ -52,7 +52,7 @@ match, or the link resolves to the wrong entity (or to nothing).
 
 | To…                  | type     | uuid from       | What the backend does                                    |
 | -------------------- | -------- | --------------- | -------------------------------------------------------- |
-| trigger an agent     | `agent`  | agent.id        | enqueues a run for that agent (`EnqueueTaskForMention`)  |
+| trigger an agent     | `agent`  | agent.id        | enqueues a run for that agent (`EnqueueTaskForComment`)  |
 | hand work to a squad | `squad`  | squad.id        | resolves the squad's `leader_id` and enqueues a run for the LEADER agent |
 | link a person        | `member` | member.user_id  | renders a link; enqueues NOTHING — no agent run          |
 | reference an issue   | `issue`  | issue.id        | renders a link; enqueues NOTHING — always safe           |
@@ -76,7 +76,10 @@ Newer clients can call `POST /api/issues/{id}/comments/trigger-preview` before
 creating or editing a comment. The preview endpoint uses the same
 `computeCommentAgentTriggers` function as create and edit re-triggering, so the
 displayed agent chips come from backend rules, not from a client-side
-reimplementation.
+reimplementation. Done and cancelled issues return no agent chips. A blocked
+issue requires an explicit agent mention in a member's comment to pass the
+status gate. Before inserting each task, the server checks that policy again
+while holding the issue row lock through the insert.
 
 When previewing an edit, clients may send `editing_comment_id`. The server
 validates that the comment belongs to the same workspace and issue, derives or

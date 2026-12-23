@@ -13,10 +13,10 @@ type RunEnqueueSource string
 
 const (
 	// RunSourceAssign covers issue creation and assignee changes — the issue
-	// is being handed to an agent/squad. Parks silently on backlog.
+	// is being handed to an agent/squad in an active status.
 	RunSourceAssign RunEnqueueSource = "assign"
 	// RunSourceStatus covers promoting an already-assigned issue out of
-	// backlog into an active status.
+	// backlog into an active status, or resuming a blocked issue as todo.
 	RunSourceStatus RunEnqueueSource = "status"
 )
 
@@ -30,8 +30,8 @@ const (
 // gate so it never leaks a private agent's readiness to a member who cannot
 // see it. A nil func is treated as allow-all.
 //
-// IsSelfLoop reports whether promoting this issue out of backlog would be the
-// calling agent re-triggering its own running task. Only the status source
+// IsSelfLoop reports whether a status change would cause the calling agent
+// to re-trigger its own running task. Only the status source
 // consults it; create and assign never do. A nil func means "not a self-loop".
 type IssueTriggerProbe struct {
 	CanAccessAgent func(agent db.Agent) bool
@@ -59,6 +59,15 @@ type IssueRunTrigger struct {
 	Source       RunEnqueueSource
 }
 
+func issueAllowsAssignmentRun(status string) bool {
+	switch status {
+	case "backlog", "blocked", "done", "cancelled":
+		return false
+	default:
+		return true
+	}
+}
+
 func allowAllAgents(db.Agent) bool { return true }
 
 // WillEnqueueRun is the single predicate answering "will this issue write
@@ -68,20 +77,19 @@ func allowAllAgents(db.Agent) bool { return true }
 // omitted, four entry points inconsistent — see MUL-3375).
 //
 // It is intentionally a distinct predicate from the comment trigger
-// (shouldEnqueueOnComment): issue writes park on backlog while comments fire
-// in any status. The two only share leaf readiness checks (AgentReadiness,
-// the pending-task dedup), not the top-level decision.
+// (shouldEnqueueOnComment). Issue writes park in inactive statuses; comment
+// triggers have their own eligibility rules.
 //
 // The decision must equal the real enqueue conditions so preview never claims
 // a run that the write path then drops. In particular:
 //   - assign source (create / assignee change) cancels existing tasks before
 //     enqueuing, so a pre-existing pending task is moot — not checked here.
-//   - status source (backlog → active) enqueues without cancelling, so a live
+//   - status source (backlog → active or blocked → todo) enqueues without cancelling, so a live
 //     pending task would be blocked by the (issue_id, agent_id) unique index;
 //     reflected by the pending check below.
 func (s *IssueService) WillEnqueueRun(ctx context.Context, in IssueTriggerInput, probe IssueTriggerProbe) (IssueRunTrigger, bool) {
 	issue := in.Issue
-	if !issue.AssigneeType.Valid || !issue.AssigneeID.Valid {
+	if !issueAllowsAssignmentRun(issue.Status) || !issue.AssigneeType.Valid || !issue.AssigneeID.Valid {
 		return IssueRunTrigger{}, false
 	}
 	canAccess := probe.CanAccessAgent
@@ -92,13 +100,9 @@ func (s *IssueService) WillEnqueueRun(ctx context.Context, in IssueTriggerInput,
 	var source RunEnqueueSource
 	switch {
 	case in.IsCreate || in.AssigneeChanged:
-		// Backlog is the parking lot: assigning into backlog never starts a run.
-		if issue.Status == "backlog" {
-			return IssueRunTrigger{}, false
-		}
 		source = RunSourceAssign
-	case in.StatusChanged && in.PrevStatus == "backlog" &&
-		issue.Status != "done" && issue.Status != "cancelled":
+	case in.StatusChanged && (in.PrevStatus == "backlog" ||
+		(in.PrevStatus == "blocked" && issue.Status == "todo")):
 		if probe.IsSelfLoop != nil && probe.IsSelfLoop() {
 			return IssueRunTrigger{}, false
 		}
