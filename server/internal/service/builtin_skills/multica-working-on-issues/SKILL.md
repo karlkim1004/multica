@@ -70,6 +70,18 @@ In the final issue comment, include the PR URL when a PR exists. If the task did
 not produce a PR because no code changed or the user asked not to create one, say
 that explicitly.
 
+## Reading who changed an issue
+
+```bash
+multica issue timeline <issue-id> --output json
+```
+
+Returns comments and activity, oldest first. A status change is an entry with
+`type: "activity"`, `action: "status_changed"`, `details.from` / `details.to`,
+and `actor_type` (`member`, `agent`, or `system`). Scripts that run with a
+member token are recorded as `member`, so `member` alone does not prove that a
+person acted.
+
 ## Reading a linked PR's real state
 
 When a step depends on PR state, query Multica's link table — do not infer it
