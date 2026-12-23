@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/storage"
+	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -553,7 +554,45 @@ func (h *Handler) loadAttachmentForRequest(w http.ResponseWriter, r *http.Reques
 		return db.Attachment{}, false
 	}
 
+	if !h.authorizeChatAttachment(w, r, att) {
+		return db.Attachment{}, false
+	}
+
 	return att, true
+}
+
+// authorizeChatAttachment restricts an attachment that is bound only to a chat
+// (no issue, no comment) to the owner of that chat session, plus the task token
+// of a task running in that session. Other attachments pass through unchanged.
+// Returns false after writing the error response.
+func (h *Handler) authorizeChatAttachment(w http.ResponseWriter, r *http.Request, att db.Attachment) bool {
+	if att.IssueID.Valid || att.CommentID.Valid || (!att.ChatSessionID.Valid && !att.ChatMessageID.Valid) {
+		return true
+	}
+	sessionID := att.ChatSessionID
+	if !sessionID.Valid {
+		msg, err := h.Queries.GetChatMessage(r.Context(), att.ChatMessageID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "attachment not found")
+			return false
+		}
+		sessionID = msg.ChatSessionID
+	}
+	// A task token carries the runtime owner as its user, who need not be the
+	// chat owner, so match on the server-stamped task instead.
+	if r.Header.Get("X-Actor-Source") == "task_token" {
+		if taskID, err := util.ParseUUID(r.Header.Get("X-Task-ID")); err == nil {
+			if task, err := h.Queries.GetAgentTask(r.Context(), taskID); err == nil && task.ChatSessionID == sessionID {
+				return true
+			}
+		}
+	}
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return false
+	}
+	_, ok = h.loadChatSessionForUser(w, r, userID, uuidToString(att.WorkspaceID), uuidToString(sessionID))
+	return ok
 }
 
 // loadAttachmentForDownload is a workspace-self-resolving variant used by the
@@ -615,6 +654,9 @@ func (h *Handler) loadAttachmentForDownload(w http.ResponseWriter, r *http.Reque
 		return db.Attachment{}, false
 	}
 	h.MembershipCache.Set(r.Context(), userID, workspaceID)
+	if !h.authorizeChatAttachment(w, r, att) {
+		return db.Attachment{}, false
+	}
 	return att, true
 }
 
@@ -733,6 +775,9 @@ func (h *Handler) ServeLocalUpload(w http.ResponseWriter, r *http.Request) {
 	actorType, _ := h.resolveActor(r, userID, workspaceID)
 	if actorType != ActorAgent && effectiveMemberRole(member.Role) == RoleGeneralUser {
 		writeError(w, http.StatusForbidden, "insufficient permissions")
+		return
+	}
+	if !h.authorizeChatAttachment(w, r, att) {
 		return
 	}
 
@@ -963,33 +1008,13 @@ func isTextPreviewable(contentType, filename string) bool {
 // ---------------------------------------------------------------------------
 
 func (h *Handler) DeleteAttachment(w http.ResponseWriter, r *http.Request) {
-	attachmentID := chi.URLParam(r, "id")
-	workspaceID := h.resolveWorkspaceID(r)
-	if workspaceID == "" {
-		writeError(w, http.StatusBadRequest, "workspace_id is required")
-		return
-	}
-
 	userID, ok := requireUserID(w, r)
 	if !ok {
 		return
 	}
 
-	attUUID, ok := parseUUIDOrBadRequest(w, attachmentID, "attachment id")
+	att, ok := h.loadAttachmentForRequest(w, r)
 	if !ok {
-		return
-	}
-	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace id")
-	if !ok {
-		return
-	}
-
-	att, err := h.Queries.GetAttachment(r.Context(), db.GetAttachmentParams{
-		ID:          attUUID,
-		WorkspaceID: wsUUID,
-	})
-	if err != nil {
-		writeError(w, http.StatusNotFound, "attachment not found")
 		return
 	}
 
