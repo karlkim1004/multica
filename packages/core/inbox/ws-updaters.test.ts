@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { onInboxIssueDeleted, onInboxIssueStatusChanged, onInboxNew } from "./ws-updaters";
 import { inboxKeys } from "./queries";
 import type { InboxItem } from "../types";
@@ -51,6 +51,50 @@ describe("onInboxNew", () => {
     const qc = new QueryClient();
     onInboxNew(qc, wsId, makeItem("i1", "issue-a"));
     expect(qc.getQueryData(inboxKeys.list(wsId))).toBeUndefined();
+  });
+
+  it("keeps an inactive invalidated list stale until it is fetched again", async () => {
+    const qc = new QueryClient();
+    const key = inboxKeys.list(wsId);
+    const existing = makeItem("i1", "issue-a");
+    qc.setQueryData<InboxItem[]>(key, [existing]);
+    await qc.invalidateQueries({ queryKey: key, refetchType: "none" });
+
+    onInboxNew(qc, wsId, makeItem("i2", "issue-b"));
+
+    expect(qc.getQueryData<InboxItem[]>(key)).toEqual([existing]);
+    expect(qc.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
+  it("refetches a list already in flight so its older response cannot drop the event", async () => {
+    const qc = new QueryClient();
+    const key = inboxKeys.list(wsId);
+    const existing = makeItem("i1", "issue-a");
+    const incoming = makeItem("i2", "issue-b");
+    qc.setQueryData<InboxItem[]>(key, [existing]);
+    let resolveFirst: ((items: InboxItem[]) => void) | undefined;
+    let fetches = 0;
+    const observer = new QueryObserver(qc, {
+      queryKey: key,
+      queryFn: () => {
+        fetches += 1;
+        if (fetches === 1) return new Promise<InboxItem[]>((resolve) => { resolveFirst = resolve; });
+        return Promise.resolve([incoming, existing]);
+      },
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    const firstFetch = observer.refetch();
+
+    expect(qc.getQueryState(key)?.fetchStatus).toBe("fetching");
+    onInboxNew(qc, wsId, incoming);
+
+    await expect.poll(() => qc.getQueryData<InboxItem[]>(key)).toEqual([incoming, existing]);
+    expect(fetches).toBe(2);
+    resolveFirst?.([existing]);
+    await firstFetch;
+    expect(qc.getQueryData<InboxItem[]>(key)).toEqual([incoming, existing]);
+    unsubscribe();
   });
 });
 

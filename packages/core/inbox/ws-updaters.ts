@@ -9,13 +9,22 @@ export function onInboxNew(
 ) {
   // The event already carries the complete row. Patch a loaded inbox instead
   // of downloading the user's entire history for every notification.
-  qc.setQueryData<InboxItem[]>(inboxKeys.list(wsId), (old) => {
-    if (!old) return old;
-    const next = [item, ...old.filter((current) => current.id !== item.id)];
-    return next.sort(
-      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-    );
-  });
+  const listKey = inboxKeys.list(wsId);
+  const listState = qc.getQueryState(listKey);
+  if (listState?.isInvalidated || listState?.fetchStatus === "fetching") {
+    // An invalidated inactive list must stay stale until it is opened again.
+    // A fetching list may be answered by a request that started before this
+    // event; refetch so that response cannot permanently omit the new item.
+    onInboxInvalidate(qc, wsId);
+  } else {
+    qc.setQueryData<InboxItem[]>(listKey, (old) => {
+      if (!old) return old;
+      const next = [item, ...old.filter((current) => current.id !== item.id)];
+      return next.sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
+      );
+    });
+  }
   qc.invalidateQueries({ queryKey: inboxKeys.unreadCount(wsId) });
 }
 
