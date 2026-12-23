@@ -36,7 +36,7 @@ UTF-8 JSON 최상위 키는 `version: 2`, 아래 다섯 배열, 그리고 `sourc
 - `member`의 ID는 대상 사용자 UUID다. 현재 대상 워크스페이스 멤버십을 확인한다. `agent`는 대상 에이전트 UUID이며 워크스페이스가 일치해야 한다. 시스템 댓글은 `system`과 0 UUID를 사용한다. 매핑할 수 없는 탈퇴 계정이나 삭제된 에이전트는 이관 전에 별도로 결정한다.
 - 부모 이슈와 댓글은 같은 배치 안에서 입력 순서와 무관하게 먼저 삽입한다. 다른 배치의 부모는 대상 DB에 먼저 있어야 한다. 역순 롤백 시 외부 참조가 있으면 실패한다.
 - 채팅 메시지 배열은 원본 순서로 작성한다. `export`는 배열 순서를 유지한다. 사용자 발신자는 `sender_id`에, 에이전트 발신자는 manifest에 보존하며 대상 채팅 행의 에이전트는 세션에 연결된다. 앱의 시각 기반 조회에서 같은 `created_at`을 가진 메시지의 표시 순서는 별도 검증이 필요하다.
-- 첨부는 최소 하나의 연결을 가진다. 같은 객체의 이슈/댓글 또는 세션/메시지 연결을 함께 보존한다. 원본 키는 manifest에만 남기고 대상 경로는 `history-import-v2/<batch UUID>/<attachment UUID>`로 생성한다. 첨부 본문과 다운로드 이름·MIME용 메타데이터를 같은 배치 경로에 쓴다.
+- 원본에서 어디에도 연결되지 않은 첨부(고아 행)도 연결 필드를 `null`로 두고 옮긴다. 같은 객체의 이슈/댓글 또는 세션/메시지 연결을 함께 보존한다. 원본 키는 manifest에만 남기고 대상 경로는 `history-import-v2/<batch UUID>/<attachment UUID>`로 생성한다. 첨부 본문과 다운로드 이름·MIME용 메타데이터를 같은 배치 경로에 쓴다.
 
 ```sh
 python3 history_import.py import --batch <UUID> --upload-root <path> --manifest <manifest.json>
@@ -60,6 +60,28 @@ DB 트랜잭션에는 대상 행, 배치 원장, manifest와 첨부 바이트가
 
 검증은 배치 단위다. 여러 배치의 `source_attachment_ids` 합이 전체 원본 인벤토리와 같은지는 전체 이관 전에 별도로 대조해야 한다.
 
+### 전량 배치 (`history_batches.py`)
+
+도구는 원본 DB에 접속하지 않는다. 읽기 전용 SQL을 출력하면 실행자가 원본(`dump-sql`)과 격리 대상(`target-sql`)에서 `psql -XqAt`로 실행하고, `build`가 그 결과 파일을 읽는다. 첨부 목록은 원본 `attachment` 행 기준이라 연결 없는 첨부도 포함된다. 덤프와 배치 파일에는 본문이 들어 있으므로 0700 경로에 두고 리허설 후 지운다.
+
+```sh
+python3 history_batches.py dump-sql --workspace <원본 UUID>   # 원본에서 실행 → dump.jsonl
+python3 history_batches.py target-sql --workspace <대상 UUID> # 격리 대상에서 실행 → target.json
+python3 history_batches.py build --dump dump.jsonl --target target.json --mapping mapping.json \
+    --exceptions <404 원장.jsonl> --files-root <원본 uploads 사본> --out <새 경로> --run <UUID>
+python3 history_batches.py apply    --out <경로> --upload-root <격리 업로드> --files-root <원본 uploads 사본>
+python3 history_batches.py verify   --out <경로>
+python3 history_batches.py rollback --out <경로> --upload-root <격리 업로드>
+```
+
+`mapping.json`: `target_workspace`, `users`(원본→대상, 인증 이메일이 같은 계정만), `unlinked_users`(불일치 계정), `agents`(확정 매핑 원본→대상), `archive_agents`(같은 UUID의 보관 에이전트로 만들 미매핑 ID).
+
+- 배치는 기본 2,000행 / 첨부 64MiB이며 ID는 `--run`에서 결정된다. `apply` 재실행은 0행을 추가한다. 중간에 실패하면 원인을 고친 뒤 같은 명령을 다시 실행한다.
+- 첫 배치는 보관 에이전트(런타임·지침·환경변수 없음)를 만들고, 원본 번호와 겹치는 대상 기존 이슈를 사용 중인 최대 번호 뒤로 옮긴 뒤 `issue_counter`를 올린다. 삭제하지 않으며 롤백하면 원래 번호와 카운터로 돌아온다.
+- 불일치 계정은 만들거나 연결하지 않는다. 이슈·댓글·첨부 작성자는 원본 UUID를 그대로 둔다. `chat_session.creator_id`는 NOT NULL 외래키라 그 계정의 채팅 세션·메시지·첨부는 저장하지 않고 ID 단위 예외로 남긴다. `build` 출력의 `unlinked_member_rows_kept`, `identity_exceptions`가 영향 행 수다.
+- 배치가 만든 `issue_child_event`는 같은 트랜잭션에서 지운다.
+- 옮기지 않는 것: manifest 표에 없는 컬럼(이슈 담당자·프로젝트·stage·기한, 댓글 해결 상태 등).
+
 ### 합성 통합 테스트
 
 신규 네트워크 격리 PostgreSQL 17 컨테이너에서 저장소의 마이그레이션을 적용한 후 실행한다. 테스트는 실행마다 새 합성 워크스페이스와 업로드 루트를 만든다.
@@ -69,7 +91,7 @@ docker run -d --name nex4149-postgres --network none -e POSTGRES_HOST_AUTH_METHO
 docker exec nex4149-postgres createdb -U postgres nex4149_isolated
 cat server/migrations/*.up.sql | docker exec -i nex4149-postgres psql -Xq -v ON_ERROR_STOP=1 -U postgres -d nex4149_isolated
 cd server/scripts/history-import
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_history_import
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_history_import test_history_batches
 ```
 
 전체 매핑 전에는 원본 권한과 범위를 확인한다. 이슈 번호 충돌, 접근이 제한된 채팅과 미확인 소유자·작성자, 첨부 원본 키·크기·해시, 부모 및 참조 관계를 대조하고, 배치별 첨부 바이트와 메모리 사용량을 제한한다. 통합 테스트는 합성 데이터의 명령 경로와 파일 무결성을 검증한다.

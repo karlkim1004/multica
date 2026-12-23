@@ -12,6 +12,9 @@ from pathlib import Path
 from uuid import UUID
 
 TABLES = ("issue", "comment", "chat_session", "chat_message", "attachment")
+# Placeholder agents are inserted before, and removed after, every history row.
+LEDGER_TABLES = ("agent", *TABLES)
+OPTIONAL_KEYS = {"archived_agent", "renumber", "issue_counter", "unlinked_member_ids"}
 DATABASE = "nex4129_isolated"
 PSQL = ["docker", "exec", "-i", "nex4129-postgres", "psql", "-XqAt",
         "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", DATABASE]
@@ -30,7 +33,7 @@ SET LOCAL multica.workspace_teardown = 'on';
 CREATE TABLE IF NOT EXISTS history_import_row (
     import_batch_id uuid NOT NULL,
     table_name text NOT NULL CHECK (table_name IN
-        ('issue','comment','chat_session','chat_message','attachment')),
+        ('agent','issue','comment','chat_session','chat_message','attachment')),
     row_id uuid NOT NULL,
     attachment_data bytea,
     PRIMARY KEY (table_name, row_id),
@@ -81,7 +84,7 @@ BEGIN
         JOIN pg_attribute target_att ON target_att.attrelid = con.confrelid
              AND target_att.attnum = con.confkey[1]
         WHERE con.contype = 'f' AND con.confrelid IN
-            ('issue'::regclass, 'comment'::regclass, 'chat_session'::regclass,
+            ('agent'::regclass, 'issue'::regclass, 'comment'::regclass, 'chat_session'::regclass,
              'chat_message'::regclass, 'attachment'::regclass)
         ORDER BY con.conrelid, con.oid
     LOOP
@@ -210,7 +213,7 @@ def rollback_batch(batch):
 CREATE TEMP TABLE history_delete ON COMMIT DROP AS
 SELECT table_name, row_id FROM history_import_row WHERE import_batch_id = '{batch}';
 """, GUARD_REFERENCES]
-    for table in reversed(TABLES):
+    for table in reversed(LEDGER_TABLES):
         statements.append(f"""
 WITH deleted AS (
     DELETE FROM {table} WHERE id IN (
@@ -222,8 +225,20 @@ SELECT json_build_object('table', '{table}', 'deleted', count(*)) FROM deleted;
     remaining = " + ".join(
         f"(SELECT count(*) FROM {table} JOIN history_delete d "
         f"ON d.table_name = '{table}' AND d.row_id = {table}.id)"
-        for table in TABLES
+        for table in LEDGER_TABLES
     )
+    # issue/comment/attachment authors have no foreign key to agent.
+    statements.append("""
+DO $agents$
+BEGIN
+    IF EXISTS (SELECT FROM history_delete d WHERE d.table_name = 'agent' AND (
+           EXISTS (SELECT FROM issue WHERE creator_type = 'agent' AND creator_id = d.row_id)
+        OR EXISTS (SELECT FROM comment WHERE author_type = 'agent' AND author_id = d.row_id)
+        OR EXISTS (SELECT FROM attachment WHERE uploader_type = 'agent' AND uploader_id = d.row_id))) THEN
+        RAISE EXCEPTION 'placeholder agent is still an author outside the batch';
+    END IF;
+END $agents$;
+""")
     statements.append(f"""
 SELECT json_build_object('physical_rows_remaining', {remaining});
 DELETE FROM history_import_row WHERE import_batch_id = '{batch}';
@@ -357,9 +372,6 @@ def manifest_records(batch, manifest):
                 blob = bytes.fromhex(row.pop("data_hex"))
                 if hashlib.sha256(blob).hexdigest() != row["sha256"]:
                     raise ValueError("attachment digest mismatch")
-                if not any(row[key] for key in ("issue_id", "comment_id",
-                                               "chat_session_id", "chat_message_id")):
-                    raise ValueError("attachment needs a parent")
                 row["size_bytes"] = len(blob)
                 row["url"] = f"/uploads/history-import-v2/{batch}/{row['id']}"
             yield table, row["id"], (", ".join(columns), [row[col] for col in columns]), blob
@@ -384,6 +396,7 @@ END IF;""")
         ("chat_session", "creator", manifest["chat_session"]),
         ("chat_message", "sender", manifest["chat_message"]),
     ]
+    unlinked = {str(UUID(value)) for value in manifest.get("unlinked_member_ids", [])}
     for table, prefix, rows in identities:
         for row in rows:
             if table == "chat_message":
@@ -392,6 +405,10 @@ END IF;""")
                 kind, identity = row["sender"]["type"], row["sender"]["id"]
             else:
                 kind, identity = row.get(f"{prefix}_type", "member"), row[f"{prefix}_id"]
+            # A member without a verified target account keeps the source UUID: no
+            # account is created or linked. chat_session.creator_id is a real FK.
+            if kind == "member" and identity in unlinked and table in ("issue", "comment", "attachment"):
+                continue
             identity = UUID(identity)
             if kind == "system":
                 if table != "comment" or identity.int != 0:
@@ -426,22 +443,113 @@ END IF;""")
     return "DO $links$ BEGIN " + "\n".join(checks) + " END $links$;"
 
 
+def prepare_records(manifest):
+    """Archived placeholder agents: same UUID, no runtime, instructions or secrets."""
+    fields = {"id", "workspace_id", "name", "created_at"}
+    rows = manifest.get("archived_agent", [])
+    unique_ids("archived_agent", [row["id"] for row in rows])
+    for row in rows:
+        if row.keys() != fields:
+            raise ValueError("unexpected fields in archived_agent")
+        yield "agent", row["id"], (
+            "id, workspace_id, name, runtime_mode, visibility, status, created_at, updated_at, archived_at",
+            (row["id"], str(UUID(row["workspace_id"])), row["name"], "local", "private", "offline",
+             row["created_at"], row["created_at"], row["created_at"]),
+        ), None
+
+
+def renumber_sql(batch, manifest):
+    """Move existing target issues off source numbers and raise the workspace counter."""
+    statements = []
+    for row in manifest.get("renumber", []):
+        if row.keys() != {"id", "from", "to"} or type(row["from"]) is not int or type(row["to"]) is not int:
+            raise ValueError("unexpected fields in renumber")
+        statements.append(f"""
+DO $renumber$
+BEGIN
+    UPDATE issue SET number = {row['to']} WHERE id = '{UUID(row['id'])}' AND number = {row['from']};
+    IF NOT FOUND THEN RAISE EXCEPTION 'renumber target changed'; END IF;
+END $renumber$;""")
+    counter = manifest.get("issue_counter")
+    if counter:
+        workspace, value = UUID(counter["workspace_id"]), int(counter["to"])
+        statements.append(f"""
+UPDATE history_import_batch SET prior_counter =
+    (SELECT issue_counter FROM workspace WHERE id = '{workspace}') WHERE id = '{batch}';
+UPDATE workspace SET issue_counter = GREATEST(issue_counter, {value}) WHERE id = '{workspace}';""")
+    return statements
+
+
+def restore_numbers(batch):
+    return f"""
+UPDATE issue i SET number = (e->>'from')::int FROM history_import_batch b
+    CROSS JOIN LATERAL jsonb_array_elements(b.manifest->'renumber') e
+    WHERE b.id = '{batch}' AND i.id = (e->>'id')::uuid AND i.number = (e->>'to')::int;
+UPDATE workspace w SET issue_counter = b.prior_counter FROM history_import_batch b
+    WHERE b.id = '{batch}' AND b.prior_counter IS NOT NULL
+      AND w.id = (b.manifest->'issue_counter'->>'workspace_id')::uuid;
+"""
+
+
+def drop_child_events(ids):
+    """Remove the parent wake-up events that triggers queue for batch issues.
+
+    Runs in the same transaction as the insert or delete, so no consumer sees them.
+    The table exists in the deployed schema but not in every migration set.
+    """
+    return f"""
+DO $drop$
+BEGIN
+    IF to_regclass('issue_child_event') IS NOT NULL THEN
+        DELETE FROM issue_child_event WHERE child_id IN ({ids}) AND created_at >= transaction_timestamp();
+    END IF;
+END $drop$;"""
+
+
+CHILD_EVENT_COUNT = """
+CREATE TEMP TABLE history_child_events (n bigint) ON COMMIT DROP;
+DO $count$
+BEGIN
+    IF to_regclass('issue_child_event') IS NOT NULL THEN
+        INSERT INTO history_child_events SELECT count(*) FROM issue_child_event;
+    END IF;
+END $count$;
+"""
+
+# Events of issues outside the batch must be untouched.
+CHILD_EVENT_CHECK = """
+DO $events$
+BEGIN
+    IF to_regclass('issue_child_event') IS NOT NULL THEN
+        IF (SELECT n FROM history_child_events) <> (SELECT count(*) FROM issue_child_event) THEN
+            RAISE EXCEPTION 'unexpected child event';
+        END IF;
+    END IF;
+END $events$;
+"""
+
+
 def v2_begin(marker):
     sql = BEGIN.replace("nex4129_isolated", "nex4149_isolated")
     sql = sql.replace("issue_child_event", "webhook_delivery").replace("child_events", "webhooks")
     sql = sql.replace("purpose = 'NEX-4129'", f"purpose = 'NEX-4149:{marker}'")
-    return sql + """
+    return sql + CHILD_EVENT_COUNT + """
 ALTER TABLE history_import_batch ADD COLUMN IF NOT EXISTS manifest jsonb;
+ALTER TABLE history_import_batch ADD COLUMN IF NOT EXISTS prior_counter int;
+ALTER TABLE history_import_row DROP CONSTRAINT IF EXISTS history_import_row_table_name_check;
+ALTER TABLE history_import_row ADD CONSTRAINT history_import_row_table_name_check CHECK
+    (table_name IN ('agent','issue','comment','chat_session','chat_message','attachment'));
 """
 
 
 def v2_import(batch, manifest):
-    if manifest.keys() != {"version", "source_attachment_ids", "attachment_exceptions", *TABLES}:
+    required = {"version", "source_attachment_ids", "attachment_exceptions", *TABLES}
+    if not required <= manifest.keys() <= required | OPTIONAL_KEYS:
         raise ValueError("unexpected manifest fields")
     reconcile_attachments(manifest, [row["id"] for row in manifest["attachment"]])
     payload = json.dumps(manifest, sort_keys=True, ensure_ascii=False)
     digest = hashlib.sha256(payload.encode()).hexdigest()
-    records = list(manifest_records(batch, manifest))
+    records = [*prepare_records(manifest), *manifest_records(batch, manifest)]
     stored = {**manifest, "attachment": [
         {key: value for key, value in row.items() if key != "data_hex"}
         for row in manifest["attachment"]
@@ -456,7 +564,10 @@ def v2_import(batch, manifest):
     statements.extend([
         f"UPDATE history_import_batch SET manifest = {literal(json.dumps(stored))}::jsonb "
         f"WHERE id = '{batch}';",
+        *renumber_sql(batch, manifest),
         check_v2_links(batch, manifest),
+        drop_child_events(f"SELECT row_id FROM history_import_row WHERE import_batch_id = '{batch}' "
+                          "AND table_name = 'issue'"),
         f"SELECT json_build_object('inserted', {len(records)});",
         r"\else" + "\nSELECT json_build_object('inserted', 0);\n" + r"\endif",
     ])
@@ -551,13 +662,16 @@ def run_v2(args, parser):
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
             sql += v2_import(batch, manifest)
         elif operation == "rollback":
-            sql += rollback_batch(batch)
-        sql += "\n" + v2_snapshot(batch) + END.replace(
+            sql += restore_numbers(batch) + rollback_batch(batch)
+            sql += drop_child_events("SELECT row_id FROM history_delete WHERE table_name = 'issue'")
+        sql += "\n" + CHILD_EVENT_CHECK + v2_snapshot(batch) + END.replace(
             "issue_child_event", "webhook_delivery"
         ).replace("child_events", "webhooks")
         result = subprocess.run(V2_PSQL, input=sql, text=True, capture_output=True)
         if result.returncode:
-            parser.exit(result.returncode, "격리 DB 트랜잭션 실패. 같은 명령으로 재시도할 수 있습니다.\n")
+            # The ERROR line names the constraint; DETAIL lines carry row values and stay hidden.
+            reason = next((line for line in result.stderr.splitlines() if "ERROR:" in line), "")
+            parser.exit(result.returncode, f"격리 DB 트랜잭션 실패. 같은 명령으로 재시도할 수 있습니다. {reason}\n")
 
         output = [json.loads(line) for line in result.stdout.splitlines() if line]
         snapshot = next((row for row in output if "manifest" in row), None)
