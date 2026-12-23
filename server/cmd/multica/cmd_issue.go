@@ -111,6 +111,13 @@ var issuePullRequestsCmd = &cobra.Command{
 	RunE:    runIssuePullRequests,
 }
 
+var issueTimelineCmd = &cobra.Command{
+	Use:   "timeline <id>",
+	Short: "List an issue's comments and activity (who changed what), oldest first",
+	Args:  exactArgs(1),
+	RunE:  runIssueTimeline,
+}
+
 var issueChildrenCmd = &cobra.Command{
 	Use:     "children <id>",
 	Aliases: []string{"subissues"},
@@ -305,6 +312,7 @@ func init() {
 	issueCmd.AddCommand(issueGetCmd)
 	issueCmd.AddCommand(issuePullRequestsCmd)
 	issueCmd.AddCommand(issueChildrenCmd)
+	issueCmd.AddCommand(issueTimelineCmd)
 	issueCmd.AddCommand(issueCreateCmd)
 	issueCmd.AddCommand(issueUpdateCmd)
 	issueCmd.AddCommand(issueAssignCmd)
@@ -347,6 +355,7 @@ func init() {
 	// issue pull-requests
 	issuePullRequestsCmd.Flags().String("output", "table", "Output format: table or json")
 
+	issueTimelineCmd.Flags().String("output", "json", "Output format: json")
 	issueChildrenCmd.Flags().String("output", "table", "Output format: table or json")
 	issueChildrenCmd.Flags().Bool("full-id", false, "Show full UUIDs in table output")
 
@@ -627,6 +636,30 @@ func runIssuePullRequests(cmd *cobra.Command, args []string) error {
 	prs, _ := result["pull_requests"].([]any)
 	printIssuePullRequestsTable(normalizePullRequestList(prs))
 	return nil
+}
+
+func runIssueTimeline(cmd *cobra.Command, args []string) error {
+	if output, _ := cmd.Flags().GetString("output"); output != "json" {
+		return fmt.Errorf("unsupported output format %q: only json is available", output)
+	}
+	client, err := newAPIClient(cmd)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := cli.APIContext(context.Background())
+	defer cancel()
+
+	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	if err != nil {
+		return fmt.Errorf("resolve issue: %w", err)
+	}
+
+	var entries []map[string]any
+	if err := client.GetJSON(ctx, "/api/issues/"+url.PathEscape(issueRef.ID)+"/timeline", &entries); err != nil {
+		return fmt.Errorf("list issue timeline: %w", err)
+	}
+	return cli.PrintJSON(os.Stdout, entries)
 }
 
 func normalizePullRequestList(raw []any) []map[string]any {

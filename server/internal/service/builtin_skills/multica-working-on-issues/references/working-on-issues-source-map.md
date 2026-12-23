@@ -6,6 +6,16 @@ after the latest `main` merge; the prior skill cited pre-merge lines that have
 since moved (see the "drifted" column). Re-confirm with the verification command
 at the bottom before relying on an exact line.
 
+## `multica issue timeline` — read status-change actors
+
+| Behavior | File:line |
+|---|---|
+| CLI command `timeline <id>` | `server/cmd/multica/cmd_issue.go:114` |
+| `runIssueTimeline` calls `GET /api/issues/<id>/timeline` | `server/cmd/multica/cmd_issue.go:641` |
+| API route registration | `server/cmd/server/router.go:744` |
+| `TimelineEntry` and `ListTimeline` | `server/internal/handler/activity.go:15,76` |
+| Status-change activity records the actor | `server/cmd/server/activity_listeners.go:61` |
+
 ## `multica issue pull-requests` — read PR links from Multica
 
 | Behavior | File:line | Drifted from |
