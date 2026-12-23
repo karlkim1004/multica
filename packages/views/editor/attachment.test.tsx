@@ -8,6 +8,8 @@ const {
   getAttachmentTextContentMock,
   getAttachmentMock,
   getBaseUrlMock,
+  hasBearerTokenMock,
+  getAttachmentImageBlobMock,
   downloadMock,
   openExternalMock,
   openByUrlMock,
@@ -19,6 +21,8 @@ const {
   // absolutize-specific suite below overrides this to simulate Desktop /
   // mobile webview, where the renderer's origin does NOT proxy /api.
   getBaseUrlMock: vi.fn(() => ""),
+  hasBearerTokenMock: vi.fn(() => false),
+  getAttachmentImageBlobMock: vi.fn(),
   downloadMock: vi.fn(),
   openExternalMock: vi.fn(),
   openByUrlMock: vi.fn(),
@@ -29,6 +33,8 @@ vi.mock("@multica/core/api", () => ({
     getAttachmentTextContent: getAttachmentTextContentMock,
     getAttachment: getAttachmentMock,
     getBaseUrl: getBaseUrlMock,
+    hasBearerToken: hasBearerTokenMock,
+    getAttachmentImageBlob: getAttachmentImageBlobMock,
   },
   PreviewTooLargeError: class extends Error {},
   PreviewUnsupportedError: class extends Error {},
@@ -162,6 +168,7 @@ beforeEach(() => {
   // the web app's same-origin proxy. Tests that simulate Desktop / mobile
   // webview override per-case via getBaseUrlMock.mockReturnValue(...).
   getBaseUrlMock.mockReturnValue("");
+  hasBearerTokenMock.mockReturnValue(false);
 });
 
 afterEach(() => {
@@ -169,6 +176,53 @@ afterEach(() => {
 });
 
 describe("Attachment — image dispatch", () => {
+  it("loads a stable attachment through the authenticated client in same-origin token mode, including after remount", async () => {
+    const id = "11111111-2222-3333-4444-555555555555";
+    const path = `/api/attachments/${id}/download`;
+    const att = makeRecord({ id, markdown_url: path, download_url: path });
+    resolverState.attachments = [att];
+    hasBearerTokenMock.mockReturnValue(true);
+    getAttachmentImageBlobMock.mockResolvedValue(new Blob(["fixture"], { type: "image/png" }));
+    const objectURL = vi.fn(() => "blob:synthetic-preview");
+    const revoke = vi.fn();
+    vi.stubGlobal("URL", Object.assign(class extends URL {}, { createObjectURL: objectURL, revokeObjectURL: revoke }));
+    try {
+      const image = <Attachment attachment={{ kind: "url", url: path, filename: "fixture.png", forceKind: "image" }} />;
+      const first = renderWithQuery(image);
+      await waitFor(() => expect(screen.getByAltText("fixture.png").getAttribute("src")).toBe("blob:synthetic-preview"));
+      expect(getAttachmentImageBlobMock).toHaveBeenCalledWith(id, expect.any(AbortSignal));
+      first.unmount();
+      expect(revoke).toHaveBeenCalledWith("blob:synthetic-preview");
+      const second = renderWithQuery(image);
+      await waitFor(() => expect(screen.getByAltText("fixture.png").getAttribute("src")).toBe("blob:synthetic-preview"));
+      expect(getAttachmentImageBlobMock).toHaveBeenCalledTimes(2);
+      second.unmount();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not issue an unauthenticated image fallback when the authenticated fetch fails", async () => {
+    const id = "11111111-2222-3333-4444-555555555555";
+    const path = `/api/attachments/${id}/download`;
+    const att = makeRecord({ id, markdown_url: path, download_url: path });
+    hasBearerTokenMock.mockReturnValue(true);
+    getAttachmentImageBlobMock.mockRejectedValue(new Error("denied"));
+    renderWithQuery(<Attachment attachment={{ kind: "record", attachment: att }} />);
+    await waitFor(() => expect(getAttachmentImageBlobMock).toHaveBeenCalledWith(id, expect.any(AbortSignal)));
+    expect(screen.getByAltText("shot.png")).not.toHaveAttribute("src");
+  });
+
+  it("does not use the authenticated client for a non-local image URL", () => {
+    const id = "11111111-2222-3333-4444-555555555555";
+    const path = `https://external.example.test/api/attachments/${id}/download`;
+    const att = makeRecord({ id, markdown_url: path, download_url: path });
+    hasBearerTokenMock.mockReturnValue(true);
+    renderWithQuery(<Attachment attachment={{ kind: "record", attachment: att }} />);
+    expect(screen.getByAltText("shot.png")).toHaveAttribute("src", path);
+    expect(getAttachmentImageBlobMock).not.toHaveBeenCalled();
+  });
+
   it("record image renders <img> with hover toolbar (View/Download/Copy)", () => {
     const att = makeRecord();
     renderWithQuery(<Attachment attachment={{ kind: "record", attachment: att }} />);

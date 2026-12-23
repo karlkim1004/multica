@@ -284,6 +284,10 @@ export class ApiClient {
     return this.baseUrl;
   }
 
+  hasBearerToken(): boolean {
+    return Boolean(this.token);
+  }
+
   setToken(token: string | null) {
     this.token = token;
   }
@@ -1812,6 +1816,19 @@ export class ApiClient {
     return parseWithFallback(raw, AttachmentResponseSchema, EMPTY_ATTACHMENT, {
       endpoint: "GET /api/attachments/{id}",
     });
+  }
+
+  /** Fetch a raster preview through the existing attachment ACL. Never accept a caller URL. */
+  async getAttachmentImageBlob(id: string, signal?: AbortSignal): Promise<Blob> {
+    const response = await this.fetchRaw(`/api/attachments/${encodeURIComponent(id)}/download`, {
+      signal,
+      redirect: "error",
+    });
+    const blob = await response.blob();
+    if (!/^image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)$/i.test(blob.type)) {
+      throw new Error("Unsupported image preview content type");
+    }
+    return blob;
   }
 
   async deleteAttachment(id: string): Promise<void> {
