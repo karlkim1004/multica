@@ -91,6 +91,42 @@ multica auth logout
 
 Removes the stored authentication token.
 
+## Chat sessions
+
+Chat commands use the same authenticated workspace and agent-access rules as
+the web client. Sending a message starts agent work.
+
+For a self-host smoke test, use a dedicated test user that belongs **only** to
+the synthetic workspace and a test agent already connected to the test runtime.
+Use the normal self-host sign-in flow and a short-lived PAT created by that
+test user. Do not reuse an operator's PAT, add an authentication bypass, or
+change the deployed daemon configuration. If the dedicated account cannot
+sign in, stop and have the workspace administrator provision it through the
+normal account and membership flow.
+
+Use an isolated CLI profile (not the default profile), authenticate locally
+without putting a token in arguments, and verify that the returned workspace
+list contains only the intended synthetic workspace before proceeding.
+The explicit workspace ID below must come from that verified list.
+
+```bash
+export MULTICA_SERVER_URL=http://127.0.0.1:8080
+# Set MULTICA_TOKEN locally from the dedicated test user's PAT, without logging it.
+multica --profile synthetic-qa workspace list --output json
+export MULTICA_WORKSPACE_ID='YOUR_SYNTHETIC_WORKSPACE_UUID'
+multica --profile synthetic-qa chat create --agent-id 'YOUR_TEST_AGENT_UUID' --title "Synthetic QA"
+multica --profile synthetic-qa chat get 'YOUR_RETURNED_SESSION_ID'
+printf '%s\n' 'Synthetic QA: reply with QA-OK.' > message.txt
+multica --profile synthetic-qa chat send 'YOUR_RETURNED_SESSION_ID' --content-file message.txt
+multica --profile synthetic-qa chat messages 'YOUR_RETURNED_SESSION_ID'
+```
+
+The send result includes message and task IDs. Use the same session ID when
+reading the messages after the test agent finishes. The CLI checks only the
+API exchange; verify streaming, reload, image preview and voice input separately
+in the web UI. Retain only synthetic, secret-free results. Revoke the test PAT
+once the test is complete, unset the token, and remove the local message fixture.
+
 ## Agent Daemon
 
 The daemon is the local agent runtime. It detects available AI CLIs on your machine, registers them with the Multica server, and executes tasks when agents are assigned work.

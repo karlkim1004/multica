@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/multica-ai/multica/server/internal/cli"
 	"github.com/spf13/cobra"
 )
@@ -21,7 +22,7 @@ func init() {
 		c.Flags().String("output", "json", "Output format: json")
 		chat.AddCommand(c)
 	}
-	chat.AddCommand(newChatSendCommand())
+	chat.AddCommand(newChatCreateCommand(), newChatSendCommand())
 	rootCmd.AddCommand(chat)
 }
 func runChatRead(cmd *cobra.Command, args []string) error {
@@ -45,7 +46,50 @@ func runChatRead(cmd *cobra.Command, args []string) error {
 	if err := client.GetJSON(ctx, path, &result); err != nil {
 		return err
 	}
-	return cli.PrintJSON(os.Stdout, result)
+	return cli.PrintJSON(cmd.OutOrStdout(), result)
+}
+
+// Creating a session uses the same authenticated workspace and private-agent
+// authorization as the web client. No test-auth bypass is supported.
+func newChatCreateCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use: "create", Short: "Create a chat session for an agent",
+		Args: exactArgs(0), RunE: runChatCreate,
+		SilenceUsage: true, SilenceErrors: true,
+	}
+	cmd.Flags().String("agent-id", "", "Agent UUID in the selected workspace (required)")
+	cmd.Flags().String("title", "", "Optional session title")
+	cmd.Flags().String("output", "json", "Output format: json")
+	return cmd
+}
+
+func runChatCreate(cmd *cobra.Command, _ []string) error {
+	agentID, _ := cmd.Flags().GetString("agent-id")
+	id, err := uuid.Parse(agentID)
+	if err != nil || id == uuid.Nil {
+		return fmt.Errorf("--agent-id must be a non-zero UUID")
+	}
+	title, _ := cmd.Flags().GetString("title")
+	output, _ := cmd.Flags().GetString("output")
+	if output != "json" {
+		return fmt.Errorf("--output must be json")
+	}
+	if _, err := requireWorkspaceID(cmd); err != nil {
+		return err
+	}
+	client, err := newAPIClient(cmd)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := cli.APIContext(context.Background())
+	defer cancel()
+	var result any
+	if err := client.PostJSON(ctx, "/api/chat/sessions", map[string]string{
+		"agent_id": id.String(), "title": title,
+	}, &result); err != nil {
+		return err
+	}
+	return cli.PrintJSON(cmd.OutOrStdout(), result)
 }
 
 func newChatSendCommand() *cobra.Command {
