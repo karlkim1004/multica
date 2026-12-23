@@ -192,7 +192,7 @@ DELETE FROM history_import_isolation WHERE purpose = 'NEX-4149:{marker}';
             path.write_text(json.dumps(manifest), encoding="utf-8")
             self.assertIn("missing=1", load(ok=False))
             self.assertEqual(sql(f"SELECT count(*) FROM issue WHERE workspace_id = '{workspace}';"), "0")
-            self.assertEqual(sql(f"SELECT count(*) FROM history_import_row WHERE import_batch_id = '{batch}';"), "0")
+            self.assertEqual(sql(f"SELECT count(*) FROM attachment WHERE workspace_id = '{workspace}';"), "0")
             manifest["attachment_exceptions"].append(dropped)
             path.write_text(json.dumps(manifest), encoding="utf-8")
 
