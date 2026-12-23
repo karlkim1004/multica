@@ -94,22 +94,27 @@ class HistoryImportTest(unittest.TestCase):
             return dict(id=row_id, workspace_id=workspace, parent_issue_id=parent_id,
                         creator_type=kind, creator_id=author, title="합성", description="fixture",
                         status="done", priority="none", number=number,
-                        metadata={"fixture": True}, **timestamps)
+                        metadata={"fixture": True}, assignee_type=None, assignee_id=None,
+                        project_id=None, stage=None, due_date=None, position=0, origin_type=None,
+                        origin_id=None, first_executed_at=None, **timestamps)
 
         def note(row_id, parent_id, kind, author, note_type):
             return dict(id=row_id, workspace_id=workspace, issue_id=child, parent_id=parent_id,
                         author_type=kind, author_id=author, type=note_type, content="fixture",
-                        **timestamps)
+                        verdict=None, verified_ref=None, criteria_version=None,
+                        verifier_agent_id=None, **timestamps)
 
         def attachment(row_id, kind, uploader, **links):
             data = b"\x00fixture\xff" + row_id.encode()
             parents = dict.fromkeys(("issue_id", "comment_id", "chat_session_id", "chat_message_id"))
+            blobs[row_id] = data
             return dict(id=row_id, workspace_id=workspace, uploader_type=kind,
                         uploader_id=uploader, filename=f"{kind}.txt", content_type="text/plain",
                         created_at=stamp, source_key=f"fixture/{row_id}",
-                        sha256=hashlib.sha256(data).hexdigest(), data_hex=data.hex(),
+                        sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data),
                         **(parents | links))
 
+        blobs = {}
         # 149 synthetic exceptions shaped like the real ledger: 133 named, 16 chat without a name.
         lost = [exception(issue_id=child, comment_id=reply) for _ in range(133)]
         lost += [exception(issue_id=None, chat_session_id=session,
@@ -165,12 +170,17 @@ DELETE FROM history_import_isolation WHERE purpose = 'NEX-4149:{marker}';
             path = root / "fixture.json"
             path.write_text(json.dumps(manifest), encoding="utf-8")
             files = root / "history-import-v2" / batch
+            originals = root / "originals"
+            (originals / "fixture").mkdir(parents=True)
+            for row_id, data in blobs.items():
+                (originals / "fixture" / row_id).write_bytes(data)
             script = Path(__file__).with_name("history_import.py")
 
             def run(action, *extra, ok=True):
                 result = subprocess.run(
                     [sys.executable, str(script), action, "--batch", batch,
-                     "--upload-root", str(root), *extra],
+                     "--upload-root", str(root), *extra,
+                     *(["--files-root", str(originals)] if action in ("import", "sync") else [])],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
@@ -208,6 +218,7 @@ DELETE FROM history_import_isolation WHERE purpose = 'NEX-4149:{marker}';
 
             # A later batch cannot turn an excepted ID into an attachment row.
             revived = attachment(lost[0]["id"], "member", member, issue_id=parent)
+            (originals / "fixture" / revived["id"]).write_bytes(blobs[revived["id"]])
             later_batch = {**{table: [] for table in ("issue", "comment", "chat_session", "chat_message")},
                            "version": 2, "attachment": [revived],
                            "source_attachment_ids": [revived["id"]], "attachment_exceptions": []}
@@ -215,13 +226,21 @@ DELETE FROM history_import_isolation WHERE purpose = 'NEX-4149:{marker}';
             later_path.write_text(json.dumps(later_batch), encoding="utf-8")
             result = subprocess.run(
                 [sys.executable, str(script), "import", "--batch", str(uuid4()),
-                 "--upload-root", str(root), "--manifest", str(later_path)],
+                 "--upload-root", str(root), "--manifest", str(later_path),
+                 "--files-root", str(originals)],
                 capture_output=True, text=True,
             )
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertEqual(sql(f"SELECT count(*) FROM attachment WHERE id = '{revived['id']}';"), "0")
             check_outputs(first, [{"inserted": 12}, {"attachment_files": 4}])
             self.assertEqual(run("export"), [manifest])
+            # The ledger records the digest and size only, never the bytes.
+            self.assertEqual(sql(f"""
+SELECT count(*) FROM information_schema.columns
+WHERE table_name = 'history_import_row' AND data_type = 'bytea';
+SELECT count(*), sum(attachment_size) FROM history_import_row
+WHERE import_batch_id = '{batch}' AND table_name = 'attachment';
+""").splitlines(), ["0", f"4|{sum(len(blobs[row_id]) for row_id in files_ids)}"])
             targets = sql(f"""
 SELECT id, parent_issue_id, creator_type, creator_id FROM issue WHERE id = '{child}';
 SELECT id, parent_id, author_type, author_id FROM comment WHERE id = '{reply}';
@@ -257,11 +276,18 @@ SELECT chat_session_id, chat_message_id FROM attachment WHERE id = '{chat_file}'
             manifest["attachment_exceptions"][0]["size_bytes"] -= 1
             self.assertEqual(run("export"), [manifest])
 
-            # Repair an interrupted file publish without rewriting the database.
+            # A changed original stops the replay and the repair: no other bytes are published.
             (files / chat_file).unlink()
+            original = originals / "fixture" / chat_file
+            original.write_bytes(b"x" * len(blobs[chat_file]))
+            self.assertIn("digest", load(ok=False))
+            self.assertIn("DB 커밋 완료", run("sync", ok=False))
+            self.assertFalse((files / chat_file).exists())
+            original.write_bytes(blobs[chat_file])
+
+            # Repair an interrupted file publish without rewriting the database.
             check_outputs(run("sync"), [{"attachment_files": 4}])
-            self.assertEqual((files / chat_file).read_bytes(),
-                             bytes.fromhex(manifest["attachment"][2]["data_hex"]))
+            self.assertEqual((files / chat_file).read_bytes(), blobs[chat_file])
 
             external = str(uuid4())
             sql(f"""INSERT INTO issue (id, workspace_id, parent_issue_id, creator_type,

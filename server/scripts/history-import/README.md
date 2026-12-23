@@ -23,15 +23,19 @@ python3 history_import.py rollback --batch <UUID>
 - 전용 로컬 업로드 루트의 `.history-import-v2-isolation` 파일에 같은 UUID를 한 줄로 저장한다.
 - 앱 쓰기, 데몬 및 발송을 비활성화한 상태에서 실행하고, 종료 코드 0을 확인한 뒤에만 격리 환경에서 읽기를 검증한다. 모든 작업은 동일한 업로드 루트와 파일 잠금을 공유해야 한다.
 
-UTF-8 JSON 최상위 키는 `version: 2`, 아래 다섯 배열, 그리고 `source_attachment_ids`와 `attachment_exceptions`다(뒤의 [첨부 예외 원장](#첨부-예외-원장) 참조). 각 배열의 객체는 표의 필드를 모두 포함한다. 선택적 관계나 설명이 없으면 JSON `null`을 사용한다. DB의 대상 UUID를 정규형 소문자로 적고, 모든 식별자 매핑은 이 파일을 만들기 전에 확정한다.
+UTF-8 JSON 최상위 키는 `version: 2`, 아래 배열(`project`·`issue_label`·연결 배열은 없으면 생략 가능), 그리고 `source_attachment_ids`와 `attachment_exceptions`다(뒤의 [첨부 예외 원장](#첨부-예외-원장) 참조). 각 배열의 객체는 표의 필드를 모두 포함한다. 선택적 관계나 설명이 없으면 JSON `null`을 사용한다. DB의 대상 UUID를 정규형 소문자로 적고, 모든 식별자 매핑은 이 파일을 만들기 전에 확정한다.
 
 | 배열 | 객체 필드 |
 | --- | --- |
-| `issue` | `id`, `workspace_id`, `parent_issue_id`, `creator_type`, `creator_id`, `title`, `description`, `status`, `priority`, `number`, `created_at`, `updated_at`, `metadata` |
-| `comment` | `id`, `workspace_id`, `issue_id`, `parent_id`, `author_type`, `author_id`, `type`, `content`, `created_at`, `updated_at` |
+| `project` | `id`, `workspace_id`, `title`, `description`, `icon`, `status`, `priority`, `lead_type`, `lead_id`, `created_at`, `updated_at` (값이 있을 때만 `start_date`, `due_date`, `visibility`, `creator_type`, `creator_id`, `archived_at`) |
+| `issue_label` | `id`, `workspace_id`, `name`, `color`, `created_at`, `updated_at` (값이 있을 때만 `description`, `resource_type`) |
+| `issue` | `id`, `workspace_id`, `parent_issue_id`, `creator_type`, `creator_id`, `title`, `description`, `status`, `priority`, `number`, `created_at`, `updated_at`, `metadata`, `assignee_type`, `assignee_id`, `project_id`, `stage`, `due_date`, `position`, `origin_type`, `origin_id`, `first_executed_at` |
+| `comment` | `id`, `workspace_id`, `issue_id`, `parent_id`, `author_type`, `author_id`, `type`, `content`, `created_at`, `updated_at`, `verdict`, `verified_ref`, `criteria_version`, `verifier_agent_id` |
 | `chat_session` | `id`, `workspace_id`, `creator_id`, `agent_id`, `title`, `status`, `created_at`, `updated_at` |
 | `chat_message` | `id`, `chat_session_id`, `role`, `sender` (`{type,id}` 또는 원본 미상인 경우 `null`), `content`, `created_at` |
-| `attachment` | `id`, `workspace_id`, `issue_id`, `comment_id`, `chat_session_id`, `chat_message_id`, `uploader_type`, `uploader_id`, `filename`, `content_type`, `created_at`, `source_key`, `sha256`, `data_hex` |
+| `attachment` | `id`, `workspace_id`, `issue_id`, `comment_id`, `chat_session_id`, `chat_message_id`, `uploader_type`, `uploader_id`, `filename`, `content_type`, `created_at`, `source_key`, `sha256`, `size_bytes` |
+| `issue_to_label` | `issue_id`, `label_id` |
+| `issue_subscriber` | `issue_id`, `user_type`, `user_id`, `reason`, `created_at` (값이 있을 때만 `unsubscribed_at`, `opt_out_scope`) |
 
 - `member`의 ID는 대상 사용자 UUID다. 현재 대상 워크스페이스 멤버십을 확인한다. `agent`는 대상 에이전트 UUID이며 워크스페이스가 일치해야 한다. 시스템 댓글은 `system`과 0 UUID를 사용한다. 매핑할 수 없는 탈퇴 계정이나 삭제된 에이전트는 이관 전에 별도로 결정한다.
 - 부모 이슈와 댓글은 같은 배치 안에서 입력 순서와 무관하게 먼저 삽입한다. 다른 배치의 부모는 대상 DB에 먼저 있어야 한다. 역순 롤백 시 외부 참조가 있으면 실패한다.
@@ -39,13 +43,15 @@ UTF-8 JSON 최상위 키는 `version: 2`, 아래 다섯 배열, 그리고 `sourc
 - 원본에서 어디에도 연결되지 않은 첨부(고아 행)도 연결 필드를 `null`로 두고 옮긴다. 같은 객체의 이슈/댓글 또는 세션/메시지 연결을 함께 보존한다. 원본 키는 manifest에만 남기고 대상 경로는 `history-import-v2/<batch UUID>/<attachment UUID>`로 생성한다. 첨부 본문과 다운로드 이름·MIME용 메타데이터를 같은 배치 경로에 쓴다.
 
 ```sh
-python3 history_import.py import --batch <UUID> --upload-root <path> --manifest <manifest.json>
+python3 history_import.py import --batch <UUID> --upload-root <path> --manifest <manifest.json> --files-root <원본 uploads>
 python3 history_import.py export --batch <UUID> --upload-root <path> > round-trip.json
 python3 history_import.py rollback --batch <UUID> --upload-root <path>
-python3 history_import.py sync --batch <UUID> --upload-root <path>
+python3 history_import.py sync --batch <UUID> --upload-root <path> --files-root <원본 uploads>
 ```
 
-DB 트랜잭션에는 대상 행, 배치 원장, manifest와 첨부 바이트가 포함된다. 삽입 또는 롤백 중 SQL 오류가 나면 파일 단계는 실행되지 않는다. 커밋 이후 파일 쓰기가 중단될 수 있으므로 두 단계가 끝날 때까지 격리 상태를 유지한다. 같은 배치로 `sync`를 실행하면 커밋된 배치의 파일을 복원하고, 롤백되어 원장이 사라진 배치의 파일을 제거한다. 같은 입력으로 재실행하면 DB 0행을 추가하며 파일을 다시 확인한다. `export`는 가져온 manifest와 원장의 바이트를 출력하므로 격리 저장소에서만 사용한다.
+DB 트랜잭션에는 대상 행, 배치 원장과 manifest가 포함된다. 원장에는 첨부 바이트를 저장하지 않고 SHA-256과 크기만 남긴다. `import`는 커밋 전에, `sync`와 재실행은 파일을 다시 쓸 때 `--files-root`의 원본(`source_key`)을 이 해시·크기와 대조하고 다르면 게시하지 않는다. 따라서 원본 파일은 이관과 롤백 판단이 끝날 때까지 보존한다. 롤백에는 원본이 필요 없다. 커밋 이후 파일 쓰기가 중단되면 같은 배치로 `sync`를 실행한다. `export`는 저장된 manifest(바이트 없음)를 출력한다.
+
+롤백은 배치가 쓴 행과 라벨 연결·구독자만 지운다. 이관 뒤에 새로 생긴 참조가 있으면 중단한다. 보관 에이전트와 같은 UUID를 에이전트 생성 전부터 가리키던 행(작성자·담당자 등 외래키 없는 참조)은 `history_import_prior_ref`에 기록해 두고 롤백을 막지 않는다. 그런 행은 고치거나 지우지 않는다.
 
 ### 첨부 예외 원장
 
@@ -54,7 +60,7 @@ DB 트랜잭션에는 대상 행, 배치 원장, manifest와 첨부 바이트가
 | 키 | 내용 |
 | --- | --- |
 | `source_attachment_ids` | 이 배치 범위의 원본 고유 첨부 ID 목록. manifest의 첨부·원장에서 만들지 말고 원본 인벤토리에서 따로 뽑는다. 그렇지 않으면 누락을 잡을 수 없다. |
-| `attachment_exceptions` | 객체 배열. 필드는 `id`, `issue_id`, `comment_id`, `chat_session_id`, `chat_message_id`, `size_bytes`(원본 선언 바이트), `http_status`(404만 허용), `filename`(미확보면 `null`). 연결 ID는 최소 하나가 필요하고 `sha256`·`data_hex` 등 다른 필드는 거부한다. |
+| `attachment_exceptions` | 객체 배열. 필드는 `id`, `issue_id`, `comment_id`, `chat_session_id`, `chat_message_id`, `size_bytes`(원본 선언 바이트), `http_status`(404만 허용), `filename`(미확보면 `null`). 연결 ID는 최소 하나가 필요하고 `sha256` 등 다른 필드는 거부한다. |
 
 가져오기 전에 `원본 ID = 이관 ID ∪ 예외 ID`, `이관 ID ∩ 예외 ID = ∅`를 ID 단위로 확인한다. 누락, 원본 밖 ID, 중복, 겹침이 있으면 DB에 아무것도 쓰지 않는다. 원장은 배치의 manifest와 함께 DB에 저장되고 `export`로 다시 나오며 배치 롤백 때 함께 지워진다. 어느 배치의 예외 ID든 첨부 행으로 존재하면 트랜잭션을 중단한다. 성공하면 `attachment_reconciliation` 수치를 출력한다.
 
@@ -76,11 +82,16 @@ python3 history_batches.py rollback --out <경로> --upload-root <격리 업로�
 
 `mapping.json`: `target_workspace`, `users`(원본→대상, 인증 이메일이 같은 계정만), `unlinked_users`(불일치 계정), `agents`(확정 매핑 원본→대상), `archive_agents`(같은 UUID의 보관 에이전트로 만들 미매핑 ID).
 
+- 담당자·프로젝트 리드: 에이전트는 확정 매핑 또는 같은 UUID의 보관 에이전트, 사람은 확정 매핑만 연결한다. 스쿼드와 불일치 계정은 비우고 원본 ID를 `index.json`의 `assignee_exceptions`(첫 배치 manifest에도)에 남긴다. 판정 없는 사람은 `build`가 멈춘다.
+- 구독자: 상태가 `done`·`cancelled`가 아닌 이슈에서 확정 매핑된 사람·에이전트만 옮긴다. 나머지는 `unmapped_subscribers`에 남긴다.
+- 라벨: 이슈 라벨만 옮긴다. 대상에 같은 이름(대소문자 무시)이 있으면 만들지 않고 연결만 그 라벨로 바꾼다.
+- 첨부에서 ID 단위로 빠질 수 있는 것은 404 원장과 불일치 계정의 채팅 첨부뿐이다. 그 채팅 첨부가 이슈·댓글에도 연결돼 있으면 멈춘다.
+
 - 배치는 기본 2,000행 / 첨부 64MiB이며 ID는 `--run`에서 결정된다. `apply` 재실행은 0행을 추가한다. 중간에 실패하면 원인을 고친 뒤 같은 명령을 다시 실행한다.
 - 첫 배치는 보관 에이전트(런타임·지침·환경변수 없음)를 만들고, 원본 번호와 겹치는 대상 기존 이슈를 사용 중인 최대 번호 뒤로 옮긴 뒤 `issue_counter`를 올린다. 삭제하지 않으며 롤백하면 원래 번호와 카운터로 돌아온다.
 - 불일치 계정은 만들거나 연결하지 않는다. 이슈·댓글·첨부 작성자는 원본 UUID를 그대로 둔다. `chat_session.creator_id`는 NOT NULL 외래키라 그 계정의 채팅 세션·메시지·첨부는 저장하지 않고 ID 단위 예외로 남긴다. `build` 출력의 `unlinked_member_rows_kept`, `identity_exceptions`가 영향 행 수다.
-- 배치가 만든 `issue_child_event`는 같은 트랜잭션에서 지운다.
-- 옮기지 않는 것: manifest 표에 없는 컬럼(이슈 담당자·프로젝트·stage·기한, 댓글 해결 상태 등).
+- 배치 이슈 때문에 트리거가 만든 `issue_child_event`와 `issue_wakeup`(`blockers_done`, 단계 대기)은 같은 트랜잭션에서 지운다. 단계 대기는 이후 해당 이슈의 상태·단계가 바뀌면 서버가 다시 만든다.
+- 옮기지 않는 것: manifest 표에 없는 컬럼과 project_resource, inbox, activity_log, 작업 큐, 사용량, 토큰·비밀값. `build` 출력의 `not_migrated_columns`는 값이 있는데 옮기지 않는 컬럼의 행 수이므로 적용 전에 확인한다.
 
 ### 합성 통합 테스트
 

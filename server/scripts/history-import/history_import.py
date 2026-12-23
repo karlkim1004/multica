@@ -11,10 +11,13 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 from uuid import UUID
 
-TABLES = ("issue", "comment", "chat_session", "chat_message", "attachment")
+TABLES = ("project", "issue_label", "issue", "comment", "chat_session", "chat_message", "attachment")
 # Placeholder agents are inserted before, and removed after, every history row.
 LEDGER_TABLES = ("agent", *TABLES)
-OPTIONAL_KEYS = {"archived_agent", "renumber", "issue_counter", "unlinked_member_ids"}
+# Rows keyed by (issue, other) instead of an id: field names of (other ID, kind).
+LINK_TABLES = {"issue_to_label": ("label_id", None), "issue_subscriber": ("user_id", "user_type")}
+OPTIONAL_KEYS = {"project", "issue_label", *LINK_TABLES, "assignee_exceptions",
+                 "archived_agent", "renumber", "issue_counter", "unlinked_member_ids"}
 DATABASE = "nex4129_isolated"
 PSQL = ["docker", "exec", "-i", "nex4129-postgres", "psql", "-XqAt",
         "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", DATABASE]
@@ -33,11 +36,29 @@ SET LOCAL multica.workspace_teardown = 'on';
 CREATE TABLE IF NOT EXISTS history_import_row (
     import_batch_id uuid NOT NULL,
     table_name text NOT NULL CHECK (table_name IN
-        ('agent','issue','comment','chat_session','chat_message','attachment')),
+        ('agent','project','issue_label','issue','comment','chat_session','chat_message','attachment')),
     row_id uuid NOT NULL,
-    attachment_data bytea,
+    attachment_sha256 text,
+    attachment_size bigint,
     PRIMARY KEY (table_name, row_id),
-    CHECK ((table_name = 'attachment') = (attachment_data IS NOT NULL))
+    CHECK ((table_name = 'attachment') = (attachment_sha256 IS NOT NULL)),
+    CHECK ((attachment_sha256 IS NULL) = (attachment_size IS NULL))
+);
+CREATE TABLE IF NOT EXISTS history_import_link (
+    import_batch_id uuid NOT NULL,
+    table_name text NOT NULL CHECK (table_name IN ('issue_to_label','issue_subscriber')),
+    issue_id uuid NOT NULL,
+    target_id uuid NOT NULL,
+    kind text NOT NULL,
+    PRIMARY KEY (table_name, issue_id, target_id, kind)
+);
+-- Rows that already named a placeholder agent's UUID before the agent existed.
+CREATE TABLE IF NOT EXISTS history_import_prior_ref (
+    import_batch_id uuid NOT NULL,
+    source text NOT NULL,
+    row_key uuid NOT NULL,
+    agent_id uuid NOT NULL,
+    PRIMARY KEY (import_batch_id, source, row_key, agent_id)
 );
 CREATE TABLE IF NOT EXISTS history_import_batch (
     id uuid PRIMARY KEY,
@@ -84,8 +105,9 @@ BEGIN
         JOIN pg_attribute target_att ON target_att.attrelid = con.confrelid
              AND target_att.attnum = con.confkey[1]
         WHERE con.contype = 'f' AND con.confrelid IN
-            ('agent'::regclass, 'issue'::regclass, 'comment'::regclass, 'chat_session'::regclass,
-             'chat_message'::regclass, 'attachment'::regclass)
+            ('agent'::regclass, 'project'::regclass, 'issue_label'::regclass, 'issue'::regclass,
+             'comment'::regclass, 'chat_session'::regclass, 'chat_message'::regclass,
+             'attachment'::regclass)
         ORDER BY con.conrelid, con.oid
     LOOP
         IF cardinality(fk.confkey) <> 1 OR cardinality(fk.conkey) <> 1
@@ -108,11 +130,26 @@ END $references$;
 """
 
 
+# Polymorphic agent references that no foreign key covers.
+AGENT_REFS = """
+    SELECT 'issue.creator' AS source, id AS row_key, creator_id AS agent_id
+        FROM issue WHERE creator_type = 'agent'
+    UNION ALL SELECT 'issue.assignee', id, assignee_id FROM issue WHERE assignee_type = 'agent'
+    UNION ALL SELECT 'comment.author', id, author_id FROM comment WHERE author_type = 'agent'
+    UNION ALL SELECT 'comment.resolver', id, resolved_by_id FROM comment WHERE resolved_by_type = 'agent'
+    UNION ALL SELECT 'attachment.uploader', id, uploader_id FROM attachment WHERE uploader_type = 'agent'
+    UNION ALL SELECT 'project.lead', id, lead_id FROM project WHERE lead_type = 'agent'
+    UNION ALL SELECT 'project.creator', id, (to_jsonb(p)->>'creator_id')::uuid
+        FROM project p WHERE to_jsonb(p)->>'creator_type' = 'agent'
+    UNION ALL SELECT 'issue_subscriber', issue_id, user_id FROM issue_subscriber WHERE user_type = 'agent'
+"""
+
+
 def literal(value):
     if value is None:
         return "NULL"
-    if isinstance(value, int):
-        return str(value)
+    if isinstance(value, (int, float)):
+        return repr(value)
     return f"convert_from(decode('{str(value).encode().hex()}', 'hex'), 'UTF8')"
 
 
@@ -120,6 +157,8 @@ def insert(table, columns, values):
     args = ", ".join(
         literal(value) + ("::uuid" if col == "id" or col.endswith("_id") else
                           "::timestamptz" if col.endswith("_at") else
+                          "::date" if col.endswith("_date") else
+                          "::float8" if col == "position" else
                           "::jsonb" if col == "metadata" else "")
         for col, value in zip(columns.split(", "), values, strict=True)
     )
@@ -199,7 +238,8 @@ def import_batch(batch, fixture, mapping):
     for table, row_id, (columns, values), blob in records:
         row_id = UUID(row_id)
         statements.append(insert(table, columns, values))
-        data = f"decode('{blob.hex()}', 'hex')" if blob is not None else "NULL"
+        data = (f"'{hashlib.sha256(blob).hexdigest()}', {len(blob)}" if blob is not None
+                else "NULL, NULL")
         statements.append(f"INSERT INTO history_import_row VALUES ('{batch}', '{table}', '{row_id}', {data});")
     statements.extend([
         f"SELECT json_build_object('inserted', {len(records)});",
@@ -212,7 +252,20 @@ def rollback_batch(batch):
     statements = [f"""
 CREATE TEMP TABLE history_delete ON COMMIT DROP AS
 SELECT table_name, row_id FROM history_import_row WHERE import_batch_id = '{batch}';
-""", GUARD_REFERENCES]
+"""]
+    # Only the links this batch wrote. Links added later still block the rollback.
+    for table, (other, kind) in LINK_TABLES.items():
+        match = f" AND t.{kind} = l.kind" if kind else ""
+        statements.append(f"""
+WITH deleted AS (
+    DELETE FROM {table} t USING history_import_link l
+    WHERE l.import_batch_id = '{batch}' AND l.table_name = '{table}'
+      AND t.issue_id = l.issue_id AND t.{other} = l.target_id{match}
+    RETURNING 1
+)
+SELECT json_build_object('table', '{table}', 'deleted', count(*)) FROM deleted;
+""")
+    statements.append(GUARD_REFERENCES)
     for table in reversed(LEDGER_TABLES):
         statements.append(f"""
 WITH deleted AS (
@@ -227,21 +280,26 @@ SELECT json_build_object('table', '{table}', 'deleted', count(*)) FROM deleted;
         f"ON d.table_name = '{table}' AND d.row_id = {table}.id)"
         for table in LEDGER_TABLES
     )
-    # issue/comment/attachment authors have no foreign key to agent.
-    statements.append("""
+    # A reference that existed before the placeholder agent is not this batch's to protect.
+    statements.append(f"""
 DO $agents$
 BEGIN
-    IF EXISTS (SELECT FROM history_delete d WHERE d.table_name = 'agent' AND (
-           EXISTS (SELECT FROM issue WHERE creator_type = 'agent' AND creator_id = d.row_id)
-        OR EXISTS (SELECT FROM comment WHERE author_type = 'agent' AND author_id = d.row_id)
-        OR EXISTS (SELECT FROM attachment WHERE uploader_type = 'agent' AND uploader_id = d.row_id))) THEN
-        RAISE EXCEPTION 'placeholder agent is still an author outside the batch';
+    IF EXISTS (SELECT FROM history_delete WHERE table_name = 'agent') THEN
+    IF EXISTS (SELECT FROM ({AGENT_REFS}) r
+               JOIN history_delete d ON d.table_name = 'agent' AND d.row_id = r.agent_id
+               WHERE NOT EXISTS (SELECT FROM history_import_prior_ref p
+                   WHERE p.import_batch_id = '{batch}' AND p.source = r.source
+                     AND p.row_key = r.row_key AND p.agent_id = r.agent_id)) THEN
+        RAISE EXCEPTION 'placeholder agent is still referenced outside the batch';
+    END IF;
     END IF;
 END $agents$;
 """)
     statements.append(f"""
 SELECT json_build_object('physical_rows_remaining', {remaining});
 DELETE FROM history_import_row WHERE import_batch_id = '{batch}';
+DELETE FROM history_import_link WHERE import_batch_id = '{batch}';
+DELETE FROM history_import_prior_ref WHERE import_batch_id = '{batch}';
 DELETE FROM history_import_batch WHERE id = '{batch}';
 SELECT json_build_object('remaining', count(*)) FROM history_import_row WHERE import_batch_id = '{batch}';
 """)
@@ -253,19 +311,35 @@ V2_PSQL = ["docker", "exec", "-i", "nex4149-postgres", "psql", "-XqAt",
            "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "nex4149_isolated"]
 
 V2_COLUMNS = {
-    "issue": ("id workspace_id parent_issue_id creator_type creator_id title description "
-              "status priority number created_at updated_at metadata"),
-    "comment": ("id workspace_id issue_id parent_id author_type author_id type content "
+    "project": ("id workspace_id title description icon status priority lead_type lead_id "
                 "created_at updated_at"),
+    "issue_label": "id workspace_id name color created_at updated_at",
+    "issue": ("id workspace_id parent_issue_id creator_type creator_id title description "
+              "status priority number created_at updated_at metadata assignee_type assignee_id "
+              "project_id stage due_date position origin_type origin_id first_executed_at"),
+    "comment": ("id workspace_id issue_id parent_id author_type author_id type content "
+                "created_at updated_at verdict verified_ref criteria_version verifier_agent_id"),
     "chat_session": "id workspace_id creator_id agent_id title status created_at updated_at",
     "chat_message": "id chat_session_id role sender_id content created_at",
     "attachment": ("id workspace_id issue_id comment_id chat_session_id chat_message_id "
                    "uploader_type uploader_id filename content_type size_bytes created_at url"),
 }
+# Present only when the source has a value; older schemas lack these columns.
+V2_OPTIONAL = {
+    "project": {"start_date", "due_date", "visibility", "creator_type", "creator_id", "archived_at"},
+    "issue_label": {"description", "resource_type"},
+}
+LINK_COLUMNS = {
+    "issue_to_label": "issue_id label_id",
+    "issue_subscriber": "issue_id user_type user_id reason created_at",
+}
+LINK_OPTIONAL = {"issue_subscriber": {"unsubscribed_at", "opt_out_scope"}}
 
 # All target relationships include the workspace or enclosing parent as well as
 # the UUID. Some of these constraints are not expressed by native foreign keys.
 SCOPED_REFERENCES = {
+    ("issue", "project_id"): ("project", "workspace_id"),
+    ("comment", "verifier_agent_id"): ("agent", "workspace_id"),
     ("issue", "parent_issue_id"): ("issue", "workspace_id"),
     ("comment", "issue_id"): ("issue", "workspace_id"),
     ("comment", "parent_id"): ("comment", "issue_id"),
@@ -340,13 +414,14 @@ def manifest_records(batch, manifest):
     for table in TABLES:
         columns = V2_COLUMNS[table].split()
         fields = set(columns)
+        optional = V2_OPTIONAL.get(table, set())
         if table == "attachment":
-            fields = fields - {"url", "size_bytes"} | {"source_key", "sha256", "data_hex"}
+            fields = fields - {"url"} | {"source_key", "sha256"}
         if table == "chat_message":
             fields = fields - {"sender_id"} | {"sender"}
-        rows = manifest[table]
+        rows = manifest.get(table, [])
         for row in rows:
-            if row.keys() != fields:
+            if not fields <= row.keys() <= fields | optional:
                 raise ValueError(f"unexpected fields in {table}")
             for name, value in row.items():
                 if (name == "id" or name.endswith("_id")) and value is not None:
@@ -369,12 +444,10 @@ def manifest_records(batch, manifest):
                     if kind == "member":
                         row["sender_id"] = sender_id
             if table == "attachment":
-                blob = bytes.fromhex(row.pop("data_hex"))
-                if hashlib.sha256(blob).hexdigest() != row["sha256"]:
-                    raise ValueError("attachment digest mismatch")
-                row["size_bytes"] = len(blob)
+                blob = (row["sha256"], row["size_bytes"])
                 row["url"] = f"/uploads/history-import-v2/{batch}/{row['id']}"
-            yield table, row["id"], (", ".join(columns), [row[col] for col in columns]), blob
+            present = columns + sorted(optional & row.keys())
+            yield table, row["id"], (", ".join(present), [row[col] for col in present]), blob
 
 
 def check_v2_links(batch, manifest):
@@ -390,6 +463,9 @@ END IF;""")
         "chat_message": "(SELECT workspace_id FROM chat_session WHERE id = chat_message.chat_session_id)",
     }
     identities = [
+        ("project", "lead", manifest.get("project", [])),
+        ("project", "creator", manifest.get("project", [])),
+        ("issue", "assignee", manifest["issue"]),
         ("issue", "creator", manifest["issue"]),
         ("comment", "author", manifest["comment"]),
         ("attachment", "uploader", manifest["attachment"]),
@@ -404,10 +480,13 @@ END IF;""")
                     continue
                 kind, identity = row["sender"]["type"], row["sender"]["id"]
             else:
-                kind, identity = row.get(f"{prefix}_type", "member"), row[f"{prefix}_id"]
+                kind = row.get(f"{prefix}_type", "member" if table == "chat_session" else None)
+                identity = row.get(f"{prefix}_id")
+                if kind is None or identity is None:
+                    continue
             # A member without a verified target account keeps the source UUID: no
             # account is created or linked. chat_session.creator_id is a real FK.
-            if kind == "member" and identity in unlinked and table in ("issue", "comment", "attachment"):
+            if kind == "member" and identity in unlinked and table in ("project", "issue", "comment", "attachment"):
                 continue
             identity = UUID(identity)
             if kind == "system":
@@ -441,6 +520,51 @@ IF EXISTS (SELECT FROM history_import_batch b
     RAISE EXCEPTION 'excepted attachment exists as a row';
 END IF;""")
     return "DO $links$ BEGIN " + "\n".join(checks) + " END $links$;"
+
+
+def link_records(batch, manifest):
+    """Insert label links and subscribers and remember exactly what was written."""
+    for table, (other, kind) in LINK_TABLES.items():
+        required = set(LINK_COLUMNS[table].split())
+        for row in manifest.get(table, []):
+            if not required <= row.keys() <= required | LINK_OPTIONAL.get(table, set()):
+                raise ValueError(f"unexpected fields in {table}")
+            issue_id, target_id = UUID(row["issue_id"]), UUID(row[other])
+            columns = ", ".join(row)
+            ledger = [batch, table, str(issue_id), str(target_id), row[kind] if kind else ""]
+            yield "\n".join([
+                insert(table, columns, list(row.values())),
+                "INSERT INTO history_import_link VALUES "
+                f"({', '.join(literal(str(value)) + ('::uuid' if i in (0, 2, 3) else '') for i, value in enumerate(ledger))});",
+            ])
+
+
+def check_links(batch):
+    """A link must join rows of one workspace."""
+    return f"""
+DO $pairs$
+BEGIN
+    IF EXISTS (SELECT FROM history_import_link l JOIN issue i ON i.id = l.issue_id
+               JOIN issue_label b ON b.id = l.target_id
+               WHERE l.import_batch_id = '{batch}' AND l.table_name = 'issue_to_label'
+                 AND b.workspace_id <> i.workspace_id)
+       OR EXISTS (SELECT FROM history_import_link l JOIN issue i ON i.id = l.issue_id
+               WHERE l.import_batch_id = '{batch}' AND l.table_name = 'issue_subscriber'
+                 AND NOT EXISTS (SELECT FROM agent a WHERE l.kind = 'agent'
+                         AND a.id = l.target_id AND a.workspace_id = i.workspace_id)
+                 AND NOT EXISTS (SELECT FROM member m WHERE l.kind = 'member'
+                         AND m.user_id = l.target_id AND m.workspace_id = i.workspace_id)) THEN
+        RAISE EXCEPTION 'out-of-scope link';
+    END IF;
+END $pairs$;"""
+
+
+def prior_references(batch, agent_ids):
+    if not agent_ids:
+        return []
+    ids = ", ".join(f"'{UUID(value)}'" for value in agent_ids)
+    return [f"INSERT INTO history_import_prior_ref SELECT '{batch}', source, row_key, agent_id "
+            f"FROM ({AGENT_REFS}) r WHERE agent_id IN ({ids});"]
 
 
 def prepare_records(manifest):
@@ -491,11 +615,15 @@ UPDATE workspace w SET issue_counter = b.prior_counter FROM history_import_batch
 """
 
 
-def drop_child_events(ids):
-    """Remove the parent wake-up events that triggers queue for batch issues.
+# Deployed-schema triggers queue bot wake-ups for imported or removed issues. The
+# tables exist in the deployed schema but not in every migration set.
+WAKE_TABLES = ("issue_child_event", "issue_wakeup")
+
+
+def drop_wake_rows(ids):
+    """Remove the wake-up rows that triggers queued for batch issues.
 
     Runs in the same transaction as the insert or delete, so no consumer sees them.
-    The table exists in the deployed schema but not in every migration set.
     """
     return f"""
 DO $drop$
@@ -503,72 +631,75 @@ BEGIN
     IF to_regclass('issue_child_event') IS NOT NULL THEN
         DELETE FROM issue_child_event WHERE child_id IN ({ids}) AND created_at >= transaction_timestamp();
     END IF;
+    IF to_regclass('issue_wakeup') IS NOT NULL THEN
+        DELETE FROM issue_wakeup WHERE system_rule = 'blockers_done' AND issue_id IN ({ids})
+            AND created_at >= transaction_timestamp();
+    END IF;
 END $drop$;"""
 
 
-CHILD_EVENT_COUNT = """
-CREATE TEMP TABLE history_child_events (n bigint) ON COMMIT DROP;
+IMPORTED_ISSUES = "SELECT row_id FROM history_import_row WHERE table_name = 'issue'"
+
+WAKE_COUNT = "CREATE TEMP TABLE history_wake (name text, n bigint) ON COMMIT DROP;" + "".join(f"""
 DO $count$
 BEGIN
-    IF to_regclass('issue_child_event') IS NOT NULL THEN
-        INSERT INTO history_child_events SELECT count(*) FROM issue_child_event;
+    IF to_regclass('{table}') IS NOT NULL THEN
+        INSERT INTO history_wake SELECT '{table}', count(*) FROM {table};
     END IF;
-END $count$;
-"""
+END $count$;""" for table in WAKE_TABLES)
 
-# Events of issues outside the batch must be untouched.
-CHILD_EVENT_CHECK = """
+# Wake-up rows of issues outside the batch must be untouched.
+WAKE_CHECK = "".join(f"""
 DO $events$
 BEGIN
-    IF to_regclass('issue_child_event') IS NOT NULL THEN
-        IF (SELECT n FROM history_child_events) <> (SELECT count(*) FROM issue_child_event) THEN
-            RAISE EXCEPTION 'unexpected child event';
+    IF to_regclass('{table}') IS NOT NULL THEN
+        IF (SELECT n FROM history_wake WHERE name = '{table}') <> (SELECT count(*) FROM {table}) THEN
+            RAISE EXCEPTION 'unexpected {table} row';
         END IF;
     END IF;
-END $events$;
-"""
+END $events$;""" for table in WAKE_TABLES)
 
 
 def v2_begin(marker):
     sql = BEGIN.replace("nex4129_isolated", "nex4149_isolated")
     sql = sql.replace("issue_child_event", "webhook_delivery").replace("child_events", "webhooks")
     sql = sql.replace("purpose = 'NEX-4129'", f"purpose = 'NEX-4149:{marker}'")
-    return sql + CHILD_EVENT_COUNT + """
+    return sql + WAKE_COUNT + """
 ALTER TABLE history_import_batch ADD COLUMN IF NOT EXISTS manifest jsonb;
 ALTER TABLE history_import_batch ADD COLUMN IF NOT EXISTS prior_counter int;
 ALTER TABLE history_import_row DROP CONSTRAINT IF EXISTS history_import_row_table_name_check;
 ALTER TABLE history_import_row ADD CONSTRAINT history_import_row_table_name_check CHECK
-    (table_name IN ('agent','issue','comment','chat_session','chat_message','attachment'));
+    (table_name IN ('agent','project','issue_label','issue','comment','chat_session',
+                    'chat_message','attachment'));
 """
 
 
 def v2_import(batch, manifest):
-    required = {"version", "source_attachment_ids", "attachment_exceptions", *TABLES}
+    required = {"version", "source_attachment_ids", "attachment_exceptions", *TABLES} - OPTIONAL_KEYS
     if not required <= manifest.keys() <= required | OPTIONAL_KEYS:
         raise ValueError("unexpected manifest fields")
     reconcile_attachments(manifest, [row["id"] for row in manifest["attachment"]])
     payload = json.dumps(manifest, sort_keys=True, ensure_ascii=False)
     digest = hashlib.sha256(payload.encode()).hexdigest()
     records = [*prepare_records(manifest), *manifest_records(batch, manifest)]
-    stored = {**manifest, "attachment": [
-        {key: value for key, value in row.items() if key != "data_hex"}
-        for row in manifest["attachment"]
-    ]}
-    statements = [batch_start(batch, digest)]
+    agent_ids = [row["id"] for row in manifest.get("archived_agent", [])]
+    statements = [batch_start(batch, digest), *prior_references(batch, agent_ids)]
     for table, row_id, (columns, values), blob in records:
         statements.append(insert(table, columns, values))
-        data = f"decode('{blob.hex()}', 'hex')" if blob is not None else "NULL"
+        data = f"{literal(blob[0])}, {int(blob[1])}" if blob is not None else "NULL, NULL"
         statements.append(
             f"INSERT INTO history_import_row VALUES ('{batch}', '{table}', '{row_id}', {data});"
         )
+    links = list(link_records(batch, manifest))
     statements.extend([
-        f"UPDATE history_import_batch SET manifest = {literal(json.dumps(stored))}::jsonb "
+        *links,
+        check_links(batch),
+        f"UPDATE history_import_batch SET manifest = {literal(payload)}::jsonb "
         f"WHERE id = '{batch}';",
         *renumber_sql(batch, manifest),
         check_v2_links(batch, manifest),
-        drop_child_events(f"SELECT row_id FROM history_import_row WHERE import_batch_id = '{batch}' "
-                          "AND table_name = 'issue'"),
-        f"SELECT json_build_object('inserted', {len(records)});",
+        drop_wake_rows(IMPORTED_ISSUES),
+        f"SELECT json_build_object('inserted', {len(records) + len(links)});",
         r"\else" + "\nSELECT json_build_object('inserted', 0);\n" + r"\endif",
     ])
     return "\n".join(statements)
@@ -577,17 +708,39 @@ def v2_import(batch, manifest):
 def v2_snapshot(batch):
     return f"""
 SELECT json_build_object('manifest', b.manifest, 'files', coalesce((
-    SELECT json_object_agg(row_id, encode(attachment_data, 'hex'))
+    SELECT json_object_agg(row_id, json_build_object('sha256', attachment_sha256,
+                                                     'size_bytes', attachment_size))
     FROM history_import_row
     WHERE import_batch_id = b.id AND table_name = 'attachment'
 ), '{{}}'::json)) FROM history_import_batch b WHERE b.id = '{batch}';
 """
 
 
-def write_file(path, data):
-    with path.open("wb") as stream:
-        stream.write(data)
-        stream.flush()
+def source_path(files_root, key):
+    path = (files_root / key).resolve()
+    if not path.is_relative_to(files_root) or not path.is_file():
+        raise ValueError("source attachment file is missing or outside the files root")
+    return path
+
+
+def matches(path, row):
+    """True when the file holds exactly the bytes recorded for the attachment."""
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != row["size_bytes"]:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == row["sha256"]
+
+
+def check_sources(files_root, rows):
+    if rows and files_root is None:
+        raise ValueError("attachments require --files-root")
+    for row in rows:
+        if not matches(source_path(files_root, row["source_key"]), row):
+            raise ValueError("source attachment differs from its recorded size or digest")
+
+
+def sync_file(path):
+    with path.open("rb") as stream:
         os.fsync(stream.fileno())
 
 
@@ -599,7 +752,7 @@ def sync_directory(path):
         os.close(fd)
 
 
-def reconcile_files(root, batch, manifest):
+def reconcile_files(root, batch, manifest, files_root):
     directory = root / str(batch)
     staging = root / f".{batch}.staging"
     for path in (staging, directory):
@@ -614,40 +767,43 @@ def reconcile_files(root, batch, manifest):
             shutil.rmtree(staging)
             sync_directory(root)
         return 0
-    objects = {}
-    for row in manifest["attachment"]:
-        key = str(UUID(row["id"]))
-        contents = bytes.fromhex(row["data_hex"])
-        if hashlib.sha256(contents).hexdigest() != row["sha256"]:
-            raise ValueError("stored attachment digest mismatch")
-        objects[key] = contents
-        objects[key + ".meta.json"] = json.dumps({
-            "filename": row["filename"], "content_type": row["content_type"],
-        }).encode()
-    if not objects and not directory.exists():
+    rows = {str(UUID(row["id"])): row for row in manifest["attachment"]}
+    sidecars = {key + ".meta.json": json.dumps({
+        "filename": row["filename"], "content_type": row["content_type"],
+    }).encode() for key, row in rows.items()}
+    names = rows.keys() | sidecars.keys()
+    if not rows and not directory.exists():
         return 0
     if directory.exists():
         actual = {path.name for path in directory.iterdir()}
-        if actual - objects.keys():
+        if actual - names:
             raise ValueError("unexpected files in the batch directory")
-        if actual == objects.keys() and all(
-            not (directory / key).is_symlink() and (directory / key).read_bytes() == contents
-            for key, contents in objects.items()
-        ):
-            return len(manifest["attachment"])
+        if (actual == names
+                and all(matches(directory / key, row) for key, row in rows.items())
+                and all(not (directory / key).is_symlink() and (directory / key).read_bytes() == data
+                        for key, data in sidecars.items())):
+            return len(rows)
+    check_sources(files_root, rows.values())
     staging.mkdir()
-    for key, contents in objects.items():
-        write_file(staging / key, contents)
+    for key, row in rows.items():
+        shutil.copyfile(source_path(files_root, row["source_key"]), staging / key)
+        if not matches(staging / key, row):
+            raise ValueError("copied attachment digest mismatch")
+    for key, data in sidecars.items():
+        (staging / key).write_bytes(data)
+    for path in staging.iterdir():
+        sync_file(path)
     sync_directory(staging)
     if directory.exists():
         shutil.rmtree(directory)
     staging.rename(directory)
     sync_directory(root)
-    return len(manifest["attachment"])
+    return len(rows)
 
 
 def run_v2(args, parser):
     root = args.upload_root.resolve(strict=True)
+    files_root = args.files_root.resolve(strict=True) if args.files_root else None
     marker_file = root / ".history-import-v2-isolation"
     batch_root = root / "history-import-v2"
     if marker_file.is_symlink() or batch_root.is_symlink():
@@ -661,10 +817,11 @@ def run_v2(args, parser):
         if operation == "import":
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
             sql += v2_import(batch, manifest)
+            check_sources(files_root, manifest["attachment"])
         elif operation == "rollback":
             sql += restore_numbers(batch) + rollback_batch(batch)
-            sql += drop_child_events("SELECT row_id FROM history_delete WHERE table_name = 'issue'")
-        sql += "\n" + CHILD_EVENT_CHECK + v2_snapshot(batch) + END.replace(
+            sql += drop_wake_rows(f"{IMPORTED_ISSUES} UNION SELECT row_id FROM history_delete")
+        sql += "\n" + WAKE_CHECK + v2_snapshot(batch) + END.replace(
             "issue_child_event", "webhook_delivery"
         ).replace("child_events", "webhooks")
         result = subprocess.run(V2_PSQL, input=sql, text=True, capture_output=True)
@@ -675,11 +832,7 @@ def run_v2(args, parser):
 
         output = [json.loads(line) for line in result.stdout.splitlines() if line]
         snapshot = next((row for row in output if "manifest" in row), None)
-        manifest = None
-        if snapshot is not None:
-            manifest = snapshot["manifest"]
-            for row in manifest["attachment"]:
-                row["data_hex"] = snapshot["files"][row["id"]]
+        manifest = None if snapshot is None else snapshot["manifest"]
         if operation == "export":
             if manifest is None:
                 parser.exit(1, "배치가 존재하지 않습니다.\n")
@@ -690,9 +843,14 @@ def run_v2(args, parser):
         if manifest is not None:
             reconciliation = reconcile_attachments(manifest, snapshot["files"])
         try:
+            if manifest is not None:
+                recorded = {row["id"]: {"sha256": row["sha256"], "size_bytes": row["size_bytes"]}
+                            for row in manifest["attachment"]}
+                if recorded != snapshot["files"]:
+                    raise ValueError("ledger and manifest digests differ")
             batch_root.mkdir(exist_ok=True)
             sync_directory(root)
-            count = reconcile_files(batch_root, batch, manifest)
+            count = reconcile_files(batch_root, batch, manifest, files_root)
         except (OSError, ValueError):
             parser.exit(1, "DB 커밋 완료, 파일 동기화 실패. 원인을 조치한 뒤 같은 배치에 sync를 실행하세요.\n")
         for row in output:
@@ -717,6 +875,9 @@ def main():
     for command in (load, rollback, export, sync):
         command.add_argument("--batch", type=UUID, required=True)
         command.add_argument("--upload-root", type=Path)
+    for command in (load, sync):
+        command.add_argument("--files-root", type=Path)
+    parser.set_defaults(files_root=None)
     args = parser.parse_args()
     if args.upload_root or args.operation in {"export", "sync"} or getattr(args, "manifest", None):
         if not args.upload_root or (args.operation == "import" and not args.manifest):
