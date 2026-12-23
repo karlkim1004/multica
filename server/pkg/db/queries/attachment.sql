@@ -116,10 +116,14 @@ WHERE chat_message_id = ANY($1::uuid[]) AND workspace_id = $2
 ORDER BY created_at ASC;
 
 -- name: LinkAttachmentsToIssue :exec
+-- Chat-bound attachments are private to the chat owner; linking one to an issue
+-- would expose it to the whole workspace, so they are skipped.
 UPDATE attachment
 SET issue_id = $1
 WHERE workspace_id = $2
   AND issue_id IS NULL
+  AND chat_session_id IS NULL
+  AND chat_message_id IS NULL
   AND id = ANY($3::uuid[]);
 
 -- name: DeleteAttachment :exec
