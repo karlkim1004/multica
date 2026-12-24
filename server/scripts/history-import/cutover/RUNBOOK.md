@@ -278,16 +278,55 @@ curl -sS -D- -o /dev/null https://multica.nexai.co.kr/ws
 
 실제 공개 URL smoke는 전환 때 실행한다. 아래 2026-12-24 격리 검증은 합성 upstream의 라우팅만 확인하며 실서비스 연결 증거가 아니다.
 
-### 사용자 계정 생성 순서
+### 사용자 계정 사전 생성 순서
 
-이메일 주소는 이 문서와 PR에 쓰지 않는다. 맥 원본의 Karen Castaneda 계정은 원본에서 최근 7일 댓글 138건이 확인됐으나 자체 서버 계정/`ALLOWED_EMAILS` 항목이 없었다. 이관기는 이메일이 같은 사용자만 연결하므로 순서가 중요하다. 기존 `kim@` 사용자도 같은 사전 점검 표에 포함한다.
+이메일 주소는 이 문서와 PR에 쓰지 않는다. 이관기는 이메일이 같은 사용자만 연결하므로 순서가 중요하다. 대상은 원본 워크스페이스의 대표님 Gmail owner와 Karen Gmail member이며, 입력 파일은 원본 멤버에서 가져온다.
 
-1. 자체 서버의 인증 환경 설정에서 `ALLOWED_EMAILS`에 두 사용자의 확인된 로그인 주소를 추가한다(값은 비밀 저장소에만 둔다).
-2. 각 사용자가 Google OAuth로 로그인하도록 하여 자체 서버 `users` 계정을 만든다.
-3. 새 계정을 대상 workspace 멤버로 추가하고 역할을 기존 원본 멤버와 대조한다.
-4. 화면 서버의 Google OAuth callback/허용 주소가 새 공개 host를 포함하는지 확인하고, 로그인 사용자 ID와 workspace ID 매핑을 기록한다. OAuth client secret은 출력·문서화하지 않는다.
-5. 이관 전 대상 `users`와 workspace membership을 읽기 전용 조회해 원본 사용자와 이메일/역할이 맞는지 확인한다. 이후에만 history-import의 `mapping.json`을 만든다.
-6. 이관 검증에서 사용자 매핑 누락이 0인지 확인한다. 계정 생성/allowlist 변경은 이 문서 편집 시 수행하지 않는다.
+계정과 CLI 토큰은 Google OAuth 전에 격리 DB에서 준비한다. `accounts.tsv`는 원본 워크스페이스 멤버를 읽기 전용으로 대조해 서버의 stage11에 이미 준비돼 있다. 이메일·이름·토큰을 Mac에서 다시 입력하지 않는다. `accounts.sh apply`가 사본 DB에 계정과 멤버십을 넣고, 현재 화면 `accounts.json`에서 대표님 계정을 그대로 옮긴 뒤 Karen용 PAT와 전용 home을 서버에서 만든다. 토큰 원문은 mode 0600 `screen-accounts.json` 안에만 저장하며 출력이나 명령행 인자에 넣지 않는다.
+
+```bash
+ssh admin@nexai-server-1 'stat -c "%a %n" /home/admin/multica-migration/stage11 /home/admin/multica-migration/stage11/accounts.tsv'
+# Must show directory mode 700 and accounts.tsv mode 600. Do not cat the private file.
+```
+
+`accounts.tsv`는 두 행의 TSV(`email`, name, workspace UUID, role)다. `screen-accounts.json`은 `accounts.sh apply`가 생성하고 `web_auth.Auth.load` 필드 전체와 고유한 home/profile/token을 갖는다. 준비 전 `screen.sh check`는 현재 배포 `accounts.json`/`google.env`만 읽어 검증하며 생성될 파일을 요구하지 않는다. `screen.sh apply`는 사전 API 검증 뒤에만 서버 파일을 바꾼다.
+
+통합 실행기는 스크립트별 입력 경로를 전달하지 않는다. 두 스크립트는 `DIR`의 상위 디렉터리에서 `multica-migration/stage11`을 찾아 다음 파일을 기본 입력으로 사용한다. 443 적용 전에는 PR #118의 최종 `server.py`도 같은 디렉터리에 준비한다. 검증된 파일 SHA-256은 `addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d`다.
+
+```bash
+STAGE_ROOT=/home/admin/multica-migration/stage11
+gh api 'repos/karlkim1004/nexai/contents/platform/nexai-workbench/server.py?ref=b05bdfe07def356df0cdd3cc591211b3357c98ac' --jq .content | base64 -d > "$STAGE_ROOT/nexai-workbench-server.py"
+chmod 600 "$STAGE_ROOT/nexai-workbench-server.py"
+echo 'addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d  '"$STAGE_ROOT/nexai-workbench-server.py" | sha256sum -c
+```
+
+`screen.sh` checks that the currently installed app is either the observed NEX-3784 predecessor (`82753ba2f578a40cffbc40a00400cefd352edcb7899bf40973529dfafc5b1aff`) or the PR #118 version. It atomically installs the staged PR #118 file and changes the screen server origin from `https://nexai-server-1.tail96baca.ts.net:8443` to `https://aido.nexai.co.kr`. Before changing routes, it probes localhost with `Host: aido.nexai.co.kr` and accepts the app's normal 302 without following it. After cutover, open the new screen only at `https://aido.nexai.co.kr`; the direct `ts.net` address returns 403 because the app checks the preserved Host header. The command needs noninteractive `sudo -n`; preflight verifies it before any write. Rollback replays the saved 443 root route and verifies it against the saved JSON; 8443 is left untouched and its original response is covered by the disposable rehearsal.
+
+전체 disposable 리허설은 임시 PostgreSQL 컨테이너와 실제 Go API backend 및 고정된 실제 `server.py`를 띄워 계정·이관 데이터를 적용합니다. `screen.sh`는 systemd/Tailscale 대역으로 실행하고, 두 PAT의 `/api/me`, `Host`와 `Origin`이 `aido.nexai.co.kr`인 두 Google 로그인 시작 요청, `/`의 302와 `/nexai/issues`의 200, Google callback 주소, rollback 뒤 원래 8443 Host의 응답을 확인합니다. 종료할 때 임시 컨테이너와 파일을 지웁니다. 고정된 검토 화면 소스를 받으려면 Docker와 인증된 `gh` CLI가 필요합니다.
+
+```bash
+python3 server/scripts/history-import/cutover/rehearse.py
+```
+
+```bash
+export ACCOUNT_INPUT=/home/admin/multica-migration/stage11/accounts.tsv
+export ENV_FILE=/home/admin/multica-selfhost/.env
+export SCREEN_ACCOUNTS=/home/admin/.config/nexai-workbench-preview/accounts.json
+export SCREEN_ACCOUNTS_INPUT=/home/admin/multica-migration/stage11/screen-accounts.json
+export SCREEN_ENV_FILE=/home/admin/.config/nexai-workbench-preview/google.env
+export SCREEN_CONFIG=/etc/systemd/system/nexai-workbench-preview.service.d/zz-nex1957-443.conf
+export SCREEN_SOURCE=/etc/systemd/system/nexai-workbench-preview.service.d/nex3784-google.conf
+export SCREEN_APP_SOURCE=/home/admin/multica-migration/stage11/nexai-workbench-server.py
+export SCREEN_APP_TARGET=/home/admin/nexai-workbench-preview/app/server.py
+export SERVE_BEFORE=/home/admin/multica-migration/stage11/serve-before.json
+export BACKUP=/home/admin/multica-migration/stage11/work/accounts-screen
+bash cutover/accounts.sh check
+bash cutover/screen.sh check
+bash cutover/accounts.sh apply
+bash cutover/screen.sh apply
+```
+
+두 `check` 명령은 읽기 전용이다. 공개 경로를 열기 전 실패하면 실행기가 역순으로 `rollback`을 부른다. `screen.sh rollback`은 계정 파일, 앱 코드, systemd drop-in과 저장해 둔 기존 443 route를 복구하며, 새 화면을 연 뒤에는 실행하지 않는다. `accounts.sh rollback`은 DB 연결과 rollback SQL 성공을 확인하기 전에는 `.env`를 복구했다고 보고하지 않는다. Google callback 등록은 미리 끝나야 하고 별도 Google 환경 허용 목록은 JSON의 두 계정과 정확히 일치해야 한다. 계정 작업은 반복 적용해도 결과가 같으며 재시도는 같은 `BACKUP` 폴더를 사용한다.
 
 ### 이관 범위 밖 자료 보존
 
