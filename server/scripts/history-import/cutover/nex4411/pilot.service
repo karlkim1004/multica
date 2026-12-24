@@ -1,0 +1,22 @@
+[Unit]
+Description=Multica self-host pilot daemon
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=admin
+WorkingDirectory=/home/admin
+Environment=HOME=/home/admin
+Environment=LANG=en_US.UTF-8
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+ExecStart=/usr/local/bin/multica daemon start --foreground --daemon-id nex4078-pilot --device-name nex4078-linux --max-concurrent-tasks 8 --no-auto-update --profile nex3430-selfhost
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

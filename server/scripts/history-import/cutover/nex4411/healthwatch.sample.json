@@ -1,0 +1,10 @@
+{
+  "ssh_host": "nexai-server-1",
+  "backend_ready_url": "http://127.0.0.1:8080/readyz",
+  "screen_url": "https://aido.nexai.co.kr/",
+  "timeout_seconds": 5,
+  "telegram_env_file": "/Users/REPLACE_ME/nexai/state/telegram.env",
+  "notify_url": "",
+  "notify_header_name": "",
+  "notify_header_env": ""
+}
