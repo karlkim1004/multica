@@ -28,11 +28,13 @@ action=${1:-}
 die() { echo "STOP: $*" >&2; exit 1; }
 sudo_run() { "$SUDO_CMD" -n "$@"; }
 
-[[ $BACKUP == /* && $ACCOUNT_INPUT == /* && $SCREEN_CONFIG == /* && $SCREEN_SOURCE == /* ]] || die "paths must be absolute"
-[[ -f $SCREEN_ACCOUNTS && -f $SCREEN_ENV_FILE && -f $SCREEN_ACCOUNTS_INPUT && -f $ACCOUNT_INPUT ]] || die "screen account files missing"
-[[ -f $SCREEN_APP_SOURCE && -f $SCREEN_APP_TARGET ]] || die "reviewed screen source or app target missing"
-[[ $(stat -c %a "$SCREEN_ACCOUNTS_INPUT") == 600 && $(stat -c %a "$ACCOUNT_INPUT") == 600 ]] || die "account input files must have mode 0600"
-[[ $(stat -c %a "$SCREEN_ACCOUNTS") == 600 && $(stat -c %a "$SCREEN_ENV_FILE") == 600 ]] || die "screen account and env files must have mode 0600"
+validate_files() {
+  [[ $BACKUP == /* && $ACCOUNT_INPUT == /* && $SCREEN_CONFIG == /* && $SCREEN_SOURCE == /* ]] || die "paths must be absolute"
+  [[ -f $SCREEN_ACCOUNTS && -f $SCREEN_ENV_FILE && -f $SCREEN_ACCOUNTS_INPUT && -f $ACCOUNT_INPUT ]] || die "screen account files missing"
+  [[ -f $SCREEN_APP_SOURCE && -f $SCREEN_APP_TARGET ]] || die "reviewed screen source or app target missing"
+  [[ $(stat -c %a "$SCREEN_ACCOUNTS_INPUT") == 600 && $(stat -c %a "$ACCOUNT_INPUT") == 600 ]] || die "account input files must have mode 0600"
+  [[ $(stat -c %a "$SCREEN_ACCOUNTS") == 600 && $(stat -c %a "$SCREEN_ENV_FILE") == 600 ]] || die "screen account and env files must have mode 0600"
+}
 
 validate_app_source() {
   [[ $(sha256sum "$SCREEN_APP_SOURCE" | awk '{print $1}') == "$SCREEN_APP_SHA256" ]] || die "screen app source is not the reviewed NEX-4379 PR #118 version"
@@ -115,6 +117,7 @@ PY
 }
 
 check() {
+  validate_files
   validate_accounts
   validate_screen_source
   validate_app_source
@@ -174,6 +177,8 @@ import json, sys
 from pathlib import Path
 target, incoming, envp = map(Path, sys.argv[1:])
 accounts = json.loads(incoming.read_text())
+for account in accounts.values():
+    account["google_email"] = account["google_email"].strip().lower()
 target.write_text(json.dumps(accounts, indent=2) + "\n")
 lines = envp.read_text().splitlines()
 emails = [v["google_email"] for v in accounts.values()]

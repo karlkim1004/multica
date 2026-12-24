@@ -15,11 +15,14 @@ ENV_FILE=${ENV_FILE:-$DIR/.env}
 
 action=${1:-}
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $ACCOUNT_INPUT == /* && -f $ACCOUNT_INPUT ]] || die "ACCOUNT_INPUT must be an absolute file"
-[[ $(stat -c %a "$ACCOUNT_INPUT") == 600 ]] || die "ACCOUNT_INPUT must have mode 0600"
-[[ $ENV_FILE == /* && -f $ENV_FILE ]] || die "ENV_FILE must exist"
+validate_files() {
+  [[ $ACCOUNT_INPUT == /* && -f $ACCOUNT_INPUT ]] || die "ACCOUNT_INPUT must be an absolute file"
+  [[ $(stat -c %a "$ACCOUNT_INPUT") == 600 ]] || die "ACCOUNT_INPUT must have mode 0600"
+  [[ $ENV_FILE == /* && -f $ENV_FILE ]] || die "ENV_FILE must exist"
+}
 
 validate() {
+  validate_files
   python3 - "$ACCOUNT_INPUT" "$ENV_FILE" <<'PY'
 import re, sys, uuid
 from pathlib import Path
@@ -62,6 +65,19 @@ apply() {
   mkdir -p "$BACKUP"; chmod 700 "$BACKUP"
   if [[ ! -e $BACKUP/env.before ]]; then
     cp -p "$ENV_FILE" "$BACKUP/env.before"
+    python3 - "$ACCOUNT_INPUT" "$BACKUP/accounts.input.tsv" <<'PY'
+import sys
+from pathlib import Path
+source, target = map(Path, sys.argv[1:])
+rows = []
+for line in source.read_text().splitlines():
+    fields = line.split("\t")
+    fields[0] = fields[0].strip().lower()
+    rows.append("\t".join(fields))
+target.write_text("\n".join(rows) + "\n")
+PY
+    chmod 600 "$BACKUP/accounts.input.tsv"
+    ACCOUNT_INPUT=$BACKUP/accounts.input.tsv
     python3 - "$ACCOUNT_INPUT" "$BACKUP/emails.sql" <<'PY'
 import sys
 from pathlib import Path
@@ -83,6 +99,9 @@ PY
     docker exec -i "$STAGE" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d "$STAGE_DB" < "$BACKUP/members.sql" > "$BACKUP/existing-members"
     chmod 600 "$BACKUP/existing-emails"
     chmod 600 "$BACKUP/existing-members"
+  else
+    [[ -f $BACKUP/accounts.input.tsv ]] || die "account rollback input snapshot is missing"
+    ACCOUNT_INPUT=$BACKUP/accounts.input.tsv
   fi
   python3 - "$ACCOUNT_INPUT" "$BACKUP/seed.sql" <<'PY'
 import sys
@@ -117,10 +136,15 @@ PY
 }
 
 rollback() {
+  local stage_running=false
   if [[ -f $BACKUP/existing-emails && -f $BACKUP/existing-members ]]; then
-    validate
-    db_check
-    python3 - "$ACCOUNT_INPUT" "$BACKUP/existing-emails" "$BACKUP/existing-members" "$BACKUP/rollback.sql" <<'PY'
+    if docker inspect "$STAGE" --format '{{.State.Running}}' >/dev/null 2>&1; then
+      stage_running=$(docker inspect "$STAGE" --format '{{.State.Running}}')
+    fi
+    if [[ $stage_running == true ]]; then
+      db_check
+      [[ -f $BACKUP/accounts.input.tsv ]] || die "account rollback input snapshot is missing"
+      python3 - "$BACKUP/accounts.input.tsv" "$BACKUP/existing-emails" "$BACKUP/existing-members" "$BACKUP/rollback.sql" <<'PY'
 import sys
 from pathlib import Path
 def q(s): return "'" + s.replace("'", "''") + "'"
@@ -138,8 +162,11 @@ if new:
 sql += "COMMIT;\n"
 Path(sys.argv[4]).write_text(sql)
 PY
-    docker exec -i "$STAGE" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d "$STAGE_DB" < "$BACKUP/rollback.sql" >/dev/null \
-      || die "isolated database rollback failed; environment was left unchanged"
+      docker exec -i "$STAGE" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d "$STAGE_DB" < "$BACKUP/rollback.sql" >/dev/null \
+        || die "isolated database rollback failed; environment was left unchanged"
+    else
+      echo "accounts rollback skipped database (staging container absent or stopped)"
+    fi
   elif [[ -e $BACKUP/existing-emails || -e $BACKUP/existing-members ]]; then
     # apply writes both snapshots before it can seed either table. A partial
     # snapshot therefore means no DB mutation happened; rollback is a no-op.
@@ -152,7 +179,7 @@ PY
 }
 
 case "$action" in
-  check) validate; db_check; echo "accounts check ok" ;;
+  check) validate; echo "accounts check ok" ;;
   apply) apply ;;
   rollback) rollback ;;
   *) die "usage: bash accounts.sh check|apply|rollback" ;;

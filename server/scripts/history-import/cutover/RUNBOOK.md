@@ -271,7 +271,27 @@ curl -sS -D- -o /dev/null https://multica.nexai.co.kr/ws
 
 이메일 주소는 이 문서와 PR에 쓰지 않는다. 맥 원본의 Karen Castaneda 계정은 원본에서 최근 7일 댓글 138건이 확인됐으나 자체 서버 계정/`ALLOWED_EMAILS` 항목이 없었다. 이관기는 이메일이 같은 사용자만 연결하므로 순서가 중요하다. 기존 `kim@` 사용자도 같은 사전 점검 표에 포함한다.
 
-계정은 Google OAuth 전에 격리 DB에 만든다. 전환 때 실제 값은 0600 파일에서만 읽는다. `ACCOUNT_INPUT`은 두 행의 TSV(`email`, name, workspace UUID, role)이고, `SCREEN_ACCOUNTS_INPUT`은 화면 `accounts.json`의 최종 두 계정 객체다. JSON 객체는 화면 서버의 `web_auth.Auth.load` 필드(`salt`, `password_hash`, `home`, `profile`, `server_url`, `workspace_id`, `token`, `writes`, `google_email`)를 충족해야 한다. 파일 내용이나 이메일은 출력·댓글·PR에 넣지 않는다.
+계정은 Google OAuth 전에 격리 DB에 만든다. 전환 전날 Mac에서 두 사람의 이메일·이름과 각자의 전용 CLI home/profile/token을 준비한다. 이 값들은 터미널에 입력하되 이메일·이름·token 입력은 숨김 입력이다. `prepare_accounts.py`는 대체 비밀번호 salt/hash를 무작위 생성하고, 이메일을 소문자로 정규화한 두 파일만 0600으로 저장한다. 이 파일들은 명령행 인자나 셸 기록에 값이 들어가지 않는다. CLI profile/token은 기존의 승인된 전용 사용자 자격증명에서 가져오며 대표님 계정 token을 재사용하지 않는다.
+
+```bash
+STAGE_ROOT=~/nexai/state/multica-migration/stage11
+TGT=3ef848ee-0f56-4d60-acb2-60115340dd22
+python3 cutover/prepare_accounts.py --stage-root "$STAGE_ROOT" --workspace-id "$TGT"
+python3 - "$STAGE_ROOT" <<'PY'
+import sys
+from pathlib import Path
+for name in ("accounts.tsv", "screen-accounts.json"):
+    path = Path(sys.argv[1]) / name
+    print(f"{path.name}: mode {path.stat().st_mode & 0o777:03o}")
+PY
+# 각 파일이 600이어야 하며 도구는 내용이나 이메일을 출력하지 않는다.
+S=admin@nexai-server-1
+ssh "$S" 'install -d -m 700 /home/admin/multica-migration/stage11'
+scp -p "$STAGE_ROOT/accounts.tsv" "$STAGE_ROOT/screen-accounts.json" "$S:/home/admin/multica-migration/stage11/"
+ssh "$S" 'chmod 600 /home/admin/multica-migration/stage11/accounts.tsv /home/admin/multica-migration/stage11/screen-accounts.json'
+```
+
+`accounts.tsv`는 두 행의 TSV(`email`, name, workspace UUID, role)이고, `screen-accounts.json`은 화면 `accounts.json`의 두 계정 객체다. JSON 객체는 화면 서버의 `web_auth.Auth.load` 필드(`salt`, `password_hash`, `home`, `profile`, `server_url`, `workspace_id`, `token`, `writes`, `google_email`)를 충족한다. 별도 전용 CLI home/profile/token이 각 계정에 하나씩 있어야 한다. 파일 내용이나 이메일은 출력·댓글·PR에 넣지 않는다. 검증에서 준비된 파일이 없으면 cutover를 시작하지 않는다.
 
 통합 실행기는 스크립트별 입력 경로를 전달하지 않는다. 두 스크립트는 `DIR`의 상위 디렉터리에서 `multica-migration/stage11`을 찾아 다음 파일을 기본 입력으로 사용한다. 443 적용 전에는 PR #118의 최종 `server.py`도 같은 디렉터리에 준비한다. 검증된 파일 SHA-256은 `addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d`다.
 
