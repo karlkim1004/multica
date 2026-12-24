@@ -245,13 +245,24 @@ rm -rf -- "$SRC"            # 원본 본문 사본. $WORK 와 맥 백업은 되�
 
 ### 공개 경로 변경안
 
-| Host / 경로 | 현행 확인 | 전환 후 설정안 | 격리 검증 대상 |
-|---|---|---|---|
-| `aido.nexai.co.kr` `/api/aido/`, `/api/v1/ai/`, `/api/v1/auth/`, `/api/calls/`, `/api/location/place-name`, `/health` | Mac Tailscale `100.112.247.102`의 8000/8419/18001 upstream | 현행 Mac upstream 유지 | 각 경로가 Mac mock marker 반환 |
-| `aido.nexai.co.kr` 웹 화면, `/api`, `/ws`, `/_next/static/` | frontend upstream `aido_frontend_293f` (3006 우선, 3005/3004 backup) | 자체 서버 `nexai-server-1:443`로 직접 전달. Tailscale 주소를 공개 upstream으로 쓰지 않음 | 웹/API/WS가 자체 서버 mock marker 반환 |
-| `aido.nexai.co.kr` `/api/upload-file` | Mac `100.112.247.102:8081` | 자체 서버 업로드 경로로 전달 | 자체 서버 mock marker 반환 |
-| `multica.nexai.co.kr` 화면 | frontend upstream `aido_frontend_293f` | `https://nexai.co.kr/`로 302 이동 | 302 `Location` 확인 |
-| `multica.nexai.co.kr` `/api`, `/ws` | 현재 frontend upstream | 410 응답. 구 데몬/CLI가 새 서비스에 붙지 않도록 함 | API와 WS 양쪽 410 확인 |
+| Host / 경로 | 전환 후 전달 | 완료 확인 |
+|---|---|---|
+| `aido.nexai.co.kr` `/api/aido/` | Mac `100.112.247.102:8000` | Mac 앱 경로 확인 |
+| `aido.nexai.co.kr` `/api/v1/ai/` | Mac `100.112.247.102:8419` | Mac 앱 경로 확인 |
+| `aido.nexai.co.kr` `/api/v1/auth/` | Mac `100.112.247.102:8000` | Mac 앱 경로 확인 |
+| `aido.nexai.co.kr` `/api/calls/` | Mac `100.112.247.102:8000` | Mac 앱 경로 확인 |
+| `aido.nexai.co.kr` `/api/location/place-name` | Mac `100.112.247.102:8419` | Mac 앱 경로 확인 |
+| `aido.nexai.co.kr` `/health` | Mac `100.112.247.102:8419` | Mac 앱 경로 확인 |
+| `aido.nexai.co.kr` `/api/aido/call-ingress/` | Mac `100.112.247.102:18001` | 기존 구체 경로 유지 |
+| `aido.nexai.co.kr` `/api/dashboard/llm-limit-status` | 자체 서버 `nexai-server-1.tail96baca.ts.net:443` | 앱 호출 경로 응답 확인 |
+| `aido.nexai.co.kr` `/api/upload-file` | 자체 서버 `nexai-server-1.tail96baca.ts.net:443` | 업로드 엔드포인트 응답 확인 |
+| `aido.nexai.co.kr` 웹, `/_next/static/`, `/ws`, 기타 `/api` | 자체 서버 `nexai-server-1.tail96baca.ts.net:443` | 화면·정적 자원·웹소켓 응답 확인 |
+| `multica.nexai.co.kr` `/` 및 화면 경로 | `https://nexai.co.kr/`로 302 | Location 확인 |
+| `multica.nexai.co.kr` `/api`, `/api/*`, `/ws`, `/ws/*` | 410 | 각 경로 410 확인 |
+
+이 표는 동봉한 [`aido-public-domain-cutover.md`](aido-public-domain-cutover.md)와 같다. 앱이 자주 호출하는 `/api/dashboard/llm-limit-status`와 `/api/upload-file`은 자체 서버로 전달한다. 실행 파일은 `public-domain-cutover.sh`이며, 접속 환경 변수 기본값은 `ubuntu@152.67.216.156` 및 `$HOME/.ssh/oracle_dashboard`이다.
+
+`public-domain-cutover.sh check`는 현행 파일이 검토한 SHA-256과 같은지, `nginx -t`와 현재 주요 URL 응답이 정상인지 확인하며 파일을 쓰지 않는다. `apply`는 같은 해시를 다시 확인한 뒤 보호된 백업을 만들고 파일 설치 → `nginx -t` → reload → 경로별 smoke 순서로 실행한다. 문법 또는 경로 확인이 실패하면 원본 파일을 자동 복구하며, 적용 전 해시가 다르면 멈춘다. `rollback`은 저장한 원본을 복구하고 `nginx -t`, reload, 원본 SHA-256을 확인한다. 이 스크립트는 전환 당일 NEX-4333에서만 호출하며 본 이슈에서는 운영 `check`만 수행한다.
 
 전환 때는 aido의 앱 전용 location을 기존 frontend catch-all보다 먼저 둔다. `/api/aido/call-ingress/`처럼 더 구체적인 기존 location도 그대로 보존한다. 앱 경로가 웹 catch-all로 넘어가면 안 된다. 변경 전 백업은 서버의 보호된 설정 사본으로 만들고, 별도 임시 nginx 설정에서 `nginx -t`와 아래 host/path smoke를 통과한 뒤 운영 적용 순서를 잡는다. 적용 직후와 되돌리기 절차는 다음을 따른다.
 
