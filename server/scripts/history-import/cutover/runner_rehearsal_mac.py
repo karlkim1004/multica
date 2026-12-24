@@ -129,14 +129,13 @@ class Rehearsal:
         # A copy of the Go module with stand-in hooks, so that `launch` builds and copies as it will on the night.
         sh(f"mkdir -p {box}/repo && rsync -a --exclude __pycache__ --exclude /bin --exclude node_modules {HERE.parents[2]}/ {box}/repo/server/")
         self.cutover = box / "repo/server/scripts/history-import/cutover"
-        for hook, text in lab.HOOKS.items():
-            (self.cutover / f"{hook}.sh").write_text(text.replace("@KAREN@", new("tkaren")).replace("@WS@", TGT_WS))
+        lab.stand_ins(self.cutover)
         self.cfg = {**far, "label": f"{LABEL}.cutover", "mac_home": str(home), "mac_python": PROD["mac_python"], "mac_path": f"{box}/bin:{PROD['mac_path']}",
                     "host": PROD["host"], "ssh": PROD["ssh"], "srv_prelude": f"export STUB_BOX={self.srv} STUB_SIDE=srv HOME={self.srv}/srv PATH={self.srv}/stubs:$PATH",
                     "source": {**PROD["source"], "profile": "orig", "daemon": f"{LABEL}.source-daemon", "postgres": f"{PRE}-postgres", "backend": f"{PRE}-backend",
                                "uploads": f"{PRE}-up", "health": f"http://127.0.0.1:{PORT}/health"},
                     "mac_daemon": f"{LABEL}.target-daemon", "mac_profile": "target", "mac_profiles": profiles, "jobs": self.jobs, "poll_seconds": 0.5,
-                    "not_migrated": PROD["not_migrated"], "notify_file": str(box / "notices")}
+                    "not_migrated": PROD["not_migrated"], "notify_file": str(box / "notices"), "watch": f"{LABEL}.watch"}
         (box / "config.json").write_text(json.dumps(self.cfg))
 
     def world(self) -> dict:
@@ -209,6 +208,7 @@ class Rehearsal:
         text = (home / "nexai/real/controller.py").read_text()
         self.expect("IDs rewritten, paths kept", list(AGENTS)[0] not in text and f"WS='{TGT_WS}'" in text and f"/{SRC_WS}/a" in text)
         self.expect("profiles and public address moved", json.loads((home / ".multica/config.json").read_text())["workspace_id"] == TGT_WS and after["public"] == "new\n")
+        self.expect("new server watched", loaded(f"{LABEL}.watch") and (home / "nexai/state/nex4411/healthwatch-state.json").read_text() == PROD["host"])
         self.expect("no guard left", not loaded(self.labels_seen[1]))
         print("seconds per step: " + ", ".join(f"{r['step']}={r['seconds']}" for r in rows if r["event"] == "done"))
 

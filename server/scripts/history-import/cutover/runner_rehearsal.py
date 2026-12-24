@@ -190,6 +190,26 @@ set -euo pipefail
 case $1 in check) grep -q old "$HOME/public";; apply) [ ! -e "$HOME/public-broken" ]; echo new > "$HOME/public";; rollback) echo old > "$HOME/public";; esac
 """}
 
+# Stand-ins for NEX-4411, whose own tests cover the real unit and the real checks.
+FILES = {
+    "nex4411/pilot_unit.sh": """#!/bin/bash
+set -euo pipefail
+[ "$1" = apply ] || exit 0
+[ ! -e "$HOME/pilot-unit-broken" ]
+sudo systemd-run --unit=x $(sed -n 's/^ExecStart=//p' "$(dirname "$0")/pilot.service")
+""",
+    "nex4411/healthwatch.py": """import json, sys
+from pathlib import Path
+config, state = Path(sys.argv[2]), Path(sys.argv[4])
+state.write_text(json.loads(config.read_text())["ssh_host"])
+raise SystemExit((config.parents[3] / "watch-broken").exists())
+"""}
+
+
+def stand_ins(cutover: Path) -> None:
+    for name, text in {**{f"{hook}.sh": text for hook, text in HOOKS.items()}, **FILES}.items():
+        (cutover / name).write_text(text.replace("@KAREN@", new("tkaren")).replace("@WS@", TGT_WS))
+
 
 # -- world -----------------------------------------------------------------------------------------
 def sh(script: str, **kw) -> str:
@@ -328,8 +348,7 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
     # Tools, with stand-in hooks.
     tools = box / "code"
     sh(f"cp -Rp {HERE.parent} {tools}; cp {secret_tool} {tools}/verify_chat_secrets; chmod 755 {tools}/verify_chat_secrets")
-    for hook, text in HOOKS.items():
-        (tools / "cutover" / f"{hook}.sh").write_text(text.replace("@KAREN@", new("tkaren")).replace("@WS@", TGT_WS))
+    stand_ins(tools / "cutover")
     inputs = srv / "inputs"
     inputs.mkdir()
     (inputs / "exceptions.jsonl").write_text(json.dumps({"id": new("a11"), "declared_bytes": 5011}) + "\n")
@@ -346,6 +365,7 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
                       "uploads": f"{project}-src-up", "health": f"http://127.0.0.1:{port + 3}/health"},
            "mac_daemon": "co.x.target-daemon", "mac_profile": "target", "mac_profiles": profiles, "jobs": jobs, "runner_cgroup": "/nonexistent",
            "runtimes": RUNTIMES, "autopilots": autop, "probe_agents": list(AGENTS.values())[:2],
+           "srv_needs": {str(inputs / "exceptions.jsonl"): hashlib.sha256((inputs / "exceptions.jsonl").read_bytes()).hexdigest()}, "watch": "co.x.watch",
            "rewrite": ["nexai/scripts/controller.py"], "srv_rewrite": [str(srv / "roles.py")], "poll_seconds": 0.05, "settle_seconds": 1,
            "quiet_seconds": 3, "probe_seconds": 5, "drain_seconds": 60, "notify_file": str(box / "notices"), "notify_issue": new("i0"), "not_migrated": ["issue.revision", "comment.revision"]}
     (box / "config.json").write_text(json.dumps(cfg))
@@ -419,6 +439,7 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         expect("source untouched and off", after["source_db"] == before["source_db"] and after["containers"][1].startswith("false no"))
         expect("source stays off after a reboot", {"co.x.source-daemon", "co.x.deploy", "co.x.recovery"} <= set(after["disabled"]) and not {"co.x.source-daemon", "co.x.deploy"} & set(after["jobs"]))
         expect("other jobs on", {"co.x.target-daemon", "co.x.trading", "co.x.controller", "co.x.guard"} <= set(after["jobs"]))
+        expect("new server watched", "co.x.watch" in after["jobs"] and (box / "mac/nexai/state/nex4411/healthwatch-state.json").read_text() == "server")
         expect("no guard left", not [x for x in after["jobs"] if "guard-r1" in x])
         expect("server units of the source off", after["units"] == [] and after["pilot"] == PILOT)
         bots = {a["id"]: a for a in api["agent"]}
@@ -448,6 +469,7 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         expect("check passes and changes nothing", call("check") == 0 and world(box, cfg) == before)
         expect("exit 0", call("apply") == 0)
         autopilots(moved())
+        expect("permanent pilot unit", any(r["event"] == "pilot_unit" for r in log()))
         expect("rollback refused after opening", call("rollback") == 4)
         expect("second apply refused", call("apply") == 3)
     elif name == "missing-file":
@@ -455,6 +477,9 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         expect("refused", call("apply") == 3)
         after = world(box, cfg)
         expect("nothing changed", after == before)
+    elif name == "missing-input":  # a file that only a later step reads
+        expect("refused", call("apply", srv_needs={str(box / "srv/absent"): "0" * 64}) == 3)
+        expect("nothing changed", world(box, cfg) == before)
     elif name == "never-idle":
         state(busy=10 ** 9)
         expect("exit 1", call("apply", drain_seconds=3) == 1)
@@ -495,6 +520,16 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         expect("exit 4, nothing undone", call("apply") == 4 and not any(r["event"] == "undone" for r in log()))
         autopilots(moved(public="old"))
         expect("reported", "public" in (box / "notices").read_text())
+    elif name == "pilot-unit-broken":
+        (box / "srv/pilot-unit-broken").touch()
+        expect("still completes", call("apply") == 0)
+        autopilots(moved())
+        expect("reported", "pilot_unit_failed" in (box / "notices").read_text())
+    elif name == "watch-broken":
+        (box / "mac/watch-broken").touch()
+        expect("exit 4, nothing undone", call("apply") == 4 and not any(r["event"] == "undone" for r in log()))
+        autopilots(moved())
+        expect("reported", "watch" in (box / "notices").read_text())
     elif name == "bots-silent":
         state(mute=True)
         expect("exit 4", call("apply") == 4)
@@ -532,6 +567,7 @@ def main() -> int:
     root = args.root.resolve()
     root.mkdir(mode=0o700)
     names = ["success", "missing-file", "never-idle", "time-limit", "open-broken", "written-open-broken", "kill-open", "public-broken", "bots-silent",
+             "missing-input", "pilot-unit-broken", "watch-broken",
              *[f"{how}-{s}" for s in runner.Runner.BEFORE for how in ("fail", "kill")]]
     names = [n for n in names if not args.only or n in args.only]
     clean(args.prefix)

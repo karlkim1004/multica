@@ -337,10 +337,16 @@ class Runner:
             'img=$(docker inspect "$PROJECT-backend-1" -f "{{.Config.Image}}"); case "${img##*:}" in "$EXPECT_TAG"*) ;; *) echo "backend is $img" >&2; exit 1;; esac\n'
             'for v in pgdata_mig uploads_mig stage_pg; do if docker volume inspect "${PROJECT}_$v" >/dev/null 2>&1; then echo "volume ${PROJECT}_$v exists" >&2; exit 1; fi; done\n'
             'if [ "$(docker inspect -f "{{.State.Running}}" "$STAGE" 2>/dev/null)" = true ]; then echo "$STAGE is running" >&2; exit 1; fi\n'
+            f'if [ -e /etc/systemd/system/{self.c["pilot"]["unit"]}.service ]; then echo "the pilot already has a permanent unit" >&2; exit 1; fi\n'
             f'for u in {units}; do systemctl is-active -q "$u" || {{ echo "$u is not active" >&2; exit 1; }}; done\n'
             f'pgrep -af -- {shlex.quote("daemon start .*--profile " + self.c["pilot"]["profile"])} || true; echo "free=${{free}}G"\n')
         if self.c["pilot"]["args"] not in out:
             raise StepError("pilot daemon arguments differ from the config")
+        unit = (HERE / "nex4411/pilot.service").read_text(encoding="utf-8")
+        if f"ExecStart=/usr/local/bin/multica {self.c['pilot']['args']}\n" not in unit:
+            raise StepError("nex4411/pilot.service starts the pilot daemon with other arguments")
+        for path, digest in self.c["srv_needs"].items():  # used only halfway through, so look before the start
+            self.srv(f'echo {shlex.quote(digest + "  " + path)} | sha256sum -c --quiet\n')
         return out.splitlines()[-1]
 
     def check_hooks(self):
@@ -555,6 +561,18 @@ class Runner:
                  f'  sudo systemd-run --unit={pilot["unit"]} --uid="$(id -un)" --working-directory="$HOME" --setenv=HOME="$HOME" '
                  '--setenv=LANG=en_US.UTF-8 --setenv=PATH="${P:-$PATH}" "$(command -v multica)" ' + pilot["args"] + ' 9>&-\nfi\n')
 
+    def pilot_unit_on(self):
+        """NEX-4411: a unit that survives a reboot. If it cannot start, the bots still get the old form."""
+        unit, tool = self.c["pilot"]["unit"], '"$T/cutover/nex4411/pilot_unit.sh"'
+        try:
+            # A failed transient unit would hide the permanent file of the same name.
+            self.log("pilot_unit", out=self.srv(f'sudo systemctl reset-failed {unit} 2>/dev/null || true\n'
+                                                f'STARTUP_WAIT_SECONDS=30 bash {tool} apply 9>&- </dev/null\n')[-120:])
+        except StepError as exc:
+            self.log("pilot_unit_failed", error=f"재부팅하면 다시 켜지지 않는 방식으로 켬. {exc}")
+            self.srv(f'bash {tool} rollback 9>&- </dev/null\n', check=False)
+            self.pilot_on()
+
     def running(self, profile: str) -> None:
         for _ in range(60):
             try:
@@ -632,7 +650,7 @@ class Runner:
                  '  if docker volume inspect "${PROJECT}_$v" >/dev/null 2>&1; then docker volume rm "${PROJECT}_$v" >/dev/null; fi\ndone\n')
 
     def hook(self, name: str, verb: str, probe=False):
-        limit = self.c["hook_check_seconds" if verb == "check" else "hook_seconds"]
+        limit = self.c["hook_check_seconds" if verb == "check" else "public_seconds" if name == "public" else "hook_seconds"]
         if HOOKS[name] == "mac":
             base = Path(self.mac("mktemp", "-d")) if probe else self.b / "hooks" / name
             base.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -836,7 +854,7 @@ class Runner:
     def do_daemons_on(self):
         self.job_on(self.c["mac_daemon"])
         self.running(self.c["mac_profile"])
-        self.pilot_on()
+        self.pilot_unit_on()
         want, down = set(self.c["runtimes"].values()), []
         for _ in range(60):
             status = {r["id"]: r["status"] for r in self.listing(self.target, "runtime")}
@@ -880,6 +898,26 @@ class Runner:
                     failed.append(str(exc))
         if failed:
             raise StepError("; ".join(failed))
+
+    def do_watch(self):
+        """NEX-4411: the Mac looks at the new server every minute. The old watchdogs stay off."""
+        label, source = self.c["watch"], HERE / "nex4411"
+        plist = plistlib.loads((source / "healthwatch.plist").read_text().replace("/Users/REPLACE_ME", str(self.home)).encode())
+        plist["Label"] = label
+        _, script, _, config, _, state = plist["ProgramArguments"]
+        settings = json.loads((source / "healthwatch.sample.json").read_text().replace("/Users/REPLACE_ME", str(self.home)))
+        settings["ssh_host"] = self.c["host"]
+        if self.c["notify_file"]:  # rehearsal only
+            settings["notify_file"] = self.c["notify_file"]
+        for path, data in ((script, (source / "healthwatch.py").read_bytes()), (config, json.dumps(settings, indent=2).encode()),
+                           (self.agents_dir / f"{label}.plist", plistlib.dumps(plist))):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(data)
+        Path(plist["StandardOutPath"]).parent.mkdir(parents=True, exist_ok=True)
+        first = self.mac(self.c["mac_python"], script, "--config", config, "--state", state, check=False)
+        self.job_on(label)
+        if first.returncode:
+            raise StepError(f"the new watch reports: {(first.stdout + first.stderr).decode(errors='replace').strip()[-200:]}")
 
     def do_autopilots(self):
         """Copy the current text, schedule and chat of each source autopilot, then switch it on."""
@@ -926,7 +964,7 @@ class Runner:
 
     BEFORE = ("ship", "jobs_off", "pause", "drain", "daemons_off", "source_stop", "freeze", "backup", "stage", "accounts",
               "import", "promote", "swap", "bots", "mac_config", "screen", "gate")
-    AFTER = ("open", "daemons_on", "public", "verify", "jobs_on", "autopilots")
+    AFTER = ("open", "daemons_on", "public", "verify", "jobs_on", "autopilots", "watch")
     # A step after `open` is skipped only if one it cannot work without has failed.
     NEEDS = {"verify": ("daemons_on",), "autopilots": ("daemons_on", "verify")}
     TIMED_FROM = "source_stop"

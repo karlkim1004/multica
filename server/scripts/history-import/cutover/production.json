@@ -64,6 +64,11 @@
  "probe_seconds": 600,
  "hook_check_seconds": 120,
  "hook_seconds": 300,
+ "public_seconds": 900,
+ "srv_needs": {
+  "/home/admin/multica-migration/stage11/nexai-workbench-server.py": "addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d"
+ },
+ "watch": "co.nexai.nex4411-healthwatch",
  "undo_tries": 10,
  "telegram_env": "nexai/state/telegram.env",
  "notify_file": "",
