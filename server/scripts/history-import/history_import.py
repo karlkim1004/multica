@@ -485,7 +485,7 @@ def check_v2_links(batch, manifest):
     for (table, column), (target, scope) in SCOPED_REFERENCES.items():
         checks.append(f"""
 IF EXISTS (SELECT FROM {table} r JOIN history_import_row l
-           ON l.row_id = r.id AND l.table_name = '{table}' AND l.import_batch_id = '{batch}'
+           ON l.row_id = r.{'secret_ref' if table == 'chat_secret' else 'id'} AND l.table_name = '{table}' AND l.import_batch_id = '{batch}'
            JOIN {target} t ON t.id = r.{column} WHERE r.{scope} <> t.{scope}) THEN
     RAISE EXCEPTION 'out-of-scope relationship in {table}.{column}';
 END IF;""")

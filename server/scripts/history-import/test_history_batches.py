@@ -297,7 +297,7 @@ SELECT (SELECT count(*) FROM history_import_row) + (SELECT count(*) FROM history
             # The same plan applies again and rolls back cleanly in one pass.
             self.assertEqual(run_batches("apply", tmp / "out", uploads, files)["inserted"], 30)
             again = run_batches("rollback", tmp / "out", uploads)
-            self.assertEqual(again["deleted"], 29)
+            self.assertEqual(again["deleted"], 30)
             self.assertEqual(table_counts(), before)
             self.assertEqual(sql(events), "0")
             self.assertFalse(any((uploads / "history-import-v2").rglob("*.meta.json")))

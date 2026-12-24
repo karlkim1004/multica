@@ -157,6 +157,7 @@ class HistoryImportTest(unittest.TestCase):
             "comment": [note(reply, comment, "agent", agent, "comment"),
                         note(comment, None, "member", member, "comment"),
                         note(system, None, "system", "00000000-0000-0000-0000-000000000000", "system")],
+            "chat_secret": [],
             "chat_session": [dict(id=session, workspace_id=workspace, creator_id=member,
                                   agent_id=agent, title="fixture", status="archived", **timestamps)],
             "chat_message": [

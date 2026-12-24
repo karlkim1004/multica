@@ -99,7 +99,7 @@ python3 cutover/make_inputs.py check-files --attachments $B/attachments.jsonl --
 # 도구가 쓰는 컨테이너 이름이 비어 있어야 한다. 서버에 지난 시험의 중지 컨테이너가 있으면 이름만 바꿔 둔다.
 docker inspect -f '{{.State.Status}}' nex4149-postgres && docker rename nex4149-postgres nex4149-postgres-hold
 sha256sum history_import.py history_batches.py verify_chat_secrets.go
-# 4a803cef05513b03039706c7a1707990dab0423c739c5e2490bc3062b05d28d6  history_import.py
+# 578d519e0e5629fa07de1ad06df0fa6318c53783aef96ba42df9d08af585e43f  history_import.py
 # da24b7c8d1e3d2981c434bd3b0ccc5c9f4c463428ebc9b2ba980f48381098cc8  history_batches.py
 # 6088da6fda1efe2788016f7e3dd189df80cc5a555134aaff3eb3becc4c5a1a3b  verify_chat_secrets.go
 $C precheck

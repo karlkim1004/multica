@@ -10,7 +10,7 @@
 #
 # Usage:
 #   cp .env.example .env
-#   # Edit .env — change JWT_SECRET at minimum
+#   # Edit .env — change JWT_SECRET and set MULTICA_CHAT_SECRET_KEY (openssl rand -base64 32)
 #   docker compose -f docker-compose.selfhost.yml up -d
 #
 # Frontend: http://localhost:${FRONTEND_PORT:-3000}
