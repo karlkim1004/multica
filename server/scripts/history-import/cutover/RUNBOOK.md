@@ -14,6 +14,7 @@
 ## 검증 범위
 
 - 격리 환경(`nex4330drill`, 자체 서버 스키마 + 합성 자료)에서 실행한 것: `cutover.sh`의 `precheck`~`revert`, 도구 `target-sql`/`build`/`apply`/`verify`, `abort`.
+- 2026-12-24 실자료로 만든 것(멈춤 없음): `exceptions.jsonl`(149건), `mapping.json`(원본 사람은 CLI 멤버 목록, 대상은 서버 읽기 전용 조회). `make_inputs.py`의 SQL 3종은 스키마가 같은 자체 서버에서만 실행했다. 원본 첨부 대조(`check-files`)는 단위 시험만 했다.
 - **실행하지 않은 것:** 맥(원본) 쪽 명령(1·2·4단계), 서버로의 전송, 404 원장·불일치 계정이 있는 실데이터. 실행 당일 처음 도는 명령이므로 출력을 확인하며 진행한다.
 
 ## 시작 전 조건
@@ -22,7 +23,15 @@
 2. 서버 여유 25GB 이상(`precheck`가 확인).
 3. 맥에서 서버로 `ssh`가 된다.
 4. 사업자등록증 PDF(이슈에도 연결된 채팅 첨부)를 일반 멤버에게 보여도 되는지 정했다.
-5. 매핑(`mapping.json`)과 404 원장(`exceptions.jsonl`)을 만드는 NEX-4323 스크립트(맥미니 `~/nexai/state/multica-migration/nex4323/`)가 있다. 두 파일은 새 스냅샷 기준으로 다시 만든다.
+5. 서버의 `/home/admin/multica-migration/inputs/`(0700, 파일 0600)에 아래 두 파일이 있고 해시가 같다. NEX-4323의 `dump-source.sh`는 쓰지 않는다(입력 파일이 삭제됨).
+
+   | 파일 | 내용 | SHA-256 |
+   |---|---|---|
+   | `exceptions.jsonl` | 승인된 404 원장 149건(`id`, `declared_bytes`) | `daf7a1d34cab5d7e5f076ff7b99b2c9b0d8f05cae792ef52dfc2e44fd1d5bcd2` |
+   | `mapping-agents.json` | NEX-4332의 에이전트 매핑 31개, 보관 3개 | `a88d3b28f4de25db5227a42d6216cca41b1c8e22a4d55562217cf0240313c0d6` |
+
+   `exceptions.jsonl`은 승인 원장 `NEX-4255-exception-ledger.jsonl`(SHA-256 `21014b75…6e11`, 같은 폴더에 사본)에서 `jq -c '{id, declared_bytes: .expected_bytes}'`로 만든다.
+   NEX-4332가 매핑을 바꾸면 `~/multica-migration/nex4332/mapping-agents.json`을 다시 복사하고 이 표의 해시를 고친다.
 
 ## 디스크 필요량 (서버, 동시 보관)
 
@@ -69,6 +78,21 @@ C=cutover/cutover.sh
 
 ### 0. 사전 확인
 
+먼저 **아무것도 멈추지 않고** 원본 첨부 파일이 원장과 맞는지 본다. 새 404가 있으면 `build`에서 멈추므로 정지 시간 전에 알아야 한다.
+
+```bash
+# 맥 (history-import 폴더에서)
+S=admin@nexai-server-1; SRC_WS=4f5aea5a-329e-402f-90a5-152e1fac78ff
+umask 077; B=~/nexai/state/multica-migration/stage11; mkdir -p $B
+srcq(){ docker exec -i aido-candidate-postgres sh -c 'psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'; }
+python3 cutover/make_inputs.py sql attachments --workspace $SRC_WS | srcq > $B/attachments.jsonl
+docker run --rm -v aido-candidate_aido_candidate_uploads:/u:ro pgvector/pgvector:pg17 sh -c 'cd /u && find . -type f -exec stat -c "%s %n" {} +' > $B/files.txt
+ssh $S cat /home/admin/multica-migration/inputs/exceptions.jsonl > $B/exceptions.jsonl
+python3 cutover/make_inputs.py check-files --attachments $B/attachments.jsonl --exceptions $B/exceptions.jsonl --file-list $B/files.txt
+```
+
+`new_missing`, `size_differs`, `ledger_*`가 모두 빈 목록이고 종료 코드 0이어야 한다. 새 404(`new_missing`)가 있으면 시작하지 않는다. 사본을 찾거나 예외 승인을 새로 받은 뒤 원장을 고친다.
+
 ```bash
 # 도구가 쓰는 컨테이너 이름이 비어 있어야 한다. 서버에 지난 시험의 중지 컨테이너가 있으면 이름만 바꿔 둔다.
 docker inspect -f '{{.State.Status}}' nex4149-postgres && docker rename nex4149-postgres nex4149-postgres-hold
@@ -82,6 +106,8 @@ $C precheck
 
 ```bash
 $C freeze                                    # 서버
+# 맥: 60초 주기 자동 배포가 원본 백엔드를 다시 띄우지 않게 먼저 내린다
+launchctl bootout gui/$(id -u)/co.nexai.aido-main-backend-deploy
 docker stop aido-candidate-backend           # 맥(원본)
 docker exec aido-candidate-postgres sh -c 'psql -XAt -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "select count(*) from pg_stat_activity where datname=current_database() and pid<>pg_backend_pid() and backend_type='\''client backend'\''"'   # 0
 ```
@@ -93,10 +119,11 @@ docker exec aido-candidate-postgres sh -c 'psql -XAt -U "$POSTGRES_USER" -d "$PO
 ```bash
 $C backup                                    # 서버: 덤프, uploads, 전체 표 지문
 # 맥
-umask 077; B=~/nexai/state/multica-migration/stage11; mkdir -p $B; cd $B
+umask 077; B=~/nexai/state/multica-migration/stage11; mkdir -p $B; pushd $B
 docker exec aido-candidate-postgres sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > source.dump
 docker run --rm -v aido-candidate_aido_candidate_uploads:/u:ro pgvector/pgvector:pg17 tar -C /u -cf - . > source-uploads.tar
 shasum -a 256 source.dump source-uploads.tar > SHA256SUMS && docker exec -i aido-candidate-postgres pg_restore -l < source.dump >/dev/null
+popd
 ```
 
 맥 디스크에 약 9GB가 더 필요하다.
@@ -111,7 +138,7 @@ psq(){ docker exec -i nex4149-postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres
 
 ### 4. 원본 스냅샷 전송
 
-원본 워크스페이스 `4f5aea5a-329e-402f-90a5-152e1fac78ff`, 대상은 자체 서버의 `3ef848ee-…`다. 전체 UUID와 NEX-4323 스크립트의 값이 같은지 확인한다.
+원본 워크스페이스는 `4f5aea5a-329e-402f-90a5-152e1fac78ff`, 대상은 자체 서버의 `3ef848ee-0f56-4d60-acb2-60115340dd22`다.
 
 ```bash
 # 맥 (history-import 폴더에서)
@@ -119,18 +146,35 @@ S=admin@nexai-server-1; D=/home/admin/multica-migration/stage11/src; B=~/nexai/s
 python3 history_batches.py dump-sql --workspace 4f5aea5a-329e-402f-90a5-152e1fac78ff \
   | docker exec -i aido-candidate-postgres sh -c 'psql -XqAt -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
   | ssh $S "umask 077; cat > $D/dump.jsonl"
+python3 cutover/make_inputs.py sql source-users --workspace 4f5aea5a-329e-402f-90a5-152e1fac78ff \
+  | docker exec -i aido-candidate-postgres sh -c 'psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+  | ssh $S "umask 077; cat > $D/source-users.jsonl"
 ssh $S "tar -C $D/files -xf -" < $B/source-uploads.tar
 tar -tf $B/source-uploads.tar | grep -vc '/$'     # 서버의 find $SRC/files -type f | wc -l 과 같아야 한다
-# mapping.json, exceptions.jsonl 을 새 스냅샷 기준으로 만들어 $D 로 보낸다.
 ```
+
+이어서 서버에서 두 입력을 `$SRC`에 만든다.
+
+```bash
+I=/home/admin/multica-migration/inputs; TGT=3ef848ee-0f56-4d60-acb2-60115340dd22
+(cd $I && printf '%s  %s\n' daf7a1d34cab5d7e5f076ff7b99b2c9b0d8f05cae792ef52dfc2e44fd1d5bcd2 exceptions.jsonl \
+  a88d3b28f4de25db5227a42d6216cca41b1c8e22a4d55562217cf0240313c0d6 mapping-agents.json | sha256sum -c)
+install -m 600 $I/exceptions.jsonl $SRC/exceptions.jsonl
+python3 cutover/make_inputs.py sql target-users --workspace $TGT | psq > $SRC/target-users.jsonl
+python3 cutover/make_inputs.py mapping --source-users $SRC/source-users.jsonl --target-users $SRC/target-users.jsonl \
+  --agents $I/mapping-agents.json --target-workspace $TGT --dump $SRC/dump.jsonl --out $SRC/mapping.json
+```
+
+사람은 인증 이메일이 같은 계정만 연결한다. 2026-12-24 연습에서는 `users 1, unlinked_users 2, agents 31, archive_agents 3`이었다(실행 때는 덤프가 참조하는 사람만 센다). `users`가 0이면 명령이 멈춘다.
 
 ### 5. 이관·대조
 
 ```bash
-python3 history_batches.py target-sql --workspace <대상 UUID> | psq > $SRC/target.json
+python3 history_batches.py target-sql --workspace $TGT | psq > $SRC/target.json
 python3 history_batches.py build --dump $SRC/dump.jsonl --target $SRC/target.json --mapping $SRC/mapping.json \
   --exceptions $SRC/exceptions.jsonl --files-root $SRC/files --out $SRC/out --run $(cat /proc/sys/kernel/random/uuid) | tee $SRC/build.json
-# build.json 의 not_migrated_columns, 예외 건수를 NEX-4323 결과와 대조한 뒤 진행
+# build.json 확인: attachment_404_exceptions=149, identity_exceptions.attachment=4(NEX-4323).
+# chat_session, chat_message 예외는 맥 nex4323/raw 의 build 출력과 대조. 다르거나 not_migrated_columns 에 새 항목이 있으면 중단
 sudo env PYTHONDONTWRITEBYTECODE=1 python3 history_batches.py apply --out $SRC/out --upload-root $UP --files-root $SRC/files
 python3 history_batches.py verify --out $SRC/out   # missing, extra 전부 0 (종료 코드 0)
 ```
@@ -160,16 +204,17 @@ sleep 300   # 같은 명령을 다시 실행해 agent_task_queue 가 늘지 않�
 $C open
 ```
 
-원본 백엔드는 멈춘 채로 둔다. 다시 켜면 두 곳에 글이 나뉜다.
+원본 백엔드와 맥 자동 배포는 멈춘 채로 둔다. 다시 켜면 두 곳에 글이 나뉜다.
 
 ## 되돌리기
 
 | 시점 | 명령 | 자료 손실 |
 |---|---|---|
-| 1~6단계 | 서버 `$C abort`, 맥 `docker start aido-candidate-backend` | 없음 |
-| 7단계 (`open` 전) | 서버 `$C revert`, 맥 `docker start aido-candidate-backend` | **없음** |
+| 1~6단계 | 서버 `$C abort`, 맥 원본 재시작 | 없음 |
+| 7단계 (`open` 전) | 서버 `$C revert`, 맥 원본 재시작 | **없음** |
 | 8단계 `open` 뒤 | 같은 명령 | **`open` 이후 자체 서버에 쓴 글·파일·작업이 보이지 않게 됨** |
 
+- 맥 원본 재시작: `docker start aido-candidate-backend && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/co.nexai.aido-main-backend-deploy.plist`
 - **손실 없이 되돌릴 수 있는 것은 `open` 직전까지다.**
 - `revert`는 DB만 먼저 띄워 179개 표와 uploads 해시를 교체 전과 대조하고, 같을 때만 백엔드를 켠다.
 - `open` 뒤에 되돌려도 새 볼륨은 남는다. 지우기 전에 `open` 이후 글을 `multica_pgdata_mig`에서 꺼낼 수 있다(수동).
