@@ -35,7 +35,7 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 | 12 | `screen`, `gate` | `screen.sh apply`, 열기 직전 확인 | `screen.sh rollback` |
 | 13 | `open` | 정상 포트로 열기 | 없음 |
 | 14 | `daemons_on`, `public`, `verify` | 데몬, `public.sh apply`, 맥과 서버에서 확인 작업 1건씩 | 없음 |
-| 15 | `jobs_on`, `autopilots` | 맥 정기 작업, 정기 실행을 원본과 같은 일정·채팅으로 켬 | 없음 |
+| 15 | `jobs_on`, `autopilots`, `watch` | 맥 정기 작업, 정기 실행을 원본과 같은 일정·채팅으로 켬, 새 서버를 1분마다 보는 `nex4411/healthwatch.py`를 맥에 설치하고 켬 | 없음 |
 
 - **`open` 전:** 실패, 60분 초과, 프로세스 종료, 맥 재부팅이면 모두 거꾸로 되돌린다. 1분마다 도는 감시 작업(`...-guard-<이름>`)이 끊긴 실행을 이어받고, 되돌리기가 실패하면 10번까지 다시 시도한다.
 - **`open` 뒤:** 자동으로 되돌리지 않는다. 남은 단계 중 할 수 있는 것은 계속하고 알린다. `open` 명령 자체가 실패했고 이슈·댓글·채팅·첨부에 새 글이 없으면 연 적이 없는 것으로 보고 되돌린다.
@@ -43,6 +43,8 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 - **종료 코드:** 0 완료, 1 전부 되돌림, 2 되돌리기 중단(감시 작업이 재시도), 3 시작하지 않음, 4 열렸지만 확인할 단계가 있음.
 - **정지로 남는 것:** `$IDS`의 `jobs.stop`은 전환 뒤에도 꺼 둔다(`launchctl disable`, 재부팅해도 안 켜짐). `jobs.keep`은 건드리지 않는다. Multica를 쓰는데 목록에 없는 맥 작업이 생기면 사전 점검이 막는다.
 - **원본의 새 autopilot:** `$IDS`의 `autopilots`에 대상 ID, `create`, `drop` 중 하나가 없으면 사전 점검이 막는다.
+- **`nex4078-pilot`:** 연 뒤에는 재부팅해도 켜지는 유닛(`nex4411/pilot_unit.sh`)으로 띄운다. 그 유닛이 안 뜨면 예전 방식으로 켜고 알림에 `pilot_unit_failed`를 남긴다. 봇은 계속 일한다.
+- **미리 둘 파일:** `production.json`의 `srv_needs`에 적은 서버 파일(새 화면 `server.py`)이 없거나 해시가 다르면 사전 점검이 막는다. 화면 버전을 바꾸면 여기와 `screen.sh`의 해시를 함께 고친다.
 - 서버에 Go가 없어 채팅 비밀값 검사 도구는 `launch`가 맥에서 빌드해 보낸다. 아래 5단계의 `go run`은 서버에서 실행되지 않는다.
 
 ### 스크립트 규격
@@ -64,7 +66,7 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 ### 리허설
 
 ```bash
-# 리눅스 Docker: 정상, 단계별 실패와 강제 종료, 시간 초과 등 43가지
+# 리눅스 Docker: 정상, 단계별 실패와 강제 종료, 시간 초과 등 46가지
 python3 runner_rehearsal.py --root <새 폴더> --selfhost ~/multica-selfhost --schema <schema.sql> --secret-tool <verify_chat_secrets>
 # 맥: 서버의 --remote 폴더에 pkg/history-import, pkg/vcs(위 바이너리), schema.sql을 먼저 둔다
 python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 경로>
@@ -72,7 +74,7 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 
 - `runner_rehearsal.py`: DB, 백엔드, compose, 볼륨, 이관 도구는 실제이고 launchd, systemd, Multica CLI, ssh는 대역이다.
 - `runner_rehearsal_mac.py`: `launch`, launchd(1회 작업, 1분 감시, disable), 맥 기본 Python, 맥 Docker, ssh, 운영 원본과 같은 DB 구조까지 실제다. Multica CLI와 서버의 systemd·sudo는 대역이다. 점검 → 마지막 단계 실패 → 이관 중 강제 종료 → 정상을 한 환경에서 잇달아 돌린다.
-- 2026-12-24 결과: 앞의 것 43개 모두 PASS, 뒤의 것 `failed=0`. 실패와 강제 종료 뒤 양쪽 기기가 시작 전과 같았다.
+- 2026-12-25 결과: 앞의 것 46개 모두 PASS, 뒤의 것 `failed=0`. `nex4411`의 유닛 설치와 감시 점검은 대역을 썼다(각자 시험이 따로 있다). 실패와 강제 종료 뒤 양쪽 기기가 시작 전과 같았다.
 
 ### 운영에서 실제로 실행해 본 적이 없는 것
 
@@ -82,6 +84,7 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 - 전체 분량(첨부 7.8GB, DB 덤프 1.4GB)의 전송과 이관. 리허설은 이슈 40건, 첨부 12건이다.
 - 맥을 실제로 재부팅한 뒤 감시 작업이 이어받는 것. 강제 종료 뒤 이어받는 것까지 확인했다.
 - 텔레그램 발송. 읽기 요청으로 대화방만 확인했다.
+- `pilot_unit.sh apply`로 실제 유닛을 설치하고 켜는 것.
 - `accounts.sh`, `screen.sh`, `public.sh`의 운영 `apply`. 리허설에서는 같은 규격의 대역을 썼다.
 
 ### 전환 전후에 사람이 정해 둘 것
