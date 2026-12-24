@@ -7,8 +7,11 @@ umask 077
 : "${STAGE:?set STAGE to the isolated PostgreSQL container}" \
   "${STAGE_DB:?set STAGE_DB to the isolated database}" \
   "${BACKUP:?set a private, per-run backup directory}" \
-  "${ACCOUNT_INPUT:?set a private TSV input file}" \
-  "${ENV_FILE:?set the isolated .env file}"
+  "${DIR:?set DIR to the self-hosted compose directory}"
+
+ADMIN_ROOT=$(cd "$(dirname "$DIR")" && pwd)
+ACCOUNT_INPUT=${ACCOUNT_INPUT:-$ADMIN_ROOT/multica-migration/stage11/accounts.tsv}
+ENV_FILE=${ENV_FILE:-$DIR/.env}
 
 action=${1:-}
 die() { echo "STOP: $*" >&2; exit 1; }
@@ -115,6 +118,8 @@ PY
 
 rollback() {
   if [[ -f $BACKUP/existing-emails && -f $BACKUP/existing-members ]]; then
+    validate
+    db_check
     python3 - "$ACCOUNT_INPUT" "$BACKUP/existing-emails" "$BACKUP/existing-members" "$BACKUP/rollback.sql" <<'PY'
 import sys
 from pathlib import Path
@@ -133,10 +138,15 @@ if new:
 sql += "COMMIT;\n"
 Path(sys.argv[4]).write_text(sql)
 PY
-    docker exec -i "$STAGE" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d "$STAGE_DB" < "$BACKUP/rollback.sql" >/dev/null
+    docker exec -i "$STAGE" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d "$STAGE_DB" < "$BACKUP/rollback.sql" >/dev/null \
+      || die "isolated database rollback failed; environment was left unchanged"
+  elif [[ -e $BACKUP/existing-emails || -e $BACKUP/existing-members ]]; then
+    # apply writes both snapshots before it can seed either table. A partial
+    # snapshot therefore means no DB mutation happened; rollback is a no-op.
+    [[ ! -f $BACKUP/seed.sql ]] || die "incomplete rollback snapshot after seed generation"
   fi
   if [[ -f $BACKUP/env.before ]]; then
-    cp -p "$BACKUP/env.before" "$ENV_FILE"
+    cp -p "$BACKUP/env.before" "$ENV_FILE" || die "environment rollback failed"
   fi
   echo "accounts rollback ok"
 }

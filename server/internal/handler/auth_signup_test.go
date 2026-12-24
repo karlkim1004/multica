@@ -86,15 +86,23 @@ func (m *mockRow) Scan(dest ...interface{}) error {
 	return m.err
 }
 
-type googleOAuthRoundTripper struct{}
+type googleOAuthRoundTripper struct{ email string }
 
-func (googleOAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+func (rt googleOAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	var body string
 	switch req.URL.Host + req.URL.Path {
 	case "oauth2.googleapis.com/token":
 		body = `{"access_token":"synthetic-access","id_token":"synthetic-id"}`
 	case "www.googleapis.com/oauth2/v2/userinfo":
-		body = `{"email":"synthetic@example.test","name":"synthetic"}`
+		email := rt.email
+		if email == "" {
+			email = "synthetic@example.test"
+		}
+		encoded, err := json.Marshal(googleUserInfo{Email: email})
+		if err != nil {
+			return nil, err
+		}
+		body = string(encoded)
 	default:
 		return nil, fmt.Errorf("unexpected OAuth request: %s", req.URL.Host+req.URL.Path)
 	}
@@ -140,6 +148,79 @@ func TestGoogleLoginUsesPrecreatedIdentityAndRejectsUnlistedIdentity(t *testing.
 				t.Fatalf("Google login created a user unexpectedly: Exec called %d times", store.execCount)
 			}
 		})
+	}
+}
+
+func TestGoogleLoginAfterCutoverSeedKeepsImportedHistoryOwner(t *testing.T) {
+	if testPool == nil {
+		t.Skip("DATABASE_URL is not configured")
+	}
+	ctx := context.Background()
+	email := "cutover-" + uuid.NewString() + "@example.test"
+	var userID, issueID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO "user" (name, email) VALUES ('Cutover Fixture', $1) RETURNING id::text
+	`, email).Scan(&userID); err != nil {
+		t.Fatalf("seed precreated user: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'member')`, testWorkspaceID, userID); err != nil {
+		t.Fatalf("seed membership: %v", err)
+	}
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO issue (workspace_id, title, status, priority, creator_type, creator_id)
+		VALUES ($1, $2, 'done', 'low', 'member', $3) RETURNING id::text
+	`, testWorkspaceID, "Synthetic imported cutover history", userID).Scan(&issueID); err != nil {
+		t.Fatalf("seed imported issue: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO comment (issue_id, workspace_id, author_type, author_id, content, type)
+		VALUES ($1, $2, 'member', $3, 'Synthetic imported comment', 'comment')
+	`, issueID, testWorkspaceID, userID); err != nil {
+		t.Fatalf("seed imported comment: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, issueID)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM member WHERE user_id = $1`, userID)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id = $1`, userID)
+	})
+
+	t.Setenv("GOOGLE_CLIENT_ID", "synthetic-client")
+	t.Setenv("GOOGLE_CLIENT_SECRET", "synthetic-secret")
+	t.Setenv("JWT_SECRET", "synthetic-jwt-secret-for-test-only")
+	previousClient := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: googleOAuthRoundTripper{email: email}}
+	t.Cleanup(func() { http.DefaultClient = previousClient })
+
+	h := newTestHandler(Config{AllowSignup: false})
+	h.Queries = db.New(testPool)
+	body, err := json.Marshal(GoogleLoginRequest{Code: "synthetic-code", RedirectURI: "http://localhost/callback"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/auth/google", strings.NewReader(string(body)))
+	res := httptest.NewRecorder()
+	h.GoogleLogin(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("precreated Google login status = %d, want %d: %s", res.Code, http.StatusOK, res.Body.String())
+	}
+	var login LoginResponse
+	if err := json.NewDecoder(res.Body).Decode(&login); err != nil {
+		t.Fatalf("decode login response: %v", err)
+	}
+	if login.User.ID != userID || login.User.Email != email {
+		t.Fatalf("login returned identity %s/%s, want precreated identity %s/%s", login.User.ID, login.User.Email, userID, email)
+	}
+	var users, memberships, issues, comments int
+	if err := testPool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM "user" WHERE email = $1),
+		       (SELECT count(*) FROM member WHERE user_id = $2),
+		       (SELECT count(*) FROM issue WHERE id = $3 AND creator_id = $2),
+		       (SELECT count(*) FROM comment WHERE issue_id = $3 AND author_id = $2)
+	`, email, userID, issueID).Scan(&users, &memberships, &issues, &comments); err != nil {
+		t.Fatalf("verify account/history rows: %v", err)
+	}
+	if users != 1 || memberships != 1 || issues != 1 || comments != 1 {
+		t.Fatalf("cutover rows after Google login = users:%d members:%d issues:%d comments:%d, want 1 each", users, memberships, issues, comments)
 	}
 }
 
