@@ -32,6 +32,7 @@ tmp_env="$(mktemp)"
 trap 'rm -f "$tmp_env"' EXIT
 sed 's/^FRONTEND_PORT=.*/FRONTEND_PORT=3100/' .env.example >"$tmp_env"
 printf '\nBACKEND_PORT=9100\n' >>"$tmp_env"
+printf 'MULTICA_CHAT_SECRET_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n' >>"$tmp_env"
 
 config="$(
   docker compose \

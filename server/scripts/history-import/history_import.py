@@ -11,7 +11,7 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 from uuid import UUID
 
-TABLES = ("project", "issue_label", "issue", "comment", "chat_session", "chat_message", "attachment")
+TABLES = ("project", "issue_label", "issue", "comment", "chat_session", "chat_secret", "chat_message", "attachment")
 # Placeholder agents are inserted before, and removed after, every history row.
 LEDGER_TABLES = ("agent", *TABLES)
 # Rows keyed by (issue, other) instead of an id: field names of (other ID, kind).
@@ -36,7 +36,7 @@ SET LOCAL multica.workspace_teardown = 'on';
 CREATE TABLE IF NOT EXISTS history_import_row (
     import_batch_id uuid NOT NULL,
     table_name text NOT NULL CHECK (table_name IN
-        ('agent','project','issue_label','issue','comment','chat_session','chat_message','attachment')),
+        ('agent','project','issue_label','issue','comment','chat_session','chat_secret','chat_message','attachment')),
     row_id uuid NOT NULL,
     attachment_sha256 text,
     attachment_size bigint,
@@ -119,7 +119,7 @@ BEGIN
             'SELECT EXISTS (SELECT FROM %s s JOIN history_delete d
                ON s.%I = d.row_id AND d.table_name = %L
                WHERE NOT EXISTS (SELECT FROM history_delete own
-                  WHERE own.table_name = %L AND own.row_id::text = to_jsonb(s)->>''id''))',
+                  WHERE own.table_name = %L AND own.row_id::text = coalesce(to_jsonb(s)->>''id'', to_jsonb(s)->>''secret_ref'')))',
             fk.source, fk.source_column, fk.target_name, fk.source_name
         ) INTO matched;
         IF matched THEN
@@ -150,12 +150,14 @@ def literal(value):
         return "NULL"
     if isinstance(value, (int, float)):
         return repr(value)
+    if isinstance(value, bytes):
+        return f"decode('{value.hex()}', 'hex')"
     return f"convert_from(decode('{str(value).encode().hex()}', 'hex'), 'UTF8')"
 
 
 def insert(table, columns, values):
     args = ", ".join(
-        literal(value) + ("::uuid" if col == "id" or col.endswith("_id") else
+        literal(value) + ("::uuid" if col in ("id", "secret_ref") or col.endswith("_id") else
                           "::timestamptz" if col.endswith("_at") else
                           "::date" if col.endswith("_date") else
                           "::float8" if col == "position" else
@@ -267,17 +269,18 @@ SELECT json_build_object('table', '{table}', 'deleted', count(*)) FROM deleted;
 """)
     statements.append(GUARD_REFERENCES)
     for table in reversed(LEDGER_TABLES):
+        key = "secret_ref" if table == "chat_secret" else "id"
         statements.append(f"""
 WITH deleted AS (
-    DELETE FROM {table} WHERE id IN (
+    DELETE FROM {table} WHERE {key} IN (
         SELECT row_id FROM history_delete WHERE table_name = '{table}'
-    ) RETURNING id
+    ) RETURNING {key}
 )
 SELECT json_build_object('table', '{table}', 'deleted', count(*)) FROM deleted;
 """)
     remaining = " + ".join(
         f"(SELECT count(*) FROM {table} JOIN history_delete d "
-        f"ON d.table_name = '{table}' AND d.row_id = {table}.id)"
+        f"ON d.table_name = '{table}' AND d.row_id = {table}.{('secret_ref' if table == 'chat_secret' else 'id')})"
         for table in LEDGER_TABLES
     )
     # A reference that existed before the placeholder agent is not this batch's to protect.
@@ -320,6 +323,8 @@ V2_COLUMNS = {
     "comment": ("id workspace_id issue_id parent_id author_type author_id type content "
                 "created_at updated_at verdict verified_ref criteria_version verifier_agent_id"),
     "chat_session": "id workspace_id creator_id agent_id title status created_at updated_at",
+    # Manifests use id/ciphertext_hex; import maps those to secret_ref/bytea.
+    "chat_secret": "id workspace_id chat_session_id ciphertext_hex created_at",
     "chat_message": "id chat_session_id role sender_id content created_at",
     "attachment": ("id workspace_id issue_id comment_id chat_session_id chat_message_id "
                    "uploader_type uploader_id filename content_type size_bytes created_at url"),
@@ -344,6 +349,7 @@ SCOPED_REFERENCES = {
     ("comment", "issue_id"): ("issue", "workspace_id"),
     ("comment", "parent_id"): ("comment", "issue_id"),
     ("chat_session", "agent_id"): ("agent", "workspace_id"),
+    ("chat_secret", "chat_session_id"): ("chat_session", "workspace_id"),
     ("attachment", "issue_id"): ("issue", "workspace_id"),
     ("attachment", "comment_id"): ("comment", "workspace_id"),
     ("attachment", "chat_session_id"): ("chat_session", "workspace_id"),
@@ -420,6 +426,30 @@ def manifest_records(batch, manifest):
         if table == "chat_message":
             fields = fields - {"sender_id"} | {"sender"}
         rows = manifest.get(table, [])
+        if table == "chat_secret":
+            if any(row.keys() != fields for row in rows):
+                raise ValueError("unexpected fields in chat_secret")
+            unique_ids("chat_secret", [row.get("id") for row in rows])
+            for row in rows:
+                UUID(row["id"])
+                for name in ("workspace_id", "chat_session_id"):
+                    if str(UUID(row[name])) != row[name]:
+                        raise ValueError(f"noncanonical UUID in chat_secret.{name}")
+                ciphertext = row["ciphertext_hex"]
+                if not isinstance(ciphertext, str) or not ciphertext or len(ciphertext) % 2:
+                    raise ValueError("invalid chat_secret ciphertext")
+                try:
+                    raw_ciphertext = bytes.fromhex(ciphertext)
+                except ValueError as error:
+                    raise ValueError("invalid chat_secret ciphertext") from error
+                if not raw_ciphertext:
+                    raise ValueError("empty chat_secret ciphertext")
+                yield table, row["id"], (
+                    "secret_ref, workspace_id, chat_session_id, ciphertext, created_at",
+                    (row["id"], row["workspace_id"], row["chat_session_id"], raw_ciphertext,
+                     row["created_at"]),
+                ), None
+            continue
         for row in rows:
             if not fields <= row.keys() <= fields | optional:
                 raise ValueError(f"unexpected fields in {table}")
@@ -670,7 +700,7 @@ ALTER TABLE history_import_batch ADD COLUMN IF NOT EXISTS prior_counter int;
 ALTER TABLE history_import_row DROP CONSTRAINT IF EXISTS history_import_row_table_name_check;
 ALTER TABLE history_import_row ADD CONSTRAINT history_import_row_table_name_check CHECK
     (table_name IN ('agent','project','issue_label','issue','comment','chat_session',
-                    'chat_message','attachment'));
+                    'chat_secret','chat_message','attachment'));
 """
 
 

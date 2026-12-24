@@ -10,6 +10,8 @@
 - 원본 백엔드를 멈추면 그 백엔드를 쓰는 Multica(이슈·댓글·에이전트)도 멈춘다. 실행자는 터미널에서 끝까지 진행하고, 결과는 다시 연 뒤에 적는다.
 - 덤프·배치·첨부에는 본문이 있다. 0700 경로에 두고 끝나면 지운다. 이슈에 붙이지 않는다.
 - 서버를 연(8단계) 뒤에는 도구 `rollback`을 쓰지 않는다.
+- 채팅 비밀값 키는 원본과 자체 서버 `.env`에 같은 값으로 보관하고, 값은 출력하지 않은 채 SHA-256만 대조한다. 자체 서버 `.env`는 0600이어야 하며 compose의 백엔드 environment에 `MULTICA_CHAT_SECRET_KEY`가 연결돼 있어야 한다. 값이 컨테이너에 반영되려면 백엔드 재시작이 필요하므로 NEX-4378·NEX-4379 작업과 겹치지 않게 한다.
+- `chat_secret`은 채팅 이력과 함께 옮긴다. 암호문을 복호화하거나 다시 암호화하지 않고 ciphertext 바이트와 `secret_ref`를 유지한다. 이관 대상이 아닌 채팅의 비밀값은 가져오지 않는다.
 
 ## 검증 범위
 
@@ -96,9 +98,10 @@ python3 cutover/make_inputs.py check-files --attachments $B/attachments.jsonl --
 ```bash
 # 도구가 쓰는 컨테이너 이름이 비어 있어야 한다. 서버에 지난 시험의 중지 컨테이너가 있으면 이름만 바꿔 둔다.
 docker inspect -f '{{.State.Status}}' nex4149-postgres && docker rename nex4149-postgres nex4149-postgres-hold
-sha256sum history_import.py history_batches.py
-# efefe9dcffc48d314057f2adc0c0a99d8e03d51b91c1101cff5258dae503665c  history_import.py
-# b61b721a89159ae31cb90cf89d3a823f534fde5cc1b8c95cdeb9e4f5e2c0e386  history_batches.py
+sha256sum history_import.py history_batches.py verify_chat_secrets.go
+# 4a803cef05513b03039706c7a1707990dab0423c739c5e2490bc3062b05d28d6  history_import.py
+# da24b7c8d1e3d2981c434bd3b0ccc5c9f4c463428ebc9b2ba980f48381098cc8  history_batches.py
+# 6088da6fda1efe2788016f7e3dd189df80cc5a555134aaff3eb3becc4c5a1a3b  verify_chat_secrets.go
 $C precheck
 ```
 
@@ -174,9 +177,15 @@ python3 history_batches.py target-sql --workspace $TGT | psq > $SRC/target.json
 python3 history_batches.py build --dump $SRC/dump.jsonl --target $SRC/target.json --mapping $SRC/mapping.json \
   --exceptions $SRC/exceptions.jsonl --files-root $SRC/files --out $SRC/out --run $(cat /proc/sys/kernel/random/uuid) | tee $SRC/build.json
 # build.json 확인: attachment_404_exceptions=149, identity_exceptions.attachment=4(NEX-4323).
+# chat_secret source = planned + identity_exceptions.chat_secret 이어야 한다.
+# 2026-12-24 읽기 전용 원본 확인: 11행 중 9행 이동, 미연결 작성자 채팅의 2행은 채팅 제외에 따라 제외.
+# verify에서 chat_secret missing/extra=0인지 확인하고, 이 프로시저로 격리 DB 암호문 전체 복호화를 검사한다.
 # chat_session, chat_message 예외는 맥 nex4323/raw 의 build 출력과 대조. 다르거나 not_migrated_columns 에 새 항목이 있으면 중단
 sudo env PYTHONDONTWRITEBYTECODE=1 python3 history_batches.py apply --out $SRC/out --upload-root $UP --files-root $SRC/files
 python3 history_batches.py verify --out $SRC/out   # missing, extra 전부 0 (종료 코드 0)
+docker exec nex4149-postgres psql -XqAt -U postgres -d nex4149_isolated -c "SELECT encode(ciphertext, 'hex') FROM chat_secret ORDER BY secret_ref" \
+  | (cd ../.. && set -a && . /home/admin/multica-selfhost/.env && set +a && go run ./scripts/history-import/verify_chat_secrets.go)
+# decrypted 행 수가 build.json의 planned.chat_secret와 같아야 한다. 도구는 비밀값을 출력하지 않는다.
 ```
 
 `apply`가 중간에 실패하면 원인을 고치고 같은 명령을 다시 실행한다. 해결이 안 되면 `$C abort`.

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from uuid import uuid4
 
-from history_import import V2_PSQL, reconcile_attachments
+from history_import import TABLES, V2_PSQL, insert, manifest_records, reconcile_attachments
 
 
 def sql(query):
@@ -78,6 +78,34 @@ class ReconcileTest(unittest.TestCase):
             with self.subTest(change=change):
                 self.manifest["attachment_exceptions"] = [self.lost | change]
                 self.rejects(message)
+
+
+class ChatSecretManifestTest(unittest.TestCase):
+    def test_ciphertext_is_imported_as_bytes_under_secret_ref(self):
+        secret_ref, workspace, session = (str(uuid4()) for _ in range(3))
+        manifest = {"version": 2, "source_attachment_ids": [], "attachment_exceptions": []}
+        manifest.update({table: [] for table in TABLES})
+        manifest["chat_secret"] = [dict(
+            id=secret_ref, workspace_id=workspace, chat_session_id=session,
+            ciphertext_hex="001122aabb", created_at="2026-12-24T00:00:00Z")]
+
+        record, = [row for row in manifest_records(str(uuid4()), manifest)
+                   if row[0] == "chat_secret"]
+        self.assertEqual(record[1], secret_ref)
+        self.assertEqual(record[2][0],
+                         "secret_ref, workspace_id, chat_session_id, ciphertext, created_at")
+        self.assertEqual(record[2][1][3], bytes.fromhex("001122aabb"))
+        self.assertIn("decode('001122aabb', 'hex')", insert(record[0], *record[2]))
+
+    def test_malformed_ciphertext_is_rejected(self):
+        manifest = {"version": 2, "source_attachment_ids": [], "attachment_exceptions": []}
+        manifest.update({table: [] for table in TABLES})
+        manifest["chat_secret"] = [dict(
+            id=str(uuid4()), workspace_id=str(uuid4()), chat_session_id=str(uuid4()),
+            ciphertext_hex="not-hex", created_at="2026-12-24T00:00:00Z")]
+
+        with self.assertRaisesRegex(ValueError, "invalid chat_secret ciphertext"):
+            list(manifest_records(str(uuid4()), manifest))
 
 
 class HistoryImportTest(unittest.TestCase):
