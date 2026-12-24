@@ -8,15 +8,32 @@ TEMPLATE=${TEMPLATE:-$(cd -- "$(dirname -- "$0")" && pwd)/pilot.service}
 ACTION=${1:-check}
 
 active_tasks() {
-  env -u MULTICA_TOKEN -u MULTICA_SERVER_URL multica --profile nex3430-selfhost daemon status --output json |
-    python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d.get("active_task_count", -1)))'
+  local status
+  status=$(env -u MULTICA_TOKEN -u MULTICA_SERVER_URL multica --profile nex3430-selfhost daemon status --output json) || return 1
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); count=d.get("active_task_count");
+if count is not None: print(int(count))
+elif d.get("status") == "stopped": print("stopped")
+else: raise SystemExit("daemon status has no active_task_count")' "$status"
+}
+
+safe_task_count() {
+  local tasks
+  tasks=$(active_tasks) || { echo "cannot read active task count; refusing unit replacement" >&2; return 2; }
+  if [ "$tasks" = stopped ]; then
+    if pgrep -af '[m]ultica daemon start.*--daemon-id nex4078-pilot' >/dev/null; then
+      echo "daemon reports stopped but pilot process exists; refusing unit replacement" >&2
+      return 2
+    fi
+    tasks=0
+  fi
+  [ "$tasks" = 0 ] || { echo "active tasks prevent unit replacement" >&2; return 2; }
 }
 
 check() {
   test -x /usr/local/bin/multica
   test -r "$TEMPLATE"
   test "$(id -un)" = admin
-  test "$(active_tasks)" = 0 || { echo "active tasks prevent unit replacement" >&2; return 2; }
+  safe_task_count || return $?
   if [ -e "$DEST" ]; then
     cmp -s "$TEMPLATE" "$DEST" || { echo "existing persistent unit differs; refusing overwrite" >&2; return 2; }
   fi
@@ -59,6 +76,13 @@ apply() {
 rollback() {
   backup="/home/admin/nex4411-pilot.service.before"
   tasks=$(active_tasks) || { echo "cannot read active task count; refusing rollback" >&2; return 2; }
+  if [ "$tasks" = stopped ]; then
+    if pgrep -af '[m]ultica daemon start.*--daemon-id nex4078-pilot' >/dev/null; then
+      echo "daemon reports stopped but pilot process exists; refusing rollback" >&2
+      return 2
+    fi
+    tasks=0
+  fi
   [ "$tasks" = 0 ] || { echo "active tasks prevent rollback" >&2; return 2; }
   if [ -e "$backup" ]; then
     sudo install -o root -g root -m 0644 "$backup" "$DEST"

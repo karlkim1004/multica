@@ -51,7 +51,7 @@ def send_alert(config, message):
         if not token or not chat:
             raise RuntimeError("notification settings are unavailable")
         data = urllib.parse.urlencode(
-            {"chat_id": chat, "text": message, "disable_notification": "true"}
+            {"chat_id": chat, "text": message, "disable_notification": "false"}
         ).encode("utf-8")
         request = urllib.request.Request(
             "https://api.telegram.org/bot" + token + "/sendMessage", data=data
@@ -60,7 +60,7 @@ def send_alert(config, message):
             return
     url = config.get("notify_url", "")
     if not url:
-        raise RuntimeError("configure notify_file for dry-run or notify_url for delivery")
+        raise RuntimeError("configure telegram_env_file or notify_url for delivery; notify_file is test-only")
     headers = {"Content-Type": "application/json"}
     env_name = config.get("notify_header_env", "")
     header_name = config.get("notify_header_name", "")

@@ -12,7 +12,7 @@ Do not apply the persistent unit before the runner's open step: the old target i
 
 ## Mac monitor
 
-Copy healthwatch.py and healthwatch.plist to the paths in the plist and fill healthwatch.json from the sample. notify_file is for isolated verification only. Production delivery can use the existing Telegram settings file via telegram_env_file, or an external webhook via notify_url; optional webhook header credentials are read from an environment variable and never printed. Keep the plist out of ~/Library/LaunchAgents until the cutover is approved.
+Copy healthwatch.py and healthwatch.plist to the paths in the plist and fill healthwatch.json from the sample. Production delivery uses the existing Telegram settings file via telegram_env_file (normal audible notification), or an external webhook via notify_url; optional webhook header credentials are read from an environment variable and never printed. notify_file is for isolated verification only and must not be present in the production config. Keep the plist out of ~/Library/LaunchAgents until the cutover is approved.
 
 Enable:
 

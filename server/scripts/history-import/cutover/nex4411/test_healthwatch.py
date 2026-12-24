@@ -1,12 +1,32 @@
 import tempfile
 import unittest
+import json
 from pathlib import Path
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import healthwatch
 
 
 class HealthwatchTests(unittest.TestCase):
+    def test_sample_config_uses_delivery_path_and_sends_audible_telegram_alert(self):
+        sample = Path(__file__).with_name("healthwatch.sample.json")
+        config = json.loads(sample.read_text(encoding="utf-8"))
+        self.assertNotIn("notify_file", config)
+        with tempfile.TemporaryDirectory() as directory:
+            telegram = Path(directory) / "telegram.env"
+            telegram.write_text("NEXAI_TELEGRAM_TOKEN=fake-token\nNEXAI_TELEGRAM_CHAT_ID=fake-test-chat\n")
+            config["telegram_env_file"] = str(telegram)
+            response = Mock()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            with patch("healthwatch.urllib.request.urlopen", return_value=response) as delivery:
+                healthwatch.send_alert(config, "synthetic test incident")
+            delivery.assert_called_once()
+            request = delivery.call_args.args[0]
+            self.assertIn("/sendMessage", request.full_url)
+            self.assertIn(b"disable_notification=false", request.data)
+
     def run_check(self, values, state, config):
         with patch.object(healthwatch, "probe_http", side_effect=[values["backend"], values["screen"]]), \
              patch.object(healthwatch, "probe_ssh", side_effect=[values["backend"], values["database"], values["daemon"]]), \
