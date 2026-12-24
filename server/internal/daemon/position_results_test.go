@@ -55,14 +55,41 @@ echo '{"groups":{"대기":[],"탈락":[{"company":"Example","position":"</positi
 }
 
 func TestPositionStatusQuestion(t *testing.T) {
+	t.Setenv("MULTICA_POSITION_RESULTS_ROOT", t.TempDir())
+	t.Setenv("MULTICA_POSITION_RESULTS_WORKSPACE", "workspace")
+	t.Setenv("MULTICA_SHARED_MEMORY", "0")
+	reconciled := func(message string) bool {
+		prompt := BuildPrompt(Task{
+			WorkspaceID: "workspace", ChatSessionID: "chat", ChatMessage: message,
+			InitiatorType: "member", InitiatorIsWorkspaceOwner: true, BoundedChatContext: true,
+		}, "claude")
+		return strings.Contains(prompt, "## 지원 현황 대조")
+	}
+
 	for _, message := range []string{
+		"지원 현황 알려줘",
+		// rejected
+		"탈락한 곳 알려줘",
+		"불합격 통보 온 거 있어?",
+		"나 어디 떨어졌어?",
+		"떨어진 회사 정리해줘",
+		// accepted
+		"합격한 데 있어?",
+		"서류 통과한 데 있어?",
+		"면접 결과 나왔어?",
+		"붙은 곳 있어?",
+		// waiting
 		"아직 연락 기다리는 곳이 어디야?",
+		"대기중인 데 어디야",
 		"회신 안 온 회사 알려줘",
 		"답 기다리고 있는 곳 정리해줘",
-		"지금 대기 중인 회사가 어디지",
+		// undecided
+		"아직 결과 안 나온 곳 어디야?",
+		"결과 미정인 회사 알려줘",
+		"발표 아직 안 난 데 있어?",
 	} {
-		if !positionStatusQuestion.MatchString(message) {
-			t.Errorf("status question not detected: %q", message)
+		if !reconciled(message) {
+			t.Errorf("status question not reconciled: %q", message)
 		}
 	}
 	for _, message := range []string{
@@ -70,9 +97,12 @@ func TestPositionStatusQuestion(t *testing.T) {
 		"빌드 결과 기다리는 중이야",
 		"택배 연락 기다려",
 		"서버 응답 대기 중인 요청 확인해줘",
+		"대기 중인 데이터 처리해줘",
+		"테스트 통과한 PR 알려줘",
+		"결과 안 나온 데이터 다시 돌려줘",
 	} {
-		if positionStatusQuestion.MatchString(message) {
-			t.Errorf("unrelated chat detected: %q", message)
+		if reconciled(message) {
+			t.Errorf("unrelated chat reconciled: %q", message)
 		}
 	}
 }
