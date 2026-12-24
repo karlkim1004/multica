@@ -3,6 +3,93 @@
 자체 서버(`nexai-server-1`, compose 프로젝트 `multica`)를 이관된 새 볼륨으로 교체하고, 필요하면 되돌린다.
 이 문서만으로 실행을 승인하지 않는다. 실행은 stage 11 이슈에서 한다.
 
+## 통합 실행기 (NEX-4405)
+
+`runner.py`가 아래 "단계"와 맥, 봇, 화면, 공개 주소까지 한 번에 실행한다. 사람 입력을 기다리는 곳은 없다. 이 절의 순서가 우선이며, 아래 수동 명령은 실행기가 멈췄을 때 참고한다.
+
+```bash
+cd server/scripts/history-import/cutover          # 맥
+IDS=~/nexai/state/multica-migration/inputs-nex4405/production-ids.json
+python3 runner.py launch --mode check --run <이름> --config production.json --config $IDS  # 읽기 전용 점검
+python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --config production.json --config $IDS  # 예약
+```
+
+- `launch`는 이 폴더를 `~/nexai/state/multica-migration/cutover-<이름>-code/`로 복사하고 launchd 1회 작업으로 띄운다. 전환이 봇 데몬을 멈추므로 봇 런 안에서 `apply`를 직접 부르면 거부한다. 예약 취소와 수동 되돌리기 명령은 `launch`가 출력한다.
+- 이 저장소는 공개다. 작업 이름, 런타임·정기 실행 ID, 고칠 파일 목록은 `$IDS`(0600)에만 둔다. 실행기는 이 파일이 없으면 시작하지 않는다.
+- 이름은 영문 소문자와 숫자만 쓰고 매번 새로 정한다.
+- 설정을 덮어쓸 때는 `--config`를 한 번 더 준다. 예: 결과 댓글을 받을 이슈 `{"notify_issue": "<UUID>"}`.
+
+| 순서 | 단계 | 하는 일 | 되돌리기 |
+|---|---|---|---|
+| 1 | `ship` | 도구와 첨부를 미리 전송. 서비스는 그대로 | 사본만 남음 |
+| 2 | `jobs_off` | 감시·복구와 원본을 쓰는 맥 정기 작업 정지 | 켜져 있던 것만 다시 켬 |
+| 3 | `pause`, `drain` | 양쪽 봇 동시 작업 한도 0, 진행 중 0건 대기 | 한도 복원 |
+| 4 | `daemons_off` | 맥 데몬 2개, 서버의 데몬·러너·브리지 정지 | 다시 켜고 응답 확인 |
+| 5 | `source_stop` | 원본 백엔드 정지, DB 접속 0 확인. **여기서부터 60분** | 재시작 정책과 상태 확인 |
+| 6 | `freeze`, `backup` | 자체 서버 정지, 양쪽 백업 | `.env`·compose 원문 복원 후 재시작 |
+| 7 | `stage`, `accounts` | 격리 사본, `accounts.sh apply` | 이번 실행이 만든 `_mig`·`_stage_pg` 볼륨만 삭제, `accounts.sh rollback` |
+| 8 | `import`, `promote` | 새 첨부 전송, 이관, 대조, 채팅 비밀값 복호화, 새 볼륨 | 위와 같음 |
+| 9 | `swap` | 임시 포트로 교체, 스스로 생긴 행 0 확인 | `cutover.sh revert`(DB·첨부 전체 대조) |
+| 10 | `bots` | 봇의 런타임·모델·추론 강도·한도를 원본과 같게, 대기 문단 제거 | 볼륨과 함께 돌아감 |
+| 11 | `mac_config` | CLI 프로필 3개, 스크립트와 `roles.py` 안의 봇·런타임 ID, 맥 데몬 슬롯 | 파일 원문 복원 |
+| 12 | `screen`, `gate` | `screen.sh apply`, 열기 직전 확인 | `screen.sh rollback` |
+| 13 | `open` | 정상 포트로 열기 | 없음 |
+| 14 | `daemons_on`, `public`, `verify` | 데몬, `public.sh apply`, 맥과 서버에서 확인 작업 1건씩 | 없음 |
+| 15 | `jobs_on`, `autopilots` | 맥 정기 작업, 정기 실행을 원본과 같은 일정·채팅으로 켬 | 없음 |
+
+- **`open` 전:** 실패, 60분 초과, 프로세스 종료, 맥 재부팅이면 모두 거꾸로 되돌린다. 1분마다 도는 감시 작업(`...-guard-<이름>`)이 끊긴 실행을 이어받고, 되돌리기가 실패하면 10번까지 다시 시도한다.
+- **`open` 뒤:** 자동으로 되돌리지 않는다. 남은 단계 중 할 수 있는 것은 계속하고 알린다. `open` 명령 자체가 실패했고 이슈·댓글·채팅·첨부에 새 글이 없으면 연 적이 없는 것으로 보고 되돌린다.
+- **알림:** 시작, 열림, 결과를 텔레그램으로 소리 없이 보낸다. Multica와 무관하다. 기록은 맥 `~/nexai/state/multica-migration/cutover-<이름>/journal.jsonl`.
+- **종료 코드:** 0 완료, 1 전부 되돌림, 2 되돌리기 중단(감시 작업이 재시도), 3 시작하지 않음, 4 열렸지만 확인할 단계가 있음.
+- **정지로 남는 것:** `$IDS`의 `jobs.stop`은 전환 뒤에도 꺼 둔다(`launchctl disable`, 재부팅해도 안 켜짐). `jobs.keep`은 건드리지 않는다. Multica를 쓰는데 목록에 없는 맥 작업이 생기면 사전 점검이 막는다.
+- **원본의 새 autopilot:** `$IDS`의 `autopilots`에 대상 ID, `create`, `drop` 중 하나가 없으면 사전 점검이 막는다.
+- 서버에 Go가 없어 채팅 비밀값 검사 도구는 `launch`가 맥에서 빌드해 보낸다. 아래 5단계의 `go run`은 서버에서 실행되지 않는다.
+
+### 스크립트 규격
+
+`accounts.sh`, `screen.sh`(서버), `public.sh`(맥)는 이 폴더에 두고 `check|apply|rollback`을 받는다. 성공은 종료 코드 0이다. `check`는 전환 전 상태에서 통과하고 아무것도 바꾸지 않는다. `rollback`은 `apply`를 하지 않았거나 중간에 끊겼어도 0이어야 한다. 환경변수는 `RUN`, `BACKUP`(0700)과 서버 쪽 `PROJECT`, `DIR`, `STAGE`, `STAGE_DB`, `VERIFY_PORT`다.
+
+### 예상 시간 (2026-12-24 기준)
+
+| 구간 | 예상 | 근거 |
+|---|---|---|
+| `ship` (서비스 유지) | 약 14분 | 첨부 7.8GB, 맥→서버 실측 9.4MB/s |
+| `drain` (새 작업만 멈춤) | 0~40분 | 40분 안에 0건이 안 되면 되돌린다 |
+| `source_stop`~`backup` | 약 6분 | 원본이 되살아나지 않는지 65초 대기, 원본 DB 덤프 실측 81초(1.4GB), 첨부 묶음 실측 99초(8.2GB), 해시 |
+| `stage`~`promote` | 약 9분 | 덤프 전송 약 2분, 이관·대조 약 5분, 새 볼륨 약 1분 (합성 실측에서 환산) |
+| `swap`~`open` | 약 5분 | 스스로 생기는 행이 없는지 120초 관찰 포함 |
+
+접속이 끊기는 시간은 `source_stop`부터 `open`까지 **약 20분**, 상한은 60분이다. 02:00에 시작하면 빠르면 02:35쯤, 늦어도 03:55 안에 열리거나 되돌리기를 시작한다.
+
+### 리허설
+
+```bash
+# 리눅스 Docker: 정상, 단계별 실패와 강제 종료, 시간 초과 등 43가지
+python3 runner_rehearsal.py --root <새 폴더> --selfhost ~/multica-selfhost --schema <schema.sql> --secret-tool <verify_chat_secrets>
+# 맥: 서버의 --remote 폴더에 pkg/history-import, pkg/vcs(위 바이너리), schema.sql을 먼저 둔다
+python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 경로>
+```
+
+- `runner_rehearsal.py`: DB, 백엔드, compose, 볼륨, 이관 도구는 실제이고 launchd, systemd, Multica CLI, ssh는 대역이다.
+- `runner_rehearsal_mac.py`: `launch`, launchd(1회 작업, 1분 감시, disable), 맥 기본 Python, 맥 Docker, ssh, 운영 원본과 같은 DB 구조까지 실제다. Multica CLI와 서버의 systemd·sudo는 대역이다. 점검 → 마지막 단계 실패 → 이관 중 강제 종료 → 정상을 한 환경에서 잇달아 돌린다.
+- 2026-12-24 결과: 앞의 것 43개 모두 PASS, 뒤의 것 `failed=0`. 실패와 강제 종료 뒤 양쪽 기기가 시작 전과 같았다.
+
+### 운영에서 실제로 실행해 본 적이 없는 것
+
+- 실제 Multica CLI로 봇 한도·런타임 변경, 정기 실행 생성과 켜기, 확인 작업 만들기. 명령과 옵션만 확인했다.
+- 서버의 실제 `systemctl disable --now`와 `systemd-run`(데몬, 러너, 브리지, `nex4078-pilot`), sudo로 하는 첨부 복사.
+- 실제 데몬이 새 서버에 붙어 작업을 받아 가는 것.
+- 전체 분량(첨부 7.8GB, DB 덤프 1.4GB)의 전송과 이관. 리허설은 이슈 40건, 첨부 12건이다.
+- 맥을 실제로 재부팅한 뒤 감시 작업이 이어받는 것. 강제 종료 뒤 이어받는 것까지 확인했다.
+- 텔레그램 발송. 읽기 요청으로 대화방만 확인했다.
+- `accounts.sh`, `screen.sh`, `public.sh`의 운영 `apply`. 리허설에서는 같은 규격의 대역을 썼다.
+
+### 전환 전후에 사람이 정해 둘 것
+
+- 자체 서버의 기존 봇에는 스킬이 붙어 있지 않다. 실행기는 스킬을 옮기지 않는다.
+- `workdir_reaper`, `task_archive_gc`, `codex_home_offload_guard`는 폴더를 지우는 도구이고 옛 작업 폴더를 가리킨다. ID를 자동으로 바꾸지 않고 전환 뒤 꺼 둔다. 새 폴더에 맞게 고치기 전까지 맥 디스크가 저절로 비워지지 않는다.
+- 원본에 대기 중이던 작업은 옮기지 않는다. 건수는 기록의 `queued_tasks_left`에 남는다.
+
 ## 꼭 지킬 것
 
 - **서버에서 `docker compose up`을 그냥 치지 않는다.** 서버 `.env`에는 이미지 지정이 없어 `ghcr.io/multica-ai/*:latest`로 바뀐다. `cutover.sh`는 실행 중인 이미지를 `$WORK/images.yml`에 고정해 쓴다.

@@ -33,6 +33,9 @@ jobs:
       - name: Test self-host env derivation
         run: bash scripts/selfhost-config.test.sh
 
+      - name: Test the cutover runner's rules
+        run: python3 -m unittest discover -s server/scripts/history-import/cutover -p 'test_*.py'
+
       - name: Verify reserved-slugs.ts is up to date
         # Re-runs the generator and fails on any drift from the
         # checked-in TypeScript output. The Go side embeds the JSON

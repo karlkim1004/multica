@@ -1,0 +1,72 @@
+{
+ "label": "co.nexai.nex4405-cutover",
+ "mac_home": "/Users/macmini16g256ssd",
+ "mac_python": "/usr/bin/python3",
+ "mac_path": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+ "go": "/opt/homebrew/bin/go",
+ "host": "admin@nexai-server-1",
+ "ssh": [
+  "ssh"
+ ],
+ "srv_prelude": "",
+ "srv_base": "/home/admin/multica-migration",
+ "srv_dir": "/home/admin/multica-selfhost",
+ "srv_inputs": "/home/admin/multica-migration/inputs",
+ "srv_profile": "nex3430-selfhost",
+ "project": "multica",
+ "backend_port": 8080,
+ "verify_port": 18099,
+ "expect_tag": "3792c765",
+ "srv_free_gb": 25,
+ "mac_free_gb": 15,
+ "pg_image": "pgvector/pgvector:pg17",
+ "source": {
+  "workspace": "4f5aea5a-329e-402f-90a5-152e1fac78ff",
+  "profile": "aido-candidate",
+  "daemon": "co.nexai.multica-daemon",
+  "postgres": "aido-candidate-postgres",
+  "backend": "aido-candidate-backend",
+  "uploads": "aido-candidate_aido_candidate_uploads",
+  "health": "http://127.0.0.1:8081/readyz"
+ },
+ "target_workspace": "3ef848ee-0f56-4d60-acb2-60115340dd22",
+ "mac_daemon": "co.nexai.multica-nex4332-selfhost",
+ "mac_profile": "nex4332-selfhost",
+ "mac_slots": 6,
+ "mac_profiles": [
+  "config.json",
+  "profiles/aido-candidate/config.json",
+  "profiles/gemini/config.json"
+ ],
+ "srv_units": [
+  "multica-daemon.service",
+  "nexai-runner.service",
+  "nexai-schedule-bridge.timer"
+ ],
+ "runner_cgroup": "/sys/fs/cgroup/system.slice/nexai-runner.service/cgroup.procs",
+ "pilot": {
+  "unit": "nex4078-pilot",
+  "profile": "nex3430-selfhost",
+  "args": "daemon start --foreground --daemon-id nex4078-pilot --device-name nex4078-linux --max-concurrent-tasks 8 --no-auto-update --profile nex3430-selfhost"
+ },
+ "not_migrated": [
+  "comment.source_task_id"
+ ],
+ "max_attachment_exceptions": 4,
+ "max_other_attachments": 0,
+ "min_users": 2,
+ "max_unlinked": 1,
+ "limit_seconds": 3600,
+ "drain_seconds": 2400,
+ "poll_seconds": 10,
+ "settle_seconds": 65,
+ "quiet_seconds": 120,
+ "probe_seconds": 600,
+ "hook_check_seconds": 120,
+ "hook_seconds": 300,
+ "undo_tries": 10,
+ "telegram_env": "nexai/state/telegram.env",
+ "notify_file": "",
+ "notify_issue": "",
+ "fail_at": ""
+}
