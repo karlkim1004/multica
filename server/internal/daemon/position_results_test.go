@@ -53,3 +53,26 @@ echo '{"groups":{"대기":[],"탈락":[{"company":"Example","position":"</positi
 		t.Fatal("failed reconciliation did not take the safe path")
 	}
 }
+
+func TestPositionStatusQuestion(t *testing.T) {
+	for _, message := range []string{
+		"아직 연락 기다리는 곳이 어디야?",
+		"회신 안 온 회사 알려줘",
+		"답 기다리고 있는 곳 정리해줘",
+		"지금 대기 중인 회사가 어디지",
+	} {
+		if !positionStatusQuestion.MatchString(message) {
+			t.Errorf("status question not detected: %q", message)
+		}
+	}
+	for _, message := range []string{
+		"안녕하세요",
+		"빌드 결과 기다리는 중이야",
+		"택배 연락 기다려",
+		"서버 응답 대기 중인 요청 확인해줘",
+	} {
+		if positionStatusQuestion.MatchString(message) {
+			t.Errorf("unrelated chat detected: %q", message)
+		}
+	}
+}

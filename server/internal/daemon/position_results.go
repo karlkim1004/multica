@@ -14,7 +14,10 @@ import (
 )
 
 var positionStatusQuestion = regexp.MustCompile(
-	`지원.{0,24}(현황|상태|결과|대기|진행|탈락|합격|어떻게|어디)|지원한|지원했던|지원했|떨어졌|서류.{0,12}(결과|합격|탈락)|(?:job|application|applications).{0,24}(status|results?|pending)`,
+	`지원.{0,24}(현황|상태|결과|대기|진행|탈락|합격|어떻게|어디)|지원한|지원했던|지원했|떨어졌|서류.{0,12}(결과|합격|탈락)|(?:job|application|applications).{0,24}(status|results?|pending)` +
+		// Questions about employers still to reply, without the word "지원".
+		`|(연락|회신|답변|답장|소식|답).{0,8}(기다리|기다린|안 ?온|안 ?왔|없는).{0,8}(곳|회사)` +
+		`|대기 ?(중인|인) ?(곳|회사)`,
 )
 
 const positionStatusUnavailable = "\n\n## 지원 현황 대조\n지원 원장과 공유 기억의 대조 결과를 읽을 수 없습니다. 지원 현황은 확인 필요로 안내하세요.\n"
