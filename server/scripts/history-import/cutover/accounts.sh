@@ -12,6 +12,11 @@ umask 077
 ADMIN_ROOT=$(cd "$(dirname "$DIR")" && pwd)
 ACCOUNT_INPUT=${ACCOUNT_INPUT:-$ADMIN_ROOT/multica-migration/stage11/accounts.tsv}
 ENV_FILE=${ENV_FILE:-$DIR/.env}
+SCREEN_ACCOUNTS_CURRENT=${SCREEN_ACCOUNTS_CURRENT:-$ADMIN_ROOT/.config/nexai-workbench-preview/accounts.json}
+SCREEN_ACCOUNTS_INPUT=${SCREEN_ACCOUNTS_INPUT:-$ADMIN_ROOT/multica-migration/stage11/screen-accounts.json}
+ACCOUNT_HOME_ROOT=${ACCOUNT_HOME_ROOT:-$ADMIN_ROOT/.local/share/nexai-workbench-preview/accounts}
+STAGE_ACCOUNTS_MANIFEST=${STAGE_ACCOUNTS_MANIFEST:-$BACKUP/screen-accounts.manifest.json}
+SCREEN_SERVER_URL=${SCREEN_SERVER_URL:-http://127.0.0.1:8080}
 
 action=${1:-}
 die() { echo "STOP: $*" >&2; exit 1; }
@@ -52,6 +57,7 @@ db_check() {
   [[ $STAGE_DB == nex4149_isolated ]] || die "refusing any database other than nex4149_isolated"
   case "$STAGE" in
     nex4149-postgres|nex4406-isolated) ;;
+    nex4406-rehearsal-*) [[ ${NEX4406_REHEARSAL:-} == 1 ]] || die "rehearsal container is not authorized" ;;
     *) die "refusing an unrecognized stage container" ;;
   esac
   docker exec "$STAGE" pg_isready -q -h 127.0.0.1 -U postgres -d "$STAGE_DB" || die "isolated database is not ready"
@@ -117,6 +123,11 @@ Path(sys.argv[2]).write_text("\n".join(out)+"\n")
 PY
   chmod 600 "$BACKUP/seed.sql"
   docker exec -i "$STAGE" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d "$STAGE_DB" < "$BACKUP/seed.sql" >/dev/null
+  python3 "$(dirname "$0")/stage_accounts.py" \
+    --input "$ACCOUNT_INPUT" --current "$SCREEN_ACCOUNTS_CURRENT" \
+    --output "$SCREEN_ACCOUNTS_INPUT" --manifest "$STAGE_ACCOUNTS_MANIFEST" \
+    --home-root "$ACCOUNT_HOME_ROOT" --server-url "$SCREEN_SERVER_URL" \
+    --container "$STAGE" --database "$STAGE_DB" apply
   python3 - "$ACCOUNT_INPUT" "$ENV_FILE" <<'PY'
 import sys
 from pathlib import Path
@@ -172,6 +183,11 @@ PY
     # snapshot therefore means no DB mutation happened; rollback is a no-op.
     [[ ! -f $BACKUP/seed.sql ]] || die "incomplete rollback snapshot after seed generation"
   fi
+  python3 "$(dirname "$0")/stage_accounts.py" \
+    --input "$ACCOUNT_INPUT" --current "$SCREEN_ACCOUNTS_CURRENT" \
+    --output "$SCREEN_ACCOUNTS_INPUT" --manifest "$STAGE_ACCOUNTS_MANIFEST" \
+    --home-root "$ACCOUNT_HOME_ROOT" --server-url "$SCREEN_SERVER_URL" \
+    --container "$STAGE" --database "$STAGE_DB" rollback
   if [[ -f $BACKUP/env.before ]]; then
     cp -p "$BACKUP/env.before" "$ENV_FILE" || die "environment rollback failed"
   fi

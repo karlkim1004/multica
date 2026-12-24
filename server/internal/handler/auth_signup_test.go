@@ -229,76 +229,86 @@ func TestGoogleLoginAfterAccountsScriptAndHistoryImport(t *testing.T) {
 	if testPool == nil {
 		t.Skip("DATABASE_URL is not configured")
 	}
-	email := strings.ToLower(os.Getenv("NEX4406_E2E_EMAIL"))
+	emails := strings.Split(strings.ToLower(os.Getenv("NEX4406_E2E_EMAILS")), ",")
+	if len(emails) == 1 && emails[0] == "" {
+		if email := strings.ToLower(os.Getenv("NEX4406_E2E_EMAIL")); email != "" {
+			emails = []string{email}
+		}
+	}
 	workspaceID := os.Getenv("NEX4406_E2E_WORKSPACE_ID")
-	if email == "" || workspaceID == "" {
-		t.Skip("NEX4406_E2E_EMAIL and NEX4406_E2E_WORKSPACE_ID are required for the cutover rehearsal")
+	if len(emails) == 0 || workspaceID == "" {
+		t.Skip("NEX4406_E2E_EMAILS and NEX4406_E2E_WORKSPACE_ID are required for the cutover rehearsal")
 	}
 	ctx := context.Background()
-	var userID, issueID string
-	if err := testPool.QueryRow(ctx, `
+	for _, email := range emails {
+		email = strings.TrimSpace(email)
+		var userID, issueID string
+		if err := testPool.QueryRow(ctx, `
 		SELECT u.id::text FROM "user" u JOIN member m ON m.user_id = u.id
 		WHERE lower(u.email) = $1 AND m.workspace_id = $2
-	`, email, workspaceID).Scan(&userID); err != nil {
-		t.Fatalf("find identity created by accounts.sh: %v", err)
-	}
-	if err := testPool.QueryRow(ctx, `
+		`, email, workspaceID).Scan(&userID); err != nil {
+			t.Fatalf("find identity created by accounts.sh: %v", err)
+		}
+		if err := testPool.QueryRow(ctx, `
 		SELECT id::text FROM issue
 		WHERE workspace_id = $1 AND creator_type = 'member' AND creator_id = $2
-		  AND title = 'NEX4406 synthetic imported history'
-	`, workspaceID, userID).Scan(&issueID); err != nil {
-		t.Fatalf("find history imported for precreated identity: %v", err)
-	}
-	var beforeUsers, beforeMembers, beforeIssues, beforeComments int
-	if err := testPool.QueryRow(ctx, `
+		  AND title LIKE 'NEX4406 synthetic imported history%'
+		ORDER BY created_at DESC LIMIT 1
+		`, workspaceID, userID).Scan(&issueID); err != nil {
+			t.Fatalf("find history imported for precreated identity: %v", err)
+		}
+		var beforeUsers, beforeMembers, beforeIssues, beforeComments int
+		if err := testPool.QueryRow(ctx, `
 		SELECT (SELECT count(*) FROM "user" WHERE lower(email) = $1),
 		       (SELECT count(*) FROM member WHERE user_id = $2 AND workspace_id = $3),
 		       (SELECT count(*) FROM issue WHERE id = $4 AND creator_id = $2),
 		       (SELECT count(*) FROM comment WHERE issue_id = $4 AND author_id = $2)
-	`, email, userID, workspaceID, issueID).Scan(&beforeUsers, &beforeMembers, &beforeIssues, &beforeComments); err != nil {
-		t.Fatalf("count imported identity/history before login: %v", err)
-	}
-	if beforeUsers != 1 || beforeMembers != 1 || beforeIssues != 1 || beforeComments != 1 {
-		t.Fatalf("before login rows = users:%d members:%d issues:%d comments:%d, want 1 each", beforeUsers, beforeMembers, beforeIssues, beforeComments)
-	}
+		`, email, userID, workspaceID, issueID).Scan(&beforeUsers, &beforeMembers, &beforeIssues, &beforeComments); err != nil {
+			t.Fatalf("count imported identity/history before login: %v", err)
+		}
+		if beforeUsers != 1 || beforeMembers != 1 || beforeIssues != 1 || beforeComments != 1 {
+			t.Fatalf("before login rows = users:%d members:%d issues:%d comments:%d, want 1 each", beforeUsers, beforeMembers, beforeIssues, beforeComments)
+		}
 
-	t.Setenv("GOOGLE_CLIENT_ID", "synthetic-client")
-	t.Setenv("GOOGLE_CLIENT_SECRET", "synthetic-secret")
-	t.Setenv("JWT_SECRET", "synthetic-jwt-secret-for-test-only")
-	previousClient := http.DefaultClient
-	http.DefaultClient = &http.Client{Transport: googleOAuthRoundTripper{email: email}}
-	t.Cleanup(func() { http.DefaultClient = previousClient })
-	h := newTestHandler(Config{AllowSignup: false})
-	h.Queries = db.New(testPool)
-	body, err := json.Marshal(GoogleLoginRequest{Code: "synthetic-code", RedirectURI: "http://localhost/callback"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "/auth/google", strings.NewReader(string(body)))
-	res := httptest.NewRecorder()
-	h.GoogleLogin(res, req)
-	if res.Code != http.StatusOK {
-		t.Fatalf("precreated Google login status = %d, want %d: %s", res.Code, http.StatusOK, res.Body.String())
-	}
-	var login LoginResponse
-	if err := json.NewDecoder(res.Body).Decode(&login); err != nil {
-		t.Fatalf("decode login response: %v", err)
-	}
-	if login.User.ID != userID || strings.ToLower(login.User.Email) != email {
-		t.Fatalf("login returned a different precreated identity")
-	}
-	var afterUsers, afterMembers, afterIssues, afterComments int
-	if err := testPool.QueryRow(ctx, `
+		t.Setenv("GOOGLE_CLIENT_ID", "synthetic-client")
+		t.Setenv("GOOGLE_CLIENT_SECRET", "synthetic-secret")
+		t.Setenv("JWT_SECRET", "synthetic-jwt-secret-for-test-only")
+		previousClient := http.DefaultClient
+		http.DefaultClient = &http.Client{Transport: googleOAuthRoundTripper{email: email}}
+		h := newTestHandler(Config{AllowSignup: false})
+		h.Queries = db.New(testPool)
+		body, err := json.Marshal(GoogleLoginRequest{Code: "synthetic-code", RedirectURI: "http://localhost/callback"})
+		if err != nil {
+			http.DefaultClient = previousClient
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/auth/google", strings.NewReader(string(body)))
+		res := httptest.NewRecorder()
+		h.GoogleLogin(res, req)
+		http.DefaultClient = previousClient
+		if res.Code != http.StatusOK {
+			t.Fatalf("precreated Google login status = %d, want %d: %s", res.Code, http.StatusOK, res.Body.String())
+		}
+		var login LoginResponse
+		if err := json.NewDecoder(res.Body).Decode(&login); err != nil {
+			t.Fatalf("decode login response: %v", err)
+		}
+		if login.User.ID != userID || strings.ToLower(login.User.Email) != email {
+			t.Fatalf("login returned a different precreated identity")
+		}
+		var afterUsers, afterMembers, afterIssues, afterComments int
+		if err := testPool.QueryRow(ctx, `
 		SELECT (SELECT count(*) FROM "user" WHERE lower(email) = $1),
 		       (SELECT count(*) FROM member WHERE user_id = $2 AND workspace_id = $3),
 		       (SELECT count(*) FROM issue WHERE id = $4 AND creator_id = $2),
 		       (SELECT count(*) FROM comment WHERE issue_id = $4 AND author_id = $2)
-	`, email, userID, workspaceID, issueID).Scan(&afterUsers, &afterMembers, &afterIssues, &afterComments); err != nil {
-		t.Fatalf("count imported identity/history after login: %v", err)
-	}
-	if afterUsers != beforeUsers || afterMembers != beforeMembers || afterIssues != beforeIssues || afterComments != beforeComments {
-		t.Fatalf("after login rows = users:%d members:%d issues:%d comments:%d; before=%d/%d/%d/%d",
-			afterUsers, afterMembers, afterIssues, afterComments, beforeUsers, beforeMembers, beforeIssues, beforeComments)
+		`, email, userID, workspaceID, issueID).Scan(&afterUsers, &afterMembers, &afterIssues, &afterComments); err != nil {
+			t.Fatalf("count imported identity/history after login: %v", err)
+		}
+		if afterUsers != beforeUsers || afterMembers != beforeMembers || afterIssues != beforeIssues || afterComments != beforeComments {
+			t.Fatalf("after login rows = users:%d members:%d issues:%d comments:%d; before=%d/%d/%d/%d",
+				afterUsers, afterMembers, afterIssues, afterComments, beforeUsers, beforeMembers, beforeIssues, beforeComments)
+		}
 	}
 }
 

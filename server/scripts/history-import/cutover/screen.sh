@@ -29,10 +29,8 @@ die() { echo "STOP: $*" >&2; exit 1; }
 sudo_run() { "$SUDO_CMD" -n "$@"; }
 
 validate_files() {
-  [[ $BACKUP == /* && $ACCOUNT_INPUT == /* && $SCREEN_CONFIG == /* && $SCREEN_SOURCE == /* ]] || die "paths must be absolute"
-  [[ -f $SCREEN_ACCOUNTS && -f $SCREEN_ENV_FILE && -f $SCREEN_ACCOUNTS_INPUT && -f $ACCOUNT_INPUT ]] || die "screen account files missing"
-  [[ -f $SCREEN_APP_SOURCE && -f $SCREEN_APP_TARGET ]] || die "reviewed screen source or app target missing"
-  [[ $(stat -c %a "$SCREEN_ACCOUNTS_INPUT") == 600 && $(stat -c %a "$ACCOUNT_INPUT") == 600 ]] || die "account input files must have mode 0600"
+  [[ $BACKUP == /* && $SCREEN_CONFIG == /* && $SCREEN_SOURCE == /* ]] || die "paths must be absolute"
+  [[ -f $SCREEN_ACCOUNTS && -f $SCREEN_ENV_FILE && -f $SCREEN_APP_TARGET ]] || die "current screen account files missing"
   [[ $(stat -c %a "$SCREEN_ACCOUNTS") == 600 && $(stat -c %a "$SCREEN_ENV_FILE") == 600 ]] || die "screen account and env files must have mode 0600"
 }
 
@@ -57,32 +55,63 @@ if not ((old_count == 1 and new_count == 1) or (old_count == 0 and new_count == 
 PY
 }
 
-validate_accounts() {
-  python3 - "$SCREEN_ACCOUNTS" "$SCREEN_ACCOUNTS_INPUT" "$SCREEN_ENV_FILE" "$ACCOUNT_INPUT" <<'PY'
-import json, re, sys
+validate_auth_config() {
+  local accounts=$1 envfile=$2 expected=$3 verify_url=${4:-}
+  PYTHONPATH="$(dirname "$SCREEN_APP_TARGET")${PYTHONPATH:+:$PYTHONPATH}" python3 - "$accounts" "$envfile" "$expected" "$verify_url" "$STAGE" "$STAGE_DB" <<'PY'
+import json, os, subprocess, sys, urllib.request
 from pathlib import Path
-target, incoming, env, db_input = map(Path, sys.argv[1:])
-current, new = json.loads(target.read_text()), json.loads(incoming.read_text())
-if not isinstance(current, dict) or not isinstance(new, dict) or len(new) != 2:
-    raise SystemExit("STOP: accounts files must be JSON objects; input must contain exactly two accounts")
-seen = set()
-required = {"salt", "password_hash", "home", "profile", "server_url", "workspace_id", "token", "writes", "google_email"}
-for account in new.values():
-    if not isinstance(account, dict) or not required.issubset(account):
-        raise SystemExit("STOP: invalid screen account")
-    if not isinstance(account["writes"], bool) or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", account["google_email"]):
-        raise SystemExit("STOP: invalid screen account settings")
-    seen.add(account["google_email"].lower())
-if len(seen) != 2:
-    raise SystemExit("STOP: duplicate Google account")
-db_emails = {line.split("\t")[0].lower() for line in db_input.read_text().splitlines() if line}
-if db_emails != seen:
-    raise SystemExit("STOP: screen accounts do not match the DB input")
-lines = env.read_text().splitlines()
-allow = next((line.partition("=")[2].strip().strip('"') for line in lines if line.startswith("NEXAI_GOOGLE_ALLOWED_EMAIL=")), None)
-if allow is None or {x.strip().lower() for x in allow.split(",") if x.strip()} != seen:
-    raise SystemExit("STOP: Google allowlist must match the two screen accounts")
-print("screen account inputs valid (2 accounts)")
+accounts_path, env_path, expected_path, verify_url, container, database = sys.argv[1:]
+def envfile(path):
+    values = {}
+    for raw in Path(path).read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        values[key.strip()] = value
+    return values
+env = envfile(env_path)
+os.environ.update(env)
+if expected_path == "-":
+    from web_auth import Auth, GoogleLogin
+    auth = Auth.load(accounts_path)
+    GoogleLogin.from_env(auth)
+    print("current screen auth config ok")
+    raise SystemExit(0)
+accounts = json.loads(Path(accounts_path).read_text())
+if not isinstance(accounts, dict) or len(accounts) != 2:
+    raise SystemExit("STOP: staged screen accounts must contain exactly two identities")
+emails = {str(item.get("google_email", "")).strip().lower() for item in accounts.values()}
+if len(emails) != 2 or "" in emails:
+    raise SystemExit("STOP: staged Google account mapping is invalid")
+env["NEXAI_GOOGLE_ALLOWED_EMAIL"] = ",".join(sorted(emails))
+os.environ.update(env)
+from web_auth import Auth, GoogleLogin
+auth = Auth.load(accounts_path)
+GoogleLogin.from_env(auth)
+rows = [line.split("\t") for line in Path(expected_path).read_text().splitlines()]
+if len(rows) != 2 or {row[0].lower() for row in rows if len(row) == 4} != emails:
+    raise SystemExit("STOP: staged screen accounts do not match staged database identities")
+sql_emails = ",".join("'" + row[0].lower().replace("'", "''") + "'" for row in rows)
+sql = f'SELECT lower(email) || chr(9) || id FROM "user" WHERE lower(email) IN ({sql_emails});'
+result = subprocess.run(["docker", "exec", "-i", container, "psql", "-XqAt", "-U", "postgres", "-d", database],
+                        input=sql, text=True, capture_output=True, check=True)
+expected = dict(line.split("\t", 1) for line in result.stdout.splitlines())
+if set(expected) != emails:
+    raise SystemExit("STOP: staged DB does not contain both expected users")
+for account in accounts.values():
+    base_url = verify_url.rstrip("/") if verify_url else account["server_url"].rstrip("/")
+    request = urllib.request.Request(base_url + "/api/me",
+             headers={"Authorization": "Bearer " + account["token"],
+                      "X-Workspace-ID": account["workspace_id"], "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=3) as response:
+        me = json.loads(response.read())
+    if me.get("id") != expected[str(account["google_email"]).lower()]:
+        raise SystemExit("STOP: staged token resolved to an unexpected user")
+print("staged Auth.load, GoogleLogin and both /api/me identities verified")
 PY
 }
 
@@ -118,9 +147,8 @@ PY
 
 check() {
   validate_files
-  validate_accounts
   validate_screen_source
-  validate_app_source
+  validate_auth_config "$SCREEN_ACCOUNTS" "$SCREEN_ENV_FILE" -
   command -v "$SUDO_CMD" >/dev/null || die "sudo command unavailable"
   command -v "$SERVE_CMD" >/dev/null || die "tailscale command unavailable"
   sudo_run true || die "noninteractive sudo is unavailable"
@@ -171,6 +199,10 @@ PY
 
 apply() {
   check
+  [[ -f $SCREEN_ACCOUNTS_INPUT && -f $ACCOUNT_INPUT && -f $SCREEN_APP_SOURCE ]] || die "staged accounts or reviewed screen source is missing"
+  [[ $(stat -c %a "$SCREEN_ACCOUNTS_INPUT") == 600 && $(stat -c %a "$ACCOUNT_INPUT") == 600 ]] || die "staged account input files must have mode 0600"
+  validate_app_source
+  validate_auth_config "$SCREEN_ACCOUNTS_INPUT" "$SCREEN_ENV_FILE" "$ACCOUNT_INPUT" "http://127.0.0.1:${VERIFY_PORT:-8080}"
   snapshot
   python3 - "$SCREEN_ACCOUNTS" "$SCREEN_ACCOUNTS_INPUT" "$SCREEN_ENV_FILE" <<'PY'
 import json, sys
@@ -197,6 +229,20 @@ PY
   sudo_run systemctl daemon-reload
   sudo_run systemctl restart nexai-workbench-preview
   sudo_run systemctl is-active --quiet nexai-workbench-preview
+  python3 - "${SCREEN_VERIFY_URL:-http://127.0.0.1:8765/}" <<'PY' >/dev/null 2>&1 \
+    || die "screen did not return HTTP within 30 seconds before route change"
+import sys, time, urllib.request
+deadline = time.monotonic() + 30
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SystemExit(1)
+    try:
+        with urllib.request.urlopen(sys.argv[1], timeout=min(1, remaining)) as response:
+            raise SystemExit(0 if response.status < 500 else 1)
+    except Exception:
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+PY
   for path in /api /ws /uploads /auth/google; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:8080$path" >/dev/null; done
   for path in /login /auth/callback /_next; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:3000$path" >/dev/null; done
   for path in /auth/google/start /auth/google/callback; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:8765$path" >/dev/null; done

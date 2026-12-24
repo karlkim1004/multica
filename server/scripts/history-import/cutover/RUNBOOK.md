@@ -269,29 +269,16 @@ curl -sS -D- -o /dev/null https://multica.nexai.co.kr/ws
 
 ### 사용자 계정 사전 생성 순서
 
-이메일 주소는 이 문서와 PR에 쓰지 않는다. 맥 원본의 Karen Castaneda 계정은 원본에서 최근 7일 댓글 138건이 확인됐으나 자체 서버 계정/`ALLOWED_EMAILS` 항목이 없었다. 이관기는 이메일이 같은 사용자만 연결하므로 순서가 중요하다. 기존 `kim@` 사용자도 같은 사전 점검 표에 포함한다.
+이메일 주소는 이 문서와 PR에 쓰지 않는다. 이관기는 이메일이 같은 사용자만 연결하므로 순서가 중요하다. 대상은 원본 워크스페이스의 대표님 Gmail owner와 Karen Gmail member이며, 입력 파일은 원본 멤버에서 가져온다.
 
-계정은 Google OAuth 전에 격리 DB에 만든다. 전환 전날 Mac에서 두 사람의 이메일·이름과 각자의 전용 CLI home/profile/token을 준비한다. 이 값들은 터미널에 입력하되 이메일·이름·token 입력은 숨김 입력이다. `prepare_accounts.py`는 대체 비밀번호 salt/hash를 무작위 생성하고, 이메일을 소문자로 정규화한 두 파일만 0600으로 저장한다. 이 파일들은 명령행 인자나 셸 기록에 값이 들어가지 않는다. CLI profile/token은 기존의 승인된 전용 사용자 자격증명에서 가져오며 대표님 계정 token을 재사용하지 않는다.
+계정과 CLI 토큰은 Google OAuth 전에 격리 DB에서 준비한다. `accounts.tsv`는 원본 워크스페이스 멤버를 읽기 전용으로 대조해 서버의 stage11에 이미 준비돼 있다. 이메일·이름·토큰을 Mac에서 다시 입력하지 않는다. `accounts.sh apply`가 사본 DB에 계정과 멤버십을 넣고, 현재 화면 `accounts.json`에서 대표님 계정을 그대로 옮긴 뒤 Karen용 PAT와 전용 home을 서버에서 만든다. 토큰 원문은 mode 0600 `screen-accounts.json` 안에만 저장하며 출력이나 명령행 인자에 넣지 않는다.
 
 ```bash
-STAGE_ROOT=~/nexai/state/multica-migration/stage11
-TGT=3ef848ee-0f56-4d60-acb2-60115340dd22
-python3 cutover/prepare_accounts.py --stage-root "$STAGE_ROOT" --workspace-id "$TGT"
-python3 - "$STAGE_ROOT" <<'PY'
-import sys
-from pathlib import Path
-for name in ("accounts.tsv", "screen-accounts.json"):
-    path = Path(sys.argv[1]) / name
-    print(f"{path.name}: mode {path.stat().st_mode & 0o777:03o}")
-PY
-# 각 파일이 600이어야 하며 도구는 내용이나 이메일을 출력하지 않는다.
-S=admin@nexai-server-1
-ssh "$S" 'install -d -m 700 /home/admin/multica-migration/stage11'
-scp -p "$STAGE_ROOT/accounts.tsv" "$STAGE_ROOT/screen-accounts.json" "$S:/home/admin/multica-migration/stage11/"
-ssh "$S" 'chmod 600 /home/admin/multica-migration/stage11/accounts.tsv /home/admin/multica-migration/stage11/screen-accounts.json'
+ssh admin@nexai-server-1 'stat -c "%a %n" /home/admin/multica-migration/stage11 /home/admin/multica-migration/stage11/accounts.tsv'
+# Must show directory mode 700 and accounts.tsv mode 600. Do not cat the private file.
 ```
 
-`accounts.tsv`는 두 행의 TSV(`email`, name, workspace UUID, role)이고, `screen-accounts.json`은 화면 `accounts.json`의 두 계정 객체다. JSON 객체는 화면 서버의 `web_auth.Auth.load` 필드(`salt`, `password_hash`, `home`, `profile`, `server_url`, `workspace_id`, `token`, `writes`, `google_email`)를 충족한다. 별도 전용 CLI home/profile/token이 각 계정에 하나씩 있어야 한다. 파일 내용이나 이메일은 출력·댓글·PR에 넣지 않는다. 검증에서 준비된 파일이 없으면 cutover를 시작하지 않는다.
+`accounts.tsv`는 두 행의 TSV(`email`, name, workspace UUID, role)다. `screen-accounts.json`은 `accounts.sh apply`가 생성하고 `web_auth.Auth.load` 필드 전체와 고유한 home/profile/token을 갖는다. 준비 전 `screen.sh check`는 현재 배포 `accounts.json`/`google.env`만 읽어 검증하며 생성될 파일을 요구하지 않는다. `screen.sh apply`는 사전 API 검증 뒤에만 서버 파일을 바꾼다.
 
 통합 실행기는 스크립트별 입력 경로를 전달하지 않는다. 두 스크립트는 `DIR`의 상위 디렉터리에서 `multica-migration/stage11`을 찾아 다음 파일을 기본 입력으로 사용한다. 443 적용 전에는 PR #118의 최종 `server.py`도 같은 디렉터리에 준비한다. 검증된 파일 SHA-256은 `addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d`다.
 
@@ -303,6 +290,12 @@ echo 'addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d  '"$STAGE
 ```
 
 `screen.sh` checks that the currently installed app is either the observed NEX-3784 predecessor (`82753ba2f578a40cffbc40a00400cefd352edcb7899bf40973529dfafc5b1aff`) or the PR #118 version. It atomically installs the staged PR #118 file and makes a 443-origin drop-in with the documented `ts.net:8443` → `ts.net` change. The command needs noninteractive `sudo -n`; preflight verifies it before any write. Rollback replays the saved 443 root route and verifies it against the saved JSON; 8443 is left untouched.
+
+전체 disposable 리허설은 임시 PostgreSQL 컨테이너와 실제 Go API backend를 만들고, 계정·이관 데이터를 적용합니다. `screen.sh`는 systemd/Tailscale 대역으로 실행하고, 두 PAT의 `/api/me`, 대역 토큰 교환을 사용한 두 Google 로그인, 두 번의 rollback을 확인합니다. 종료할 때 임시 컨테이너와 파일을 지웁니다. 고정된 검토 화면 소스를 받으려면 Docker와 인증된 `gh` CLI가 필요합니다.
+
+```bash
+python3 server/scripts/history-import/cutover/rehearse.py
+```
 
 ```bash
 export ACCOUNT_INPUT=/home/admin/multica-migration/stage11/accounts.tsv
