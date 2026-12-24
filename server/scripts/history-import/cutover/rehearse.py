@@ -3,7 +3,6 @@
 
 import hashlib
 import base64
-import http.server
 import base64
 import json
 import os
@@ -13,7 +12,6 @@ import secrets
 import socket
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
 import urllib.request
@@ -56,22 +54,6 @@ def wait_port(port, timeout=90):
     raise RuntimeError("disposable service did not start in time")
 
 
-def screen_probe_server(port):
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"ready")
-
-        def log_message(self, *_args):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server
-
-
 def screen_request(port, path, host="aido.nexai.co.kr", origin="https://aido.nexai.co.kr", cookie=None):
     headers = {"Host": host, "Origin": origin}
     if cookie:
@@ -80,7 +62,7 @@ def screen_request(port, path, host="aido.nexai.co.kr", origin="https://aido.nex
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *_args, **_kwargs):
             return None
-    opener = urllib.request.build_opener(NoRedirect)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
     try:
         response = opener.open(request, timeout=5)
     except urllib.error.HTTPError as exc:
@@ -291,7 +273,8 @@ def main():
         env = os.environ | {
             "PATH": f"{path_env}:{os.environ['PATH']}", "DIR": str(compose), "BACKUP": str(backup),
             "STAGE": db_container, "STAGE_DB": database, "NEX4406_REHEARSAL": "1",
-            "ACCOUNT_INPUT": str(accounts), "ENV_FILE": str(env_file), "SCREEN_ACCOUNTS_CURRENT": str(screen_accounts),
+            "ACCOUNT_INPUT": str(accounts), "ENV_FILE": str(env_file), "SCREEN_ACCOUNTS": str(screen_accounts),
+            "SCREEN_ACCOUNTS_CURRENT": str(screen_accounts),
             "SCREEN_ACCOUNTS_INPUT": str(stage / "screen-accounts.json"), "SCREEN_ENV_FILE": str(google_env),
             "ACCOUNT_HOME_ROOT": str(home_root), "SCREEN_SERVER_URL": f"http://127.0.0.1:{api_port}",
             "SCREEN_CONFIG": str(dropins / "zz-nex1957-443.conf"), "SCREEN_SOURCE": str(dropins / "nex3784-google.conf"),
@@ -300,6 +283,9 @@ def main():
             "SUDO_CMD": str(bin_dir / "sudo"), "FAKE_SERVE_STATE": str(serve),
             "VERIFY_PORT": str(api_port), "SCREEN_VERIFY_URL": f"http://127.0.0.1:{screen_port}/",
         }
+        cli = bin_dir / "multica"
+        cli.write_text("#!/bin/sh\nexit 0\n")
+        cli.chmod(0o700)
         baseline = {
             path: path.read_bytes()
             for path in (env_file, screen_accounts, google_env, app_dir / "server.py", serve)
@@ -312,8 +298,6 @@ def main():
              "-e", f"DATABASE_URL={db_url}", "-e", f"PORT={api_port}", "-e", "JWT_SECRET=rehearsal-only",
              IMAGE, "go", "run", "./cmd/server"])
         wait_port(api_port)
-        server = screen_probe_server(screen_port)
-
         by_email = dict(line.split("\t", 1) for line in psql(db_container, database,
             f"SELECT email || chr(9) || id FROM \"user\" WHERE email IN ('{owner_email}','{member_email}');").splitlines())
         user_ids = [by_email[owner_email], by_email[member_email]]
@@ -332,40 +316,34 @@ def main():
             raise RuntimeError("invalid staged token did not stop before touching the 443 route")
         staged_accounts.write_bytes(valid_staged)
         staged_accounts.chmod(0o600)
-        for _ in range(2):
-            run(["bash", CUTOVER / "screen.sh", "apply"], env=env)
-        if "--https-origin https://aido.nexai.co.kr" not in (dropins / "zz-nex1957-443.conf").read_text():
-            raise RuntimeError("screen apply did not install the public AIDO origin")
-        server.shutdown()
-        server.server_close()
-        server = None
-        cli = bin_dir / "multica"
-        cli.write_text("#!/bin/sh\nexit 0\n")
-        cli.chmod(0o700)
         screen_env = os.environ | {
             "NEXAI_GOOGLE_CLIENT_ID": "synthetic-client",
             "NEXAI_GOOGLE_CLIENT_SECRET": "synthetic-secret",
             "NEXAI_GOOGLE_ALLOWED_EMAIL": f"{owner_email},{member_email}",
         }
-        live_screen = subprocess.Popen([
-            "python3", app_dir / "server.py", "--auth-config", screen_accounts,
+        server = subprocess.Popen([
+            "python3", app_dir / "server.py", "--auth-config", staged_accounts,
             "--https-origin", "https://aido.nexai.co.kr", "--google-env", "--google-only",
             "--cli-binary", cli, "--port", str(screen_port),
         ], cwd=app_dir, env=screen_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_port(screen_port)
-        try:
-            root_status, root_location, _, _ = screen_request(screen_port, "/")
-            page_status, _, _, _ = screen_request(screen_port, "/nexai/issues")
-            if root_status != 302 or root_location != "/nexai/issues" or page_status != 200:
-                raise RuntimeError("public Host did not receive the expected issue-board responses")
-            for _identity in (owner_email, member_email):
-                status, location, _, _ = screen_request(screen_port, "/auth/google/start")
-                callback = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query).get("redirect_uri", [""])[0]
-                if status != 302 or callback != "https://aido.nexai.co.kr/auth/google/callback":
-                    raise RuntimeError("Google login did not use the public AIDO callback origin")
-        finally:
-            live_screen.terminate()
-            live_screen.wait(timeout=10)
+        for _ in range(2):
+            run(["bash", CUTOVER / "screen.sh", "apply"], env=env)
+        if "--https-origin https://aido.nexai.co.kr" not in (dropins / "zz-nex1957-443.conf").read_text():
+            raise RuntimeError("screen apply did not install the public AIDO origin")
+        wait_port(screen_port)
+        root_status, root_location, _, _ = screen_request(screen_port, "/")
+        page_status, _, _, _ = screen_request(screen_port, "/nexai/issues")
+        if root_status != 302 or root_location != "/nexai/issues" or page_status != 200:
+            raise RuntimeError("public Host did not receive the expected issue-board responses")
+        for _identity in (owner_email, member_email):
+            status, location, _, _ = screen_request(screen_port, "/auth/google/start")
+            callback = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query).get("redirect_uri", [""])[0]
+            if status != 302 or callback != "https://aido.nexai.co.kr/auth/google/callback":
+                raise RuntimeError("Google login did not use the public AIDO callback origin")
+        routes = json.loads(serve.read_text())["Web"]["https://screen.test:443"]["Handlers"]
+        if routes.get("/api/dashboard", {}).get("Proxy") != "http://127.0.0.1:3000/api/dashboard":
+            raise RuntimeError("dashboard API route did not remain on the frontend")
         run(["docker", "run", "--rm", "--network", "host", *go_mounts, "-e", f"DATABASE_URL={db_url}",
              "-e", f"NEX4406_E2E_EMAILS={owner_email},{member_email}", "-e", f"NEX4406_E2E_WORKSPACE_ID={workspace}",
              IMAGE, "go", "test", "./internal/handler", "-run",
@@ -374,6 +352,9 @@ def main():
             env=os.environ | {"PATH": f"{path_env}:{os.environ['PATH']}", "NEX4406_DB_CONTAINER": db_container})
         for _ in range(2):
             run(["bash", CUTOVER / "screen.sh", "rollback"], env=env)
+        server.terminate()
+        server.wait(timeout=10)
+        server = None
         rollback_screen = subprocess.Popen([
             "python3", app_dir / "server.py", "--auth-config", screen_accounts,
             "--https-origin", "https://nexai-server-1.tail96baca.ts.net:8443",
@@ -384,14 +365,13 @@ def main():
             "NEXAI_GOOGLE_ALLOWED_EMAIL": owner_email,
         }, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_port(screen_port)
-        try:
-            rollback_status, rollback_location, _, _ = screen_request(
-                screen_port, "/", host="nexai-server-1.tail96baca.ts.net:8443", origin="")
-            if rollback_status != 302 or rollback_location != "/nexai/issues":
-                raise RuntimeError("rollback did not restore the original 8443 screen response")
-        finally:
-            rollback_screen.terminate()
-            rollback_screen.wait(timeout=10)
+        rollback_status, rollback_location, _, _ = screen_request(
+            screen_port, "/", host="nexai-server-1.tail96baca.ts.net:8443", origin="")
+        if rollback_status != 302 or rollback_location != "/nexai/issues":
+            raise RuntimeError("rollback did not restore the original 8443 screen response")
+        rollback_screen.terminate()
+        rollback_screen.wait(timeout=10)
+        rollback_screen = None
         for _ in range(2):
             run(["bash", CUTOVER / "accounts.sh", "rollback"], env=env)
         for path, content in baseline.items():
@@ -403,7 +383,11 @@ def main():
         print("NEX-4406 disposable account→import→screen→two first Google logins and double rollback passed")
     finally:
         if server:
-            server.shutdown()
+            server.terminate()
+            server.wait(timeout=10)
+        if "rollback_screen" in locals() and rollback_screen:
+            rollback_screen.terminate()
+            rollback_screen.wait(timeout=10)
         run(["docker", "rm", "-f", api_container], check=False, capture=True)
         run(["docker", "rm", "-f", db_container], check=False, capture=True)
         shutil.rmtree(root, ignore_errors=True)

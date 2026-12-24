@@ -131,6 +131,7 @@ def entries(port):
     return out
 routes_443 = entries(443)
 expected_new = {
+    ("/api/dashboard", "http://127.0.0.1:3000/api/dashboard"),
     ("/api", "http://127.0.0.1:8080/api"), ("/ws", "http://127.0.0.1:8080/ws"),
     ("/uploads", "http://127.0.0.1:8080/uploads"), ("/auth/google", "http://127.0.0.1:8080/auth/google"),
     ("/login", "http://127.0.0.1:3000/login"), ("/auth/callback", "http://127.0.0.1:3000/auth/callback"),
@@ -231,19 +232,32 @@ PY
   sudo_run systemctl is-active --quiet nexai-workbench-preview
   python3 - "${SCREEN_VERIFY_URL:-http://127.0.0.1:8765/}" <<'PY' >/dev/null 2>&1 \
     || die "screen did not return HTTP within 30 seconds before route change"
-import sys, time, urllib.request
+import sys, time, urllib.error, urllib.request
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 deadline = time.monotonic() + 30
 while True:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise SystemExit(1)
     try:
-        with urllib.request.urlopen(sys.argv[1], timeout=min(1, remaining)) as response:
-            raise SystemExit(0 if response.status < 500 else 1)
-    except Exception:
+        request = urllib.request.Request(sys.argv[1], headers={"Host": "aido.nexai.co.kr"})
+        with opener.open(request, timeout=min(1, remaining)) as response:
+            status = response.status
+    except urllib.error.HTTPError as response:
+        status = response.code
+    if 200 <= status < 400:
+        raise SystemExit(0)
+    else:
         time.sleep(min(0.5, max(0, deadline - time.monotonic())))
 PY
-  for path in /api /ws /uploads /auth/google; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:8080$path" >/dev/null; done
+  for path in /api/dashboard /api /ws /uploads /auth/google; do
+    target=http://127.0.0.1:8080$path
+    [[ $path == /api/dashboard ]] && target=http://127.0.0.1:3000$path
+    sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "$target" >/dev/null
+  done
   for path in /login /auth/callback /_next; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:3000$path" >/dev/null; done
   for path in /auth/google/start /auth/google/callback; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:8765$path" >/dev/null; done
   sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path=/ http://127.0.0.1:8765 >/dev/null
