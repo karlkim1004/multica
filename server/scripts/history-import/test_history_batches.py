@@ -14,6 +14,43 @@ def new():
     return str(uuid4())
 
 
+class ChatSecretBuildTest(unittest.TestCase):
+    def test_imports_secrets_only_for_sessions_that_migrate(self):
+        source_ws, target_ws, source_user, target_user, unlinked_user = (new() for _ in range(5))
+        source_agent, target_agent, session, skipped_session = (new() for _ in range(4))
+        kept_secret, skipped_secret = new(), new()
+        rows = {name: [] for name in (
+            "project", "issue_label", "issue_to_label", "issue_subscriber", "issue", "comment",
+            "chat_session", "chat_secret", "chat_message", "attachment", "agent")}
+        rows["agent"] = [dict(id=source_agent, name="agent", created_at="2026-01-01T00:00:00Z")]
+        rows["chat_session"] = [
+            dict(id=session, creator_id=source_user, agent_id=source_agent, title="s", status="active",
+                 created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z"),
+            dict(id=skipped_session, creator_id=unlinked_user, agent_id=source_agent, title="s2",
+                 status="active", created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z"),
+        ]
+        rows["chat_secret"] = [
+            dict(id=kept_secret, chat_session_id=session, ciphertext_hex="010203",
+                 created_at="2026-01-01T00:00:00Z"),
+            dict(id=skipped_secret, chat_session_id=skipped_session, ciphertext_hex="040506",
+                 created_at="2026-01-01T00:00:00Z"),
+        ]
+        target = dict(workspace=target_ws, issue_counter=0,
+                      agents=[dict(id=target_agent, name="agent")], members=[target_user],
+                      labels=[], issues=[])
+        mapping = dict(target_workspace=target_ws, users={source_user: target_user},
+                       unlinked_users=[unlinked_user], agents={source_agent: target_agent})
+        with tempfile.TemporaryDirectory() as root:
+            built = build(rows, target, mapping, [], Path(root))
+
+        self.assertEqual(built[1]["chat_secret"], [dict(
+            id=kept_secret, workspace_id=target_ws, chat_session_id=session,
+            ciphertext_hex="010203", created_at="2026-01-01T00:00:00Z")])
+        self.assertEqual(built[6]["source"]["chat_secret"], 2)
+        self.assertEqual(built[6]["planned"]["chat_secret"], 1)
+        self.assertEqual(built[6]["identity_exceptions"]["chat_secret"], 1)
+
+
 class NumberConflictTest(unittest.TestCase):
     def test_target_issues_move_above_source_and_none_are_removed(self):
         source = [{"id": new(), "number": n} for n in (1, 2, 40)]
@@ -37,6 +74,7 @@ class FullHistoryTest(unittest.TestCase):
         old_agents = [new() for _ in range(12)]
         kept_issue, foreign_issue, comment = new(), new(), new()
         parent, child, session, lost_session, message, lost_message = (new() for _ in range(6))
+        secret, lost_secret = new(), new()
         linked, orphan, missing, lost_chat_file = (new() for _ in range(4))
         sibling, unassigned, squad, project, verified = (new() for _ in range(5))
         bug, fresh, target_bug, target_extra, old_comment = (new() for _ in range(5))
@@ -102,6 +140,9 @@ INSERT INTO issue_subscriber (issue_id, user_type, user_id, reason) VALUES
 INSERT INTO chat_session (id, workspace_id, agent_id, creator_id, title) VALUES
  ('{session}', '{source_ws}', '{old_agents[1]}', '{source_member}', 's'),
  ('{lost_session}', '{source_ws}', '{old_agents[1]}', '{stranger}', 's');
+INSERT INTO chat_secret (secret_ref, workspace_id, chat_session_id, ciphertext) VALUES
+ ('{secret}', '{source_ws}', '{session}', decode('010203', 'hex')),
+ ('{lost_secret}', '{source_ws}', '{lost_session}', decode('040506', 'hex'));
 INSERT INTO chat_message (id, chat_session_id, role, content) VALUES
  ('{message}', '{session}', 'assistant', 'a'), ('{lost_message}', '{lost_session}', 'user', 'u');
 {file_row(linked, 3, issue_id=child)}
@@ -127,6 +168,7 @@ DELETE FROM history_import_isolation WHERE purpose = 'NEX-4149:{marker}';
             (tmp / "dump.jsonl").write_text(sql(dump_sql(source_ws)))
             rows, counts = read_dump(tmp / "dump.jsonl")
             self.assertEqual(counts["attachment"], 4)
+            self.assertEqual(counts["chat_secret"], 2)
             target = json.loads(next(line for line in sql(target_sql(target_ws)).splitlines()
                                      if line.startswith("{")))
             mapping = dict(target_workspace=target_ws, users={source_member: target_member},
@@ -160,10 +202,12 @@ DELETE FROM history_import_isolation WHERE purpose = 'NEX-4149:{marker}';
             self.assertEqual(report["attachment_without_parent"], 1)
             self.assertEqual(report["attachment_404_exceptions"], 1)
             self.assertEqual(report["identity_exceptions"],
-                             {"chat_session": 1, "chat_message": 1, "attachment": 1})
+                             {"chat_session": 1, "chat_secret": 1, "chat_message": 1, "attachment": 1})
+            self.assertEqual(report["source"]["chat_secret"], 2)
+            self.assertEqual(report["planned"]["chat_secret"], 1)
             self.assertEqual(report["unlinked_member_rows_kept"], {"attachment": 2, "issue": 1})
-            # prepare + 13 one-row batches + 3 label links + 1 subscriber + ledger
-            self.assertEqual(report["batches"], 19)
+            # prepare + 14 one-row batches + 3 label links + 1 subscriber + ledger
+            self.assertEqual(report["batches"], 20)
 
             # Source rows share the database here, so move them away before importing.
             sql(f"DELETE FROM workspace WHERE id = '{source_ws}';")
@@ -185,11 +229,12 @@ ORDER BY 1;""")
 
             before = table_counts()
             first = run_batches("apply", tmp / "out", uploads, files)
-            self.assertEqual(first["inserted"], 29)  # 12 agents + 13 history rows + 4 links
+            self.assertEqual(first["inserted"], 30)  # includes one encrypted chat secret
             # No other table gains a row: no inbox, task, wake-up or activity side effects.
             changed = {line.split("=")[0] for line in set(table_counts().splitlines()) - set(before.splitlines())}
             self.assertEqual(changed, {"agent", "project", "issue_label", "issue", "comment", "chat_session",
-                                       "chat_message", "attachment", "issue_to_label", "issue_subscriber"})
+                                       "chat_secret", "chat_message", "attachment", "issue_to_label", "issue_subscriber"})
+            self.assertEqual(sql(f"SELECT count(*) FROM chat_secret WHERE secret_ref = '{secret}' AND ciphertext = decode('010203', 'hex');"), "1")
             # Only the deployed schema has parent wake-up events.
             events = (f"SELECT count(*) FROM issue_child_event WHERE workspace_id = '{target_ws}';"
                       if sql("SELECT to_regclass('issue_child_event') IS NOT NULL;") == "t" else "SELECT 0;")
@@ -250,9 +295,9 @@ SELECT (SELECT count(*) FROM history_import_row) + (SELECT count(*) FROM history
 """).splitlines(), ["0", f"{kept_issue}|1", "1", "1", "0"])
 
             # The same plan applies again and rolls back cleanly in one pass.
-            self.assertEqual(run_batches("apply", tmp / "out", uploads, files)["inserted"], 29)
+            self.assertEqual(run_batches("apply", tmp / "out", uploads, files)["inserted"], 30)
             again = run_batches("rollback", tmp / "out", uploads)
-            self.assertEqual(again["deleted"], 29)
+            self.assertEqual(again["deleted"], 30)
             self.assertEqual(table_counts(), before)
             self.assertEqual(sql(events), "0")
             self.assertFalse(any((uploads / "history-import-v2").rglob("*.meta.json")))
