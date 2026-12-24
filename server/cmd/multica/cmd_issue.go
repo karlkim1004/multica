@@ -111,6 +111,13 @@ var issuePullRequestsCmd = &cobra.Command{
 	RunE:    runIssuePullRequests,
 }
 
+var issueTimelineCmd = &cobra.Command{
+	Use:   "timeline <id>",
+	Short: "List an issue's comments and activity (who changed what), oldest first",
+	Args:  exactArgs(1),
+	RunE:  runIssueTimeline,
+}
+
 var issueChildrenCmd = &cobra.Command{
 	Use:     "children <id>",
 	Aliases: []string{"subissues"},
@@ -167,6 +174,16 @@ var issueCommentAddCmd = &cobra.Command{
 	Short: "Add a comment to an issue",
 	Args:  exactArgs(1),
 	RunE:  runIssueCommentAdd,
+}
+
+var issueCommentUpdateCmd = &cobra.Command{
+	Use:   "update <comment-id>",
+	Short: "Update a comment body from a UTF-8 file",
+	Long: `Update a comment body as the author or a workspace owner/admin.
+Use --suppress-agent-id for each agent to exclude from new runs.
+The server may cancel existing runs triggered by the edited comment.`,
+	Args: exactArgs(1),
+	RunE: runIssueCommentUpdate,
 }
 
 var issueCommentDeleteCmd = &cobra.Command{
@@ -295,6 +312,7 @@ func init() {
 	issueCmd.AddCommand(issueGetCmd)
 	issueCmd.AddCommand(issuePullRequestsCmd)
 	issueCmd.AddCommand(issueChildrenCmd)
+	issueCmd.AddCommand(issueTimelineCmd)
 	issueCmd.AddCommand(issueCreateCmd)
 	issueCmd.AddCommand(issueUpdateCmd)
 	issueCmd.AddCommand(issueAssignCmd)
@@ -310,6 +328,7 @@ func init() {
 
 	issueCommentCmd.AddCommand(issueCommentListCmd)
 	issueCommentCmd.AddCommand(issueCommentAddCmd)
+	issueCommentCmd.AddCommand(issueCommentUpdateCmd)
 	issueCommentCmd.AddCommand(issueCommentDeleteCmd)
 	issueCommentCmd.AddCommand(issueCommentResolveCmd)
 	issueCommentCmd.AddCommand(issueCommentUnresolveCmd)
@@ -336,6 +355,7 @@ func init() {
 	// issue pull-requests
 	issuePullRequestsCmd.Flags().String("output", "table", "Output format: table or json")
 
+	issueTimelineCmd.Flags().String("output", "json", "Output format: json")
 	issueChildrenCmd.Flags().String("output", "table", "Output format: table or json")
 	issueChildrenCmd.Flags().Bool("full-id", false, "Show full UUIDs in table output")
 
@@ -429,6 +449,11 @@ func init() {
 	issueCommentAddCmd.Flags().String("verified-ref", "", "Commit/ref verified by a structured validator verdict")
 	issueCommentAddCmd.Flags().String("criteria-version", "", "Acceptance-criteria version verified by a structured validator verdict")
 	issueCommentAddCmd.Flags().String("output", "json", "Output format: table or json")
+
+	// issue comment update
+	issueCommentUpdateCmd.Flags().String("content-file", "", "Read replacement content verbatim from a UTF-8 file (required)")
+	issueCommentUpdateCmd.Flags().StringSlice("suppress-agent-id", nil, "Agent UUID to exclude from new comment-triggered runs (repeatable)")
+	issueCommentUpdateCmd.Flags().String("output", "json", "Output format: table or json")
 
 	// issue comment resolve/unresolve
 	issueCommentResolveCmd.Flags().String("output", "json", "Output format: table or json")
@@ -611,6 +636,30 @@ func runIssuePullRequests(cmd *cobra.Command, args []string) error {
 	prs, _ := result["pull_requests"].([]any)
 	printIssuePullRequestsTable(normalizePullRequestList(prs))
 	return nil
+}
+
+func runIssueTimeline(cmd *cobra.Command, args []string) error {
+	if output, _ := cmd.Flags().GetString("output"); output != "json" {
+		return fmt.Errorf("unsupported output format %q: only json is available", output)
+	}
+	client, err := newAPIClient(cmd)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := cli.APIContext(context.Background())
+	defer cancel()
+
+	issueRef, err := resolveIssueRef(ctx, client, args[0])
+	if err != nil {
+		return fmt.Errorf("resolve issue: %w", err)
+	}
+
+	var entries []map[string]any
+	if err := client.GetJSON(ctx, "/api/issues/"+url.PathEscape(issueRef.ID)+"/timeline", &entries); err != nil {
+		return fmt.Errorf("list issue timeline: %w", err)
+	}
+	return cli.PrintJSON(os.Stdout, entries)
 }
 
 func normalizePullRequestList(raw []any) []map[string]any {
@@ -1516,6 +1565,10 @@ func runIssueCommentAdd(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("--content, --content-stdin, or --content-file is required")
 	}
 
+	if err := checkCommentMemoryAction(cmd.Context(), content); err != nil {
+		return err
+	}
+
 	client, err := newAPIClient(cmd)
 	if err != nil {
 		return err
@@ -1616,6 +1669,51 @@ func runIssueCommentDelete(cmd *cobra.Command, args []string) error {
 
 	fmt.Fprintf(os.Stderr, "Comment %s deleted.\n", args[0])
 	return nil
+}
+
+func runIssueCommentUpdate(cmd *cobra.Command, args []string) error {
+	filePath, _ := cmd.Flags().GetString("content-file")
+	if filePath == "" {
+		return fmt.Errorf("--content-file is required")
+	}
+	content, err := os.ReadFile(filePath)
+	if err != nil {
+		return fmt.Errorf("read --content-file: %w", err)
+	}
+	if len(content) == 0 || !utf8.Valid(content) {
+		return fmt.Errorf("--content-file must contain non-empty UTF-8 text")
+	}
+	suppressAgentIDs, _ := cmd.Flags().GetStringSlice("suppress-agent-id")
+	for _, id := range suppressAgentIDs {
+		if _, err := util.ParseUUID(id); err != nil {
+			return fmt.Errorf("--suppress-agent-id requires a valid agent UUID: %w", err)
+		}
+	}
+
+	client, err := newAPIClient(cmd)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := cli.APIContext(cmd.Context())
+	defer cancel()
+
+	body := struct {
+		Content          string   `json:"content"`
+		SuppressAgentIDs []string `json:"suppress_agent_ids,omitempty"`
+	}{Content: string(content), SuppressAgentIDs: suppressAgentIDs}
+	var result map[string]any
+	path := "/api/comments/" + url.PathEscape(args[0])
+	if err := client.PutJSON(ctx, path, body, &result); err != nil {
+		return fmt.Errorf("update comment: %w", err)
+	}
+
+	output, _ := cmd.Flags().GetString("output")
+	if output == "table" {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Comment %s updated.\n", args[0])
+		return nil
+	}
+	return cli.PrintJSON(cmd.OutOrStdout(), result)
 }
 
 func runIssueCommentResolve(cmd *cobra.Command, args []string) error {

@@ -70,6 +70,18 @@ In the final issue comment, include the PR URL when a PR exists. If the task did
 not produce a PR because no code changed or the user asked not to create one, say
 that explicitly.
 
+## Reading who changed an issue
+
+```bash
+multica issue timeline <issue-id> --output json
+```
+
+Returns comments and activity, oldest first. A status change is an entry with
+`type: "activity"`, `action: "status_changed"`, `details.from` / `details.to`,
+and `actor_type` (`member`, `agent`, or `system`). Scripts that run with a
+member token are recorded as `member`, so `member` alone does not prove that a
+person acted.
+
 ## Reading a linked PR's real state
 
 When a step depends on PR state, query Multica's link table — do not infer it
@@ -134,8 +146,11 @@ A status change is not cosmetic — the server enqueues or skips agent work base
 on it. These are the contracts, not advice:
 
 - **`backlog`** parks an agent-assigned issue: the assignee is set but no task
-  fires. Moving `backlog → todo` (or any non-done/non-cancelled status) enqueues
-  the assigned agent then.
+  fires. Moving `backlog → todo` (or another active status) can enqueue the
+  assigned agent.
+- **`blocked`** parks new assignments. Moving an already-assigned issue from
+  `blocked` to `todo` can enqueue its agent through the status trigger. That
+  trigger skips self-calls and agents that already have a pending task.
 - **`in_review`** is an accepted issue status. Some workflows use it while a PR
   is open and awaiting review; moving to it is an explicit mutation.
 - **`done`** on a child issue posts a system comment on its parent. If a PR
@@ -146,8 +161,8 @@ on it. These are the contracts, not advice:
 ## Sub-issues: `todo` starts work now, `backlog` parks it
 
 On an agent-assigned issue, create status decides whether the assignee fires
-immediately. A non-backlog status (e.g. `todo`) enqueues the agent at create
-time; `backlog` sets the assignee without triggering.
+immediately. An active status such as `todo` can enqueue the agent at create
+time. The statuses `backlog`, `blocked`, `done`, and `cancelled` park assignments.
 
 Parallel children — all start now:
 

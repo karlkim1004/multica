@@ -24,7 +24,12 @@ const LEGACY_ROUTE_SEGMENTS = new Set([
   "settings",
 ]);
 
-const NEXAI_LEGACY_HOST = "multica.nexai.co.kr";
+const NEXAI_REDIRECT_HOSTS = new Set(
+  (process.env.NEXAI_REDIRECT_HOSTS ?? "multica.nexai.co.kr,nexai-server-1.tail96baca.ts.net")
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean),
+);
 const NEXAI_MARKETING_URL = "https://nexai.co.kr";
 const LOGGED_IN_COOKIE = "multica_logged_in";
 
@@ -74,7 +79,8 @@ export function proxy(req: NextRequest) {
   const host = req.headers.get("host")?.split(":")[0];
 
   if (
-    host === NEXAI_LEGACY_HOST &&
+    host &&
+    NEXAI_REDIRECT_HOSTS.has(host.toLowerCase()) &&
     !req.cookies.get(LOGGED_IN_COOKIE)?.value &&
     !isNexaiRedirectExemptPath(pathname) &&
     wantsDocument(req)

@@ -62,6 +62,7 @@ function ResetCountdown({ data }: { data: LlmLimitStatus }) {
   const providers = [
     ["C", weeklyFirstReset(now, data.seven_day_resets_at, data.sonnet_resets_at, data.five_hour_resets_at)],
     ["G", weeklyFirstReset(now, data.gpt_seven_resets_at, data.gpt_five_resets_at)],
+    ["Gm", weeklyFirstReset(now, data.gemini_seven_resets_at, data.gemini_five_resets_at)],
   ] as const;
   return (
     <div
@@ -110,6 +111,12 @@ export function retainKnownQuota(previous: LlmLimitStatus | undefined, current: 
     result.gpt_last_observed_at ??= previous?.gpt_last_observed_at;
     if (result.gpt_five_hour_pct !== null || result.gpt_seven_day_pct !== null) result.gpt_status = current.gpt_status === "available" ? "stale" : current.gpt_status ?? "unavailable";
   }
+  if (current.gemini_five_hour_pct === null || current.gemini_seven_day_pct === null) {
+    result.gemini_five_hour_pct ??= previous?.gemini_five_hour_pct ?? null;
+    result.gemini_seven_day_pct ??= previous?.gemini_seven_day_pct ?? null;
+    result.gemini_last_observed_at ??= previous?.gemini_last_observed_at;
+    if (result.gemini_five_hour_pct !== null || result.gemini_seven_day_pct !== null) result.gemini_status = current.gemini_status === "available" ? "stale" : current.gemini_status ?? "unavailable";
+  }
   return result;
 }
 
@@ -130,22 +137,29 @@ export function LlmRemainingBadge({ className }: { className?: string }) {
   const claudeSevenDayRemaining = limitingRemaining(data.seven_day_pct, data.sonnet_pct);
   const gptFiveHourRemaining = remainingFromUsage(data.gpt_five_hour_pct);
   const gptSevenDayRemaining = remainingFromUsage(data.gpt_seven_day_pct);
+  const geminiFiveHourRemaining = remainingFromUsage(data.gemini_five_hour_pct);
+  const geminiSevenDayRemaining = remainingFromUsage(data.gemini_seven_day_pct);
 
   const ariaLabel = [
     `채팅 LLM 잔량: Claude 5시간 ${compactRemainingLabel(claudeFiveHourRemaining)}`,
     `Claude 1주 ${compactRemainingLabel(claudeSevenDayRemaining)}`,
     `GPT 5시간 ${compactRemainingLabel(gptFiveHourRemaining)}`,
     `GPT 1주 ${compactRemainingLabel(gptSevenDayRemaining)}`,
+    `Gemini 5시간 ${compactRemainingLabel(geminiFiveHourRemaining)}`,
+    `Gemini 1주 ${compactRemainingLabel(geminiSevenDayRemaining)}`,
   ].join(", ");
   const claudeLastKnown = data.claude_status !== undefined && data.claude_status !== "available" && (claudeFiveHourRemaining !== null || claudeSevenDayRemaining !== null);
+  const geminiLastKnown = data.gemini_status !== undefined && data.gemini_status !== "available" && (geminiFiveHourRemaining !== null || geminiSevenDayRemaining !== null);
   const gptLastKnown = data.gpt_status !== undefined && data.gpt_status !== "available" && (gptFiveHourRemaining !== null || gptSevenDayRemaining !== null);
   const lastKnownTitle = [
     claudeLastKnown ? t($ => $.limit_reset.last_known, {provider: "C*", time: data.claude_last_observed_at ?? "--"}) : "",
     gptLastKnown ? t($ => $.limit_reset.last_known, {provider: "G*", time: data.gpt_last_observed_at ?? "--"}) : "",
+    geminiLastKnown ? t($ => $.limit_reset.last_known, {provider: "Gm*", time: data.gemini_last_observed_at ?? "--"}) : "",
   ].filter(Boolean).join(" · ");
   const compactLabel = [
     `C${claudeLastKnown ? "*" : ""}: 5h ${compactRemainingLabel(claudeFiveHourRemaining)}/7d ${compactRemainingLabel(claudeSevenDayRemaining)}`,
     `G${gptLastKnown ? "*" : ""}: 5h ${compactRemainingLabel(gptFiveHourRemaining)}/7d ${compactRemainingLabel(gptSevenDayRemaining)}`,
+    `Gm${geminiLastKnown ? "*" : ""}: 5h ${compactRemainingLabel(geminiFiveHourRemaining)}/7d ${compactRemainingLabel(geminiSevenDayRemaining)}`,
   ].join(" · ");
 
   return (
@@ -177,6 +191,12 @@ export function LlmRemainingBadge({ className }: { className?: string }) {
         data-acceptance="chat-gpt-token-remaining-badge"
         data-testid="chat-llm-gauge-gpt"
         aria-label={`GPT 5시간 잔량 ${compactRemainingLabel(gptFiveHourRemaining)}; GPT 1주 잔량 ${compactRemainingLabel(gptSevenDayRemaining)}`}
+        className="sr-only"
+      />
+      <span
+        data-acceptance="chat-gemini-token-remaining-badge"
+        data-testid="chat-llm-gauge-gemini"
+        aria-label={`Gemini 5시간 잔량 ${compactRemainingLabel(geminiFiveHourRemaining)}; Gemini 1주 잔량 ${compactRemainingLabel(geminiSevenDayRemaining)}`}
         className="sr-only"
       />
       <Button

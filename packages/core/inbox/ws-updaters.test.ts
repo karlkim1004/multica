@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { QueryClient } from "@tanstack/react-query";
-import { onInboxIssueDeleted, onInboxIssueStatusChanged } from "./ws-updaters";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { onInboxIssueDeleted, onInboxIssueStatusChanged, onInboxNew } from "./ws-updaters";
 import { inboxKeys } from "./queries";
 import type { InboxItem } from "../types";
 
@@ -31,6 +31,72 @@ function makeItem(
     ...overrides,
   };
 }
+
+describe("onInboxNew", () => {
+  it("upserts the event row into a loaded list and refreshes only the count", () => {
+    const qc = new QueryClient();
+    const existing = makeItem("i1", "issue-a", { created_at: "2025-01-01T00:00:00Z" });
+    const incoming = makeItem("i2", "issue-b", { created_at: "2025-01-02T00:00:00Z" });
+    qc.setQueryData<InboxItem[]>(inboxKeys.list(wsId), [existing]);
+    qc.setQueryData(inboxKeys.unreadCount(wsId), { count: 1 });
+
+    onInboxNew(qc, wsId, incoming);
+
+    expect(qc.getQueryData<InboxItem[]>(inboxKeys.list(wsId))?.map((item) => item.id)).toEqual(["i2", "i1"]);
+    expect(qc.getQueryState(inboxKeys.list(wsId))?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(inboxKeys.unreadCount(wsId))?.isInvalidated).toBe(true);
+  });
+
+  it("does not create a list cache when no inbox view has loaded", () => {
+    const qc = new QueryClient();
+    onInboxNew(qc, wsId, makeItem("i1", "issue-a"));
+    expect(qc.getQueryData(inboxKeys.list(wsId))).toBeUndefined();
+  });
+
+  it("keeps an inactive invalidated list stale until it is fetched again", async () => {
+    const qc = new QueryClient();
+    const key = inboxKeys.list(wsId);
+    const existing = makeItem("i1", "issue-a");
+    qc.setQueryData<InboxItem[]>(key, [existing]);
+    await qc.invalidateQueries({ queryKey: key, refetchType: "none" });
+
+    onInboxNew(qc, wsId, makeItem("i2", "issue-b"));
+
+    expect(qc.getQueryData<InboxItem[]>(key)).toEqual([existing]);
+    expect(qc.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+
+  it("refetches a list already in flight so its older response cannot drop the event", async () => {
+    const qc = new QueryClient();
+    const key = inboxKeys.list(wsId);
+    const existing = makeItem("i1", "issue-a");
+    const incoming = makeItem("i2", "issue-b");
+    qc.setQueryData<InboxItem[]>(key, [existing]);
+    let resolveFirst: ((items: InboxItem[]) => void) | undefined;
+    let fetches = 0;
+    const observer = new QueryObserver(qc, {
+      queryKey: key,
+      queryFn: () => {
+        fetches += 1;
+        if (fetches === 1) return new Promise<InboxItem[]>((resolve) => { resolveFirst = resolve; });
+        return Promise.resolve([incoming, existing]);
+      },
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    const firstFetch = observer.refetch();
+
+    expect(qc.getQueryState(key)?.fetchStatus).toBe("fetching");
+    onInboxNew(qc, wsId, incoming);
+
+    await expect.poll(() => qc.getQueryData<InboxItem[]>(key)).toEqual([incoming, existing]);
+    expect(fetches).toBe(2);
+    resolveFirst?.([existing]);
+    await firstFetch;
+    expect(qc.getQueryData<InboxItem[]>(key)).toEqual([incoming, existing]);
+    unsubscribe();
+  });
+});
 
 describe("onInboxIssueDeleted", () => {
   it("removes all inbox items referencing the deleted issue", () => {

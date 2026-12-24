@@ -228,6 +228,33 @@ The daemon launches Qoder as `qodercli --yolo --acp`, matching Qoder’s ACP “
 
 `MULTICA_CLAUDE_ARGS` and `MULTICA_CODEX_ARGS` are parsed with POSIX shellword quoting, so values such as `--model "gpt-5.1 codex" --sandbox read-only` are split like a shell command line. Agent arguments are applied in this order: hardcoded Multica defaults, daemon-wide env defaults, then per-agent `custom_args` from the task.
 
+#### Observed skill calls
+
+The daemon appends UTC timestamps and workspace and skill UUIDs to
+`<workspaces-root>/.skill-usage.jsonl` when a Claude `Skill` call's name matches
+a single assigned workspace skill. It records call attempts, which may fail
+inside the provider. The journal is local to the daemon and retained across
+task cleanup and daemon restarts. Task cleanup does not rotate the journal.
+
+To count the observed calls for one workspace over the last 30 days, set
+`workspace_id` and `workspaces_root` to the workspace UUID and daemon's configured
+root, respectively:
+
+```sh
+jq -s --arg workspace "$workspace_id" '
+  now as $end
+  | map(select(.workspace_id == $workspace)
+    | (.invoked_at | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) as $at
+    | select($at >= ($end | floor) - 30 * 86400 and $at <= $end))
+  | group_by(.skill_id)
+  | map({skill_id: .[0].skill_id, observed_calls: length})
+' "$workspaces_root/.skill-usage.jsonl"
+```
+
+This covers assigned names visible in Claude tool events. Other daemons, Codex,
+direct file reads and provider-local skill aliases may have additional usage.
+An absent skill ID only means this journal contains no matched events for it.
+
 ### Self-Hosted Server
 
 When connecting to a self-hosted Multica instance, the easiest approach is:

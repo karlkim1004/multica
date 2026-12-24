@@ -380,7 +380,7 @@ describe("handleInboxNew", () => {
     });
   });
 
-  it("invalidates the ITEM's workspace inbox cache and resolves its slug, not the active workspace's", async () => {
+  it("updates the ITEM's workspace inbox count and resolves its slug, not the active workspace's", async () => {
     const qc = createQueryClient();
     qc.setQueryData<Workspace[]>(workspaceKeys.list(), [
       workspace({ id: "ws-b", slug: "workspace-b" }),
@@ -389,17 +389,33 @@ describe("handleInboxNew", () => {
     qc.setQueryData(notificationPreferenceKeys.all("ws-a"), {
       preferences: { system_notifications: "all" },
     });
-    const invalidate = vi.spyOn(qc, "invalidateQueries");
+    qc.setQueryData(inboxKeys.list("ws-a"), []);
+    qc.setQueryData(inboxKeys.unreadCount("ws-a"), { count: 0 });
+    qc.setQueryData(inboxKeys.unreadCount("ws-b"), { count: 0 });
     const showNotification = stubDesktopAPI();
 
     await handleInboxNew(qc, inboxItem());
 
-    expect(invalidate).toHaveBeenCalledWith({
-      queryKey: inboxKeys.list("ws-a"),
-    });
+    expect(qc.getQueryData(inboxKeys.list("ws-a"))).toEqual([inboxItem()]);
+    expect(qc.getQueryState(inboxKeys.list("ws-a"))?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(inboxKeys.unreadCount("ws-a"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(inboxKeys.unreadCount("ws-b"))?.isInvalidated).toBe(false);
     expect(showNotification).toHaveBeenCalledWith(
       expect.objectContaining({ slug: "workspace-a" }),
     );
+  });
+
+  it("delivers one native banner for repeated inbox frames, including concurrent delivery", async () => {
+    const qc = createQueryClient();
+    qc.setQueryData(workspaceKeys.list(), [workspace()]);
+    qc.setQueryData(notificationPreferenceKeys.all("ws-a"), {
+      preferences: { system_notifications: "all" },
+    });
+    const notify = stubDesktopAPI();
+    await Promise.all([handleInboxNew(qc, inboxItem()), handleInboxNew(qc, inboxItem())]);
+    expect(notify).toHaveBeenCalledTimes(1);
+    await handleInboxNew(qc, inboxItem({ id: "item-2", type: "task_failed" }));
+    expect(notify).toHaveBeenCalledTimes(2);
   });
 
   it("honors the SOURCE workspace's mute preference", async () => {

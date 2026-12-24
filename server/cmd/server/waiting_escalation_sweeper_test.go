@@ -7,6 +7,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
+	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -142,7 +143,7 @@ func TestSweepWaitingRecallDoesNotFireBeforeThreshold(t *testing.T) {
 // TestSweepWaitingReassignFiresPast24HoursAfterRecall is the artificial 24h
 // scenario: an issue recalled 26 hours ago (past waitingReassignAfterSeconds)
 // with no observable change since (updated_at frozen at the recall write)
-// gets reassigned to the CEO queue — waiting_on flips to "ceo",
+// gets queued for routing — waiting_on flips to "router",
 // escalation_recalled_at is removed, and an audit comment is posted.
 func TestSweepWaitingReassignFiresPast24HoursAfterRecall(t *testing.T) {
 	if testPool == nil {
@@ -166,12 +167,17 @@ func TestSweepWaitingReassignFiresPast24HoursAfterRecall(t *testing.T) {
 		t.Fatalf("failed to simulate prior recall: %v", err)
 	}
 
+	before := issueMetadataJSON(t, issueID)
 	queries := db.New(testPool)
+	sweepWaitingReassignments(ctx, queries)
 	sweepWaitingReassignments(ctx, queries)
 
 	meta := issueMetadataJSON(t, issueID)
-	if meta["waiting_on"] != "ceo" {
-		t.Fatalf("expected waiting_on=ceo after reassign, got: %v", meta["waiting_on"])
+	if meta["waiting_on"] != "router" {
+		t.Fatalf("expected waiting_on=router after reassign, got: %v", meta["waiting_on"])
+	}
+	if meta["unblock_condition"] != before["unblock_condition"] || meta["escalation_reassigned_from"] != before["waiting_on"] {
+		t.Fatalf("expected original condition and prior ownership to be preserved, metadata: %v", meta)
 	}
 	if _, stillRecalled := meta["escalation_recalled_at"]; stillRecalled {
 		t.Fatalf("expected escalation_recalled_at to be cleared after reassign, metadata: %v", meta)
@@ -186,7 +192,7 @@ func TestSweepWaitingReassignFiresPast24HoursAfterRecall(t *testing.T) {
 
 // TestSweepWaitingReassignDoesNotFireIfIssueChangedSinceRecall verifies the
 // "observable change" guard: if the assignee touched the issue after the
-// recall (updated_at advanced), it must not be swept into the CEO queue even
+// recall (updated_at advanced), it must not be queued for routing even
 // though the 24h window has elapsed.
 func TestSweepWaitingReassignDoesNotFireIfIssueChangedSinceRecall(t *testing.T) {
 	if testPool == nil {
@@ -205,17 +211,27 @@ func TestSweepWaitingReassignDoesNotFireIfIssueChangedSinceRecall(t *testing.T) 
 	if err != nil {
 		t.Fatalf("failed to simulate prior recall: %v", err)
 	}
+	queries := db.New(testPool)
+	id, err := util.ParseUUID(issueID)
+	if err != nil {
+		t.Fatalf("parse fixture ID: %v", err)
+	}
+	selected, err := queries.GetIssue(ctx, id)
+	if err != nil {
+		t.Fatalf("load fixture before update: %v", err)
+	}
 	// Simulate the assignee touching the issue 20 hours ago (after the
 	// recall, well before now) without changing waiting_on.
 	if _, err := testPool.Exec(ctx, `UPDATE issue SET updated_at = now() - interval '20 hours' WHERE id = $1`, issueID); err != nil {
 		t.Fatalf("failed to simulate a later touch: %v", err)
 	}
 
-	queries := db.New(testPool)
+	before := issueMetadataJSON(t, issueID)
+	reassignWaitingIssue(ctx, queries, selected)
 	sweepWaitingReassignments(ctx, queries)
 
 	meta := issueMetadataJSON(t, issueID)
-	if meta["waiting_on"] == "ceo" {
+	if meta["waiting_on"] != before["waiting_on"] {
 		t.Fatalf("expected no reassign when the issue was touched after the recall, metadata: %v", meta)
 	}
 }

@@ -267,6 +267,17 @@ SELECT
     p.is_leader_task
 FROM agent_task_queue p
 WHERE p.id = $1
+  AND NOT EXISTS (
+    WITH RECURSIVE ancestors AS (
+        SELECT p.parent_task_id, p.failure_reason
+        UNION ALL
+        SELECT a.parent_task_id, a.failure_reason
+        FROM agent_task_queue a
+        JOIN ancestors ON a.id = ancestors.parent_task_id
+    )
+    SELECT 1 FROM ancestors
+    WHERE failure_reason = 'agent_error.provider_quota_limit'
+)
 RETURNING *;
 
 -- name: CancelAgentTasksByIssue :many
@@ -380,6 +391,29 @@ WHERE id = (
 )
 RETURNING *;
 
+-- name: LockAgentTaskStartBudget :exec
+-- Serialize claims for one agent while the hourly-start budget is checked
+-- and a queued task is changed to dispatched. The advisory xact lock is held
+-- through the caller's transaction, so concurrent runtimes cannot reserve
+-- the same last slot.
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0));
+
+-- name: CountRecentAgentTaskStarts :one
+-- Started tasks consume the rolling-hour budget. A recently dispatched task
+-- with no started_at reserves a slot so parallel claimers cannot overshoot
+-- while a runtime is preparing the task.
+SELECT count(*)::bigint
+FROM agent_task_queue
+WHERE agent_id = sqlc.arg(agent_id)
+  AND (
+    started_at >= sqlc.arg(cutoff)
+    OR (
+      started_at IS NULL
+      AND status IN ('dispatched', 'running', 'waiting_local_directory')
+      AND dispatched_at >= sqlc.arg(cutoff)
+    )
+  );
+
 -- name: ReclaimStaleDispatchedTaskForRuntime :one
 -- Re-delivers a task whose previous claim likely succeeded server-side but
 -- whose response never reached the daemon. The task is still in `dispatched`
@@ -415,6 +449,13 @@ WHERE id = $1
   AND status IN ('dispatched', 'waiting_local_directory')
   AND started_at IS NULL
 RETURNING *;
+
+-- name: LockIssueStatusForTaskStart :one
+SELECT issue.status
+FROM issue
+JOIN agent_task_queue task ON task.issue_id = issue.id
+WHERE task.id = $1
+FOR NO KEY UPDATE OF issue;
 
 -- name: StartAgentTask :one
 -- Transitions a task to running. Accepts either 'dispatched' (the normal
@@ -640,13 +681,7 @@ WHERE (
 RETURNING *;
 
 -- name: FailSilentQuotaLimitRetries :many
--- NEX-897: a provider_quota_limit failure (e.g. a Claude Code session/usage
--- window limit) is now auto-retried (see retryableReasons in task.go), but
--- the retried run can itself stall without ever producing a visible result —
--- that gap, not the retry itself, caused the 4h27m silent stretch on
--- NEX-893. Internal provider/session activity does NOT satisfy this check;
--- only a new comment FROM THE OWNING AGENT on the issue does, per the
--- "success = observable output, not run-started" requirement.
+-- Clean up legacy retries descended from a provider quota failure.
 --
 -- Two validator-caught gaps fixed here (both PLAUSIBLE→CONFIRMED against
 -- 7e1b584e):
@@ -675,10 +710,8 @@ RETURNING *;
 -- failure rather than every running task: a blanket "no comment in N
 -- minutes" rule would misfire on ordinary long-running tasks that
 -- legitimately work silently before posting a single result comment.
--- failure_reason is set to 'timeout' (not a new taxonomy value) so it lands
--- in the existing retryableReasons allow-list and HandleFailedTasks
--- auto-retries it again, same as any other stale-task sweep — including any
--- further silent generation, via the lineage walk above.
+-- Record the silence as a timeout. CreateRetryTask guards the lineage
+-- against automatic requeue.
 WITH RECURSIVE lineage AS (
     SELECT id, parent_task_id, failure_reason, id AS retry_id
     FROM agent_task_queue

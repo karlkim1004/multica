@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
+import { hashKey, useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 import type { WSClient } from "../api/ws-client";
 import type { StoreApi, UseBoundStore } from "zustand";
 import type { AuthState } from "../auth/store";
@@ -213,6 +213,10 @@ export async function resolveInboxSourceSlug(
   }
 }
 
+// Deduplicate delivery before any await, including overlapping callbacks from
+// reconnects. Keep the history bounded and scoped to the query client.
+const seenInboxItems = new WeakMap<QueryClient, Set<string>>();
+
 /**
  * Handles an `inbox:new` event end-to-end: inbox cache invalidation, the
  * focus / mute checks, and the native OS banner. Exported so the handler
@@ -230,6 +234,18 @@ export async function handleInboxNew(
 ): Promise<void> {
   const sourceWsId = item.workspace_id;
   if (sourceWsId) onInboxNew(qc, sourceWsId, item);
+  let seen = seenInboxItems.get(qc);
+  if (!seen) {
+    seen = new Set<string>();
+    seenInboxItems.set(qc, seen);
+  }
+  const key = JSON.stringify([sourceWsId, item.recipient_id, item.id]);
+  if (seen.has(key)) return;
+  seen.add(key);
+  if (seen.size > 2048) {
+    const oldest = seen.values().next().value;
+    if (oldest !== undefined) seen.delete(oldest);
+  }
   // Fire a native OS notification only when the app isn't focused. When
   // the user is already looking at Multica, the inbox sidebar's unread
   // styling is enough — no need to interrupt with a banner. `desktopAPI`
@@ -598,11 +614,13 @@ export function useRealtimeSync(
       if (!issue?.id) return;
       const wsId = getCurrentWsId();
       if (wsId) {
-        onIssueUpdated(qc, wsId, issue, {
+        const accepted = onIssueUpdated(qc, wsId, issue, {
           assigneeChanged: payload.assignee_changed,
         });
-        if (issue.status) {
+        if (accepted === true && issue.status) {
           onInboxIssueStatusChanged(qc, wsId, issue.id, issue.status);
+        } else if (accepted === undefined && issue.status) {
+          onInboxInvalidate(qc, wsId);
         }
       }
     });
@@ -611,7 +629,7 @@ export function useRealtimeSync(
       const { issue } = p as IssueCreatedPayload;
       if (!issue) return;
       const wsId = getCurrentWsId();
-      if (wsId) onIssueCreated(qc, wsId, issue);
+      if (wsId && issue.workspace_id === wsId) onIssueCreated(qc, wsId, issue);
     });
 
     const unsubIssueDeleted = ws.on("issue:deleted", (p) => {
@@ -640,7 +658,8 @@ export function useRealtimeSync(
 
     const unsubInboxNew = ws.on("inbox:new", async (p) => {
       const { item } = p as InboxNewPayload;
-      if (!item) return;
+      const userId = authStore.getState().user?.id;
+      if (!item || !userId || item.recipient_type !== "member" || item.recipient_id !== userId) return;
       await handleInboxNew(qc, item);
     });
 
@@ -839,8 +858,20 @@ export function useRealtimeSync(
 
     const unsubTaskMessage = ws.on("task:message", (p) => {
       const payload = p as TaskMessagePayload;
+      // Workspace fanout includes every task, even on pages with no timeline.
+      // A read-only transcript uses enabled:false, so count observers, not isActive().
+      const key = chatKeys.taskMessages(payload.task_id);
+      const query = qc.getQueryCache().get(hashKey(key));
+      if (!query) return;
+      if (!query.getObserversCount()) {
+        // A late fetch would clear the invalidation with an older snapshot.
+        if (query.state.fetchStatus !== "idle") void query.cancel({ revert: true });
+        // staleTime is infinite. Backfill any missed messages on next open.
+        query.invalidate();
+        return;
+      }
       qc.setQueryData<TaskMessagePayload[]>(
-        chatKeys.taskMessages(payload.task_id),
+        key,
         (old = []) => mergeTaskMessagesBySeq(old, [payload]),
       );
       chatWsLogger.debug("task:message (global)", {

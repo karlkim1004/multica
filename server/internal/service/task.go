@@ -86,6 +86,11 @@ func truncateForSummary(s string, maxRunes int) string {
 
 const (
 	taskAnalyticsContextCacheMax = 4096
+	// NEX-3900 limits the router's task starts across comment, direct, and
+	// autopilot triggers. ClaimTask is the shared admission point for all of
+	// those queue sources.
+	nexaiRouterAgentID              = "cf2283dd-84af-418a-b1a1-6d7ea5a28b4b"
+	maxNexaiRouterTaskStartsPerHour = 5
 	// claimResponseRecoveryWindow must exceed daemon client.Timeout for
 	// /tasks/claim (30s) plus /tasks/{id}/start (30s) plus scheduling slack.
 	// Longer pre-start work is protected by prepareLeaseDuration instead of
@@ -93,6 +98,18 @@ const (
 	claimResponseRecoveryWindow = 90 * time.Second
 	prepareLeaseDuration        = 45 * time.Second
 )
+
+func routerStartBudgetReached(agentID string, recentStarts int64) bool {
+	return isNexaiRouter(agentID) && recentStarts >= maxNexaiRouterTaskStartsPerHour
+}
+
+func isNexaiRouter(agentID string) bool {
+	configuredID := os.Getenv("MULTICA_NEXAI_ROUTER_AGENT_ID")
+	if configuredID == "" {
+		configuredID = nexaiRouterAgentID
+	}
+	return agentID == configuredID
+}
 
 // runningLeaseDuration is the execution-phase task lease TTL (NEX-1032): how
 // long a 'running' task may go without a heartbeat before FailStaleTasks may
@@ -556,11 +573,18 @@ func (s *TaskService) enqueueIssueTask(ctx context.Context, issue db.Issue, trig
 	return task, nil
 }
 
+// EnqueueTaskForComment checks the latest issue status under a row lock before
+// inserting the task. A rejected comment trigger is a successful no-op.
+func (s *TaskService) EnqueueTaskForComment(ctx context.Context, issue db.Issue, agentID, commentID pgtype.UUID, isLeader bool, canWake func(string) bool) error {
+	_, err := s.enqueueMentionTask(ctx, issue, agentID, commentID, isLeader, false, "", canWake)
+	return err
+}
+
 // EnqueueTaskForMention creates a queued task for a mentioned agent on an issue.
 // Unlike EnqueueTaskForIssue, this takes an explicit agent ID rather than
 // deriving it from the issue assignee.
 func (s *TaskService) EnqueueTaskForMention(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID) (db.AgentTaskQueue, error) {
-	return s.enqueueMentionTask(ctx, issue, agentID, triggerCommentID, false, false, "")
+	return s.enqueueMentionTask(ctx, issue, agentID, triggerCommentID, false, false, "", nil)
 }
 
 // EnqueueTaskForSquadLeader is the leader-role variant of EnqueueTaskForMention.
@@ -570,17 +594,17 @@ func (s *TaskService) EnqueueTaskForMention(ctx context.Context, issue db.Issue,
 // as a worker (do not skip). This matters for agents that are simultaneously
 // the leader and a worker of the same squad — see migration 090.
 func (s *TaskService) EnqueueTaskForSquadLeader(ctx context.Context, issue db.Issue, leaderID pgtype.UUID, triggerCommentID pgtype.UUID) (db.AgentTaskQueue, error) {
-	return s.enqueueMentionTask(ctx, issue, leaderID, triggerCommentID, true, false, "")
+	return s.enqueueMentionTask(ctx, issue, leaderID, triggerCommentID, true, false, "", nil)
 }
 
 // EnqueueTaskForSquadLeaderWithHandoff is the assign/promote variant carrying a
 // handoff note into the leader run's opening context (MUL-3375). Empty note
 // behaves exactly like EnqueueTaskForSquadLeader.
 func (s *TaskService) EnqueueTaskForSquadLeaderWithHandoff(ctx context.Context, issue db.Issue, leaderID pgtype.UUID, handoffNote string) (db.AgentTaskQueue, error) {
-	return s.enqueueMentionTask(ctx, issue, leaderID, pgtype.UUID{}, true, false, handoffNote)
+	return s.enqueueMentionTask(ctx, issue, leaderID, pgtype.UUID{}, true, false, handoffNote, nil)
 }
 
-func (s *TaskService) enqueueMentionTask(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, isLeader bool, forceFreshSession bool, handoffNote string) (db.AgentTaskQueue, error) {
+func (s *TaskService) enqueueMentionTask(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, isLeader bool, forceFreshSession bool, handoffNote string, canWake func(string) bool) (db.AgentTaskQueue, error) {
 	agent, err := s.Queries.GetAgent(ctx, agentID)
 	if err != nil {
 		slog.Error("mention task enqueue failed: agent not found", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID), "error", err)
@@ -599,7 +623,7 @@ func (s *TaskService) enqueueMentionTask(ctx context.Context, issue db.Issue, ag
 		return db.AgentTaskQueue{}, err
 	}
 
-	task, err := s.Queries.CreateAgentTask(ctx, db.CreateAgentTaskParams{
+	params := db.CreateAgentTaskParams{
 		AgentID:           agentID,
 		RuntimeID:         agent.RuntimeID,
 		IssueID:           issue.ID,
@@ -609,16 +633,53 @@ func (s *TaskService) enqueueMentionTask(ctx context.Context, issue db.Issue, ag
 		IsLeaderTask:      pgtype.Bool{Bool: isLeader, Valid: isLeader},
 		ForceFreshSession: pgtype.Bool{Bool: forceFreshSession, Valid: forceFreshSession},
 		HandoffNote:       pgtype.Text{String: handoffNote, Valid: handoffNote != ""},
-	})
+	}
+	task, err := s.createMentionTask(ctx, params, canWake)
 	if err != nil {
 		slog.Error("mention task enqueue failed", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID), "error", err)
 		return db.AgentTaskQueue{}, fmt.Errorf("create task: %w", err)
+	}
+
+	if !task.ID.Valid {
+		return task, nil
 	}
 
 	slog.Info("mention task enqueued", "task_id", util.UUIDToString(task.ID), "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID), "is_leader_task", isLeader)
 	// See EnqueueTaskForIssue for ordering rationale.
 	s.broadcastTaskEvent(ctx, protocol.EventTaskQueued, task)
 	s.NotifyTaskEnqueued(ctx, task)
+	return task, nil
+}
+
+func (s *TaskService) createMentionTask(ctx context.Context, params db.CreateAgentTaskParams, canWake func(string) bool) (db.AgentTaskQueue, error) {
+	if canWake == nil {
+		return s.Queries.CreateAgentTask(ctx, params)
+	}
+	if s.TxStarter == nil {
+		return db.AgentTaskQueue{}, errors.New("comment task dispatch requires a transaction")
+	}
+	tx, err := s.TxStarter.Begin(ctx)
+	if err != nil {
+		return db.AgentTaskQueue{}, fmt.Errorf("begin comment task transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// Status updates take a conflicting lock. Keep it through the insert
+	// and commit, then let the caller broadcast and notify the daemon.
+	var status string
+	if err := tx.QueryRow(ctx, "SELECT status FROM issue WHERE id = $1 FOR NO KEY UPDATE", params.IssueID).Scan(&status); err != nil {
+		return db.AgentTaskQueue{}, fmt.Errorf("lock issue for comment task: %w", err)
+	}
+	if !canWake(status) {
+		return db.AgentTaskQueue{}, nil
+	}
+	task, err := s.Queries.WithTx(tx).CreateAgentTask(ctx, params)
+	if err != nil {
+		return db.AgentTaskQueue{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return db.AgentTaskQueue{}, fmt.Errorf("commit comment task: %w", err)
+	}
 	return task, nil
 }
 
@@ -1047,11 +1108,13 @@ func (s *TaskService) ClaimTask(ctx context.Context, agentID pgtype.UUID) (*db.A
 	}
 
 	t0 = time.Now()
-	task, err := s.Queries.ClaimAgentTask(ctx, db.ClaimAgentTaskParams{
-		AgentID:          agentID,
-		PrepareLeaseSecs: prepareLeaseDuration.Seconds(),
-	})
+	task, rateLimited, err := s.claimAgentTask(ctx, agentID)
 	claimAgentMs = time.Since(t0).Milliseconds()
+	if rateLimited {
+		slog.Info("task claim deferred by router hourly budget", "agent_id", util.UUIDToString(agentID), "limit", maxNexaiRouterTaskStartsPerHour)
+		outcome = "router_hourly_budget"
+		return nil, nil
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			slog.Debug("task claim: no tasks available", "agent_id", util.UUIDToString(agentID))
@@ -1060,6 +1123,10 @@ func (s *TaskService) ClaimTask(ctx context.Context, agentID pgtype.UUID) (*db.A
 		}
 		outcome = "error_claim"
 		return nil, fmt.Errorf("claim task: %w", err)
+	}
+	if task == nil {
+		outcome = "no_tasks"
+		return nil, nil
 	}
 
 	if err := s.validateAgentModelRuntime(ctx, agent); err != nil {
@@ -1082,7 +1149,7 @@ func (s *TaskService) ClaimTask(ctx context.Context, agentID pgtype.UUID) (*db.A
 	}
 
 	slog.Info("task claimed", "task_id", util.UUIDToString(task.ID), "agent_id", util.UUIDToString(agentID))
-	s.captureTaskDispatched(ctx, task)
+	s.captureTaskDispatched(ctx, *task)
 
 	// Refresh agent status from active tasks. This avoids a stale unconditional
 	// working write racing after a just-cancelled claim.
@@ -1094,11 +1161,62 @@ func (s *TaskService) ClaimTask(ctx context.Context, agentID pgtype.UUID) (*db.A
 	// re-query issue/chat_session/autopilot_run, so it can also be a real
 	// contributor to claim latency.
 	t0 = time.Now()
-	s.broadcastTaskDispatch(ctx, task)
+	s.broadcastTaskDispatch(ctx, *task)
 	dispatchMs = time.Since(t0).Milliseconds()
 
 	outcome = "claimed"
-	return &task, nil
+	return task, nil
+}
+
+// claimAgentTask applies the NEX-3900 cap at the common claim boundary, so
+// comment, direct, assignment, and autopilot-created tasks share one budget.
+// For the router, the budget read and claim run under a per-agent advisory
+// transaction lock; a newly dispatched task reserves a slot until it starts.
+func (s *TaskService) claimAgentTask(ctx context.Context, agentID pgtype.UUID) (*db.AgentTaskQueue, bool, error) {
+	params := db.ClaimAgentTaskParams{
+		AgentID:          agentID,
+		PrepareLeaseSecs: prepareLeaseDuration.Seconds(),
+	}
+	if !isNexaiRouter(util.UUIDToString(agentID)) {
+		task, err := s.Queries.ClaimAgentTask(ctx, params)
+		if err != nil {
+			return nil, false, err
+		}
+		return &task, false, nil
+	}
+	if s.TxStarter == nil {
+		return nil, false, fmt.Errorf("router task-start budget requires a transaction")
+	}
+
+	var claimed *db.AgentTaskQueue
+	rateLimited := false
+	err := s.runInTx(ctx, func(q *db.Queries) error {
+		if err := q.LockAgentTaskStartBudget(ctx, util.UUIDToString(agentID)); err != nil {
+			return fmt.Errorf("lock router task-start budget: %w", err)
+		}
+		cutoff := time.Now().UTC().Add(-time.Hour)
+		used, err := q.CountRecentAgentTaskStarts(ctx, db.CountRecentAgentTaskStartsParams{
+			AgentID: agentID,
+			Cutoff:  pgtype.Timestamptz{Time: cutoff, Valid: true},
+		})
+		if err != nil {
+			return fmt.Errorf("count router task starts: %w", err)
+		}
+		if routerStartBudgetReached(util.UUIDToString(agentID), used) {
+			rateLimited = true
+			return nil
+		}
+		task, err := q.ClaimAgentTask(ctx, params)
+		if err != nil {
+			return err
+		}
+		claimed = &task
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return claimed, rateLimited, nil
 }
 
 // ClaimTaskForRuntime claims the next runnable task for a runtime while
@@ -1247,8 +1365,36 @@ func (s *TaskService) maybeLogClaimSlow(agentID pgtype.UUID, outcome string, sta
 func (s *TaskService) StartTask(ctx context.Context, taskID pgtype.UUID) (*db.AgentTaskQueue, error) {
 	var task db.AgentTaskQueue
 	var startedIssue db.Issue
+	var rejectedStatus string
 	err := s.runInTx(ctx, func(q *db.Queries) error {
-		var err error
+		// Lock the issue before touching the task so a status transition and
+		// starting its queued work cannot pass each other.
+		status, err := q.LockIssueStatusForTaskStart(ctx, taskID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if status == "blocked" || status == "done" || status == "cancelled" {
+			pending, err := q.GetAgentTask(ctx, taskID)
+			if err != nil {
+				return err
+			}
+			if pending.Status != "dispatched" && pending.Status != "waiting_local_directory" {
+				return pgx.ErrNoRows
+			}
+			allowed := false
+			if status == "blocked" && pending.TriggerCommentID.Valid {
+				comment, err := q.GetComment(ctx, pending.TriggerCommentID)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+				allowed = err == nil && util.CommentCanWakeAgent(status, comment.AuthorType, comment.Content)
+			}
+			if !allowed {
+				rejectedStatus = status
+				task, err = q.CancelAgentTask(ctx, taskID)
+				return err
+			}
+		}
 		task, err = q.StartAgentTask(ctx, db.StartAgentTaskParams{
 			ID:               taskID,
 			RunningLeaseSecs: runningLeaseDuration.Seconds(),
@@ -1267,6 +1413,10 @@ func (s *TaskService) StartTask(ctx context.Context, taskID pgtype.UUID) (*db.Ag
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start task: %w", err)
+	}
+	if rejectedStatus != "" {
+		s.BroadcastCancelledTasks(ctx, []db.AgentTaskQueue{task})
+		return nil, fmt.Errorf("issue status %q does not allow task start", rejectedStatus)
 	}
 	if startedIssue.ID.Valid && s.Bus != nil {
 		s.broadcastIssueUpdated(startedIssue)
@@ -1509,6 +1659,10 @@ func (s *TaskService) CompleteTask(ctx context.Context, taskID pgtype.UUID, resu
 	// Reconcile agent status
 	s.ReconcileAgentStatus(ctx, task.AgentID)
 
+	// A queued follow-up for the same (issue, agent) became claimable; wake
+	// the runtime so it does not wait for the next poll.
+	s.notifyTaskAvailable(task)
+
 	// Broadcast
 	s.broadcastTaskEvent(ctx, protocol.EventTaskCompleted, task)
 
@@ -1668,6 +1822,10 @@ func (s *TaskService) failTask(ctx context.Context, taskID pgtype.UUID, errMsg, 
 	// Reconcile agent status
 	s.ReconcileAgentStatus(ctx, task.AgentID)
 
+	// A queued follow-up for the same (issue, agent) became claimable; wake
+	// the runtime so it does not wait for the next poll.
+	s.notifyTaskAvailable(task)
+
 	// Broadcast
 	s.broadcastTaskEvent(ctx, protocol.EventTaskFailed, task)
 
@@ -1677,21 +1835,13 @@ func (s *TaskService) failTask(ctx context.Context, taskID pgtype.UUID, errMsg, 
 // retryableReasons enumerates failure reasons that the auto-retry path is
 // allowed to act on. Agent-side errors (compile failures, model rejections,
 // etc.) are intentionally excluded — those are real problems that the user
-// should see, not infrastructure flakiness.
-//
-// agent_error.provider_quota_limit (NEX-897) is the one agent-side exception:
-// it also fires for a Claude Code session/usage-window limit, which clears on
-// its own within hours, not just for a hard-exhausted paid quota. Before this
-// was retryable, a session-limited task just sat "failed" until a human or
-// another bot noticed and manually reassigned it — that's the root cause of
-// the 4h27m stall observed on NEX-893. max_attempts still bounds the blast
-// radius for the genuinely-exhausted-quota case, so this doesn't hot-loop.
+// should see, not infrastructure flakiness. Provider quota failures require
+// a verified reset time, which this retry path does not receive.
 var retryableReasons = map[string]bool{
 	"runtime_offline":           true,
 	"runtime_recovery":          true,
 	"timeout":                   true,
 	"codex_semantic_inactivity": true,
-	taskfailure.ReasonAgentProviderQuotaLimit.String(): true,
 }
 
 func resumeUnsafeFailureReason(reason string) bool {
@@ -1743,6 +1893,9 @@ func (s *TaskService) MaybeRetryFailedTask(ctx context.Context, parent db.AgentT
 	}
 
 	child, err := s.Queries.CreateRetryTask(ctx, parent.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
 		slog.Warn("task auto-retry failed",
 			"parent_task_id", util.UUIDToString(parent.ID),
@@ -1799,6 +1952,9 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 	issue, err := s.Queries.GetIssue(ctx, issueID)
 	if err != nil {
 		return nil, fmt.Errorf("load issue: %w", err)
+	}
+	if issue.Status == "done" || issue.Status == "cancelled" || issue.Status == "blocked" {
+		return nil, fmt.Errorf("issue status %q does not allow manual rerun", issue.Status)
 	}
 
 	// Determine the target agent for the rerun.
@@ -1885,7 +2041,7 @@ func (s *TaskService) enqueueRerunTask(ctx context.Context, issue db.Issue, agen
 		util.UUIDToString(issue.AssigneeID) == util.UUIDToString(agentID) {
 		return s.enqueueIssueTask(ctx, issue, triggerCommentID, true, "")
 	}
-	return s.enqueueMentionTask(ctx, issue, agentID, triggerCommentID, isLeader, true, "")
+	return s.enqueueMentionTask(ctx, issue, agentID, triggerCommentID, isLeader, true, "", nil)
 }
 
 // HandleFailedTasks runs the post-failure side effects for a batch of

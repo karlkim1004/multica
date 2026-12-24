@@ -170,7 +170,10 @@ describe("PreferencesTab — Language switcher", () => {
 describe("PreferencesTab — Timezone section", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUpdateMe.mockReset();
     userRef.current = null;
+    // Exercise the real Select without rendering the host's entire IANA catalog in jsdom.
+    vi.spyOn(Intl, "supportedValuesOf").mockReturnValue(["Asia/Kathmandu"]);
   });
 
   // Base UI Select portals its popup onto document.body; unmount each
@@ -178,6 +181,7 @@ describe("PreferencesTab — Timezone section", () => {
   // shadow the next one's.
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
   // Opens the Select popup and clicks the option whose accessible name
@@ -198,23 +202,20 @@ describe("PreferencesTab — Timezone section", () => {
     expect(screen.getByRole("combobox").textContent).toContain("Asia/Shanghai");
   });
 
-  // handleChange PATCHes then updates the store asynchronously, so the
-  // post-pick assertions must waitFor it to settle. The extended timeout
-  // covers querying the Select's full ~600-option IANA list on slow CI.
   it("saving a new timezone PATCHes /api/me and updates the auth store", async () => {
     userRef.current = { id: "user-1", timezone: "Asia/Shanghai" };
-    const updatedUser = { id: "user-1", timezone: "Asia/Tokyo" };
+    const updatedUser = { id: "user-1", timezone: "Asia/Kathmandu" };
     mockUpdateMe.mockResolvedValueOnce(updatedUser);
     const user = userEvent.setup();
     render(<PreferencesTab />, { wrapper: I18nWrapper });
 
-    await pickTimezone(user, "Asia/Tokyo");
+    await pickTimezone(user, "Asia/Kathmandu");
 
     await waitFor(() => {
-      expect(mockUpdateMe).toHaveBeenCalledWith({ timezone: "Asia/Tokyo" });
+      expect(mockUpdateMe).toHaveBeenCalledWith({ timezone: "Asia/Kathmandu" });
       expect(mockSetUser).toHaveBeenCalledWith(updatedUser);
     });
-  }, 20000);
+  });
 
   it("surfaces a toast when the PATCH fails", async () => {
     userRef.current = { id: "user-1", timezone: "Asia/Shanghai" };
@@ -229,7 +230,7 @@ describe("PreferencesTab — Timezone section", () => {
       expect(mockToastError).toHaveBeenCalledTimes(1);
     });
     expect(mockSetUser).not.toHaveBeenCalled();
-  }, 20000);
+  });
 
   it("clearing the preference sends an empty-string timezone", async () => {
     userRef.current = { id: "user-1", timezone: "Asia/Shanghai" };
@@ -248,5 +249,5 @@ describe("PreferencesTab — Timezone section", () => {
       // so the picker switches back to "(browser)" without a refetch.
       expect(mockSetUser).toHaveBeenCalledWith(clearedUser);
     });
-  }, 20000);
+  });
 });

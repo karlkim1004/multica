@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"html"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,6 @@ const (
 	sharedMemoryTopN        = 8
 	sharedMemoryMaxTokens   = 1400
 	sharedMemorySearchLimit = 2 * time.Second
-	sharedMemoryPythonLimit = time.Second
 )
 
 type sharedMemoryFact struct {
@@ -71,18 +71,13 @@ func BuildSharedMemoryContext(task Task) string {
 		return ""
 	}
 
-	started := time.Now()
 	var facts []sharedMemoryFact
 	python := sharedMemoryPython()
 	script := strings.TrimSpace(os.Getenv("MULTICA_MEMORY_SEARCH_SCRIPT"))
 	if script == "" {
 		script = filepath.Join(filepath.Dir(sharedMemoryDefaultRoot), "..", "scripts", "memory_search.py")
 	}
-	pythonLimit := sharedMemorySearchLimit
-	if task.BoundedChatContext {
-		pythonLimit = sharedMemoryPythonLimit
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), pythonLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), sharedMemorySearchLimit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, python, "-c", sharedMemorySearchPython, filepath.Clean(script), root, "8")
 	cmd.Stdin = strings.NewReader(query)
@@ -93,9 +88,21 @@ func BuildSharedMemoryContext(task Task) string {
 		}
 	}
 	if len(facts) == 0 {
-		facts = searchSharedMemoryBM25(root, query, sharedMemoryTopN)
+		if task.BoundedChatContext {
+			if ctx.Err() == context.DeadlineExceeded {
+				slog.Warn("shared memory Python search timed out; using BM25 fallback")
+			}
+			fallbackCtx, cancelFallback := context.WithTimeout(context.Background(), sharedMemorySearchLimit)
+			defer cancelFallback()
+			facts = searchSharedMemoryBM25(fallbackCtx, root, query, sharedMemoryTopN)
+			if len(facts) == 0 {
+				slog.Warn("bounded chat shared memory search returned no facts", "fallback_timed_out", fallbackCtx.Err() == context.DeadlineExceeded)
+			}
+			return renderSharedMemoryContext(facts)
+		}
+		facts = searchSharedMemoryBM25(ctx, root, query, sharedMemoryTopN)
 	}
-	if time.Since(started) > sharedMemorySearchLimit {
+	if ctx.Err() != nil {
 		return ""
 	}
 	return renderSharedMemoryContext(facts)
@@ -198,7 +205,10 @@ func truncateMemoryQuery(query string, maxBytes int) string {
 	return query
 }
 
-func searchSharedMemoryBM25(root, query string, limit int) []sharedMemoryFact {
+func searchSharedMemoryBM25(ctx context.Context, root, query string, limit int) []sharedMemoryFact {
+	if ctx.Err() != nil {
+		return nil
+	}
 	paths, _ := filepath.Glob(filepath.Join(root, "facts", "*.md"))
 	paths = append(paths, filepath.Join(root, "MEMORY.md"), filepath.Join(root, "state", "current-state.json"))
 	statePath := filepath.Join(root, "state", "current-state.json")
@@ -211,6 +221,9 @@ func searchSharedMemoryBM25(root, query string, limit int) []sharedMemoryFact {
 	}
 	all := make([]sharedMemoryFact, 0, len(paths))
 	for _, path := range paths {
+		if ctx.Err() != nil {
+			return nil
+		}
 		var content []byte
 		var err error
 		if strings.Contains(path, "#") {

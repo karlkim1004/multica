@@ -123,6 +123,10 @@ func (h *Handler) RerunIssue(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !issueCanBeManuallyRerun(issue.Status) {
+		writeError(w, http.StatusConflict, "issue is not eligible for manual rerun")
+		return
+	}
 	if !h.authorizeResource(w, r, uuidToString(issue.WorkspaceID), ResourceIssue, "mutate", resourceOwner{CreatorType: issue.CreatorType, CreatorID: uuidToString(issue.CreatorID)}) {
 		return
 	}
@@ -153,4 +157,16 @@ func (h *Handler) RerunIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, taskToResponse(*task, uuidToString(issue.WorkspaceID)))
+}
+
+// Manual reruns are an explicit wake path and must not resurrect terminal or
+// blocked work. Blocked work can only resume through its intended unblock path
+// (for example, a member's explicit agent mention in a blocked-issue comment).
+func issueCanBeManuallyRerun(status string) bool {
+	switch status {
+	case "done", "cancelled", "blocked":
+		return false
+	default:
+		return true
+	}
 }

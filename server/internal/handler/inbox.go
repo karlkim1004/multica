@@ -182,11 +182,18 @@ func (h *Handler) CountUnreadInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	count, err := h.Queries.CountUnreadInbox(r.Context(), db.CountUnreadInboxParams{
+	params := db.CountUnreadInboxParams{
 		WorkspaceID:   wsUUID,
 		RecipientType: "member",
 		RecipientID:   parseUUID(userID),
-	})
+	}
+	var count int64
+	var err error
+	if r.URL.Query().Get("grouped") == "true" {
+		count, err = h.Queries.CountUnreadInboxGroups(r.Context(), db.CountUnreadInboxGroupsParams(params))
+	} else {
+		count, err = h.Queries.CountUnreadInbox(r.Context(), params)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to count unread inbox")
 		return

@@ -304,6 +304,8 @@ UPDATE attachment
 SET issue_id = $1
 WHERE workspace_id = $2
   AND issue_id IS NULL
+  AND chat_session_id IS NULL
+  AND chat_message_id IS NULL
   AND id = ANY($3::uuid[])
 `
 
@@ -313,6 +315,8 @@ type LinkAttachmentsToIssueParams struct {
 	Column3     []pgtype.UUID `json:"column_3"`
 }
 
+// Chat-bound attachments are private to the chat owner; linking one to an issue
+// would expose it to the whole workspace, so they are skipped.
 func (q *Queries) LinkAttachmentsToIssue(ctx context.Context, arg LinkAttachmentsToIssueParams) error {
 	_, err := q.db.Exec(ctx, linkAttachmentsToIssue, arg.IssueID, arg.WorkspaceID, arg.Column3)
 	return err
