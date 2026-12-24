@@ -114,8 +114,9 @@ func TestGoogleLoginUsesPrecreatedIdentityAndRejectsUnlistedIdentity(t *testing.
 		getUserErr error
 		wantStatus int
 		wantEmail  string
+		wantID     string
 	}{
-		{name: "precreated user", wantStatus: http.StatusOK, wantEmail: "synthetic@example.test"},
+		{name: "precreated user", wantStatus: http.StatusOK, wantEmail: "synthetic@example.test", wantID: "00000000-0000-4000-8000-000000000001"},
 		{name: "unlisted new user", getUserErr: pgx.ErrNoRows, wantStatus: http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,6 +132,9 @@ func TestGoogleLoginUsesPrecreatedIdentityAndRejectsUnlistedIdentity(t *testing.
 			}
 			if tc.wantEmail != "" && !strings.Contains(res.Body.String(), `"email":"`+tc.wantEmail+`"`) {
 				t.Fatalf("response did not return precreated identity: %s", res.Body.String())
+			}
+			if tc.wantID != "" && !strings.Contains(res.Body.String(), `"id":"`+tc.wantID+`"`) {
+				t.Fatalf("response did not retain precreated user ID: %s", res.Body.String())
 			}
 			if store.execCount != 0 {
 				t.Fatalf("Google login created a user unexpectedly: Exec called %d times", store.execCount)
