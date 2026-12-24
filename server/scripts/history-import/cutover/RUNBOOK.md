@@ -238,3 +238,99 @@ rm -rf -- "$SRC"            # 원본 본문 사본. $WORK 와 맥 백업은 되�
 ```
 
 이후 배포는 compose 파일의 `external`/`name` 줄과 `.env`의 볼륨 변수를 유지해야 한다. compose 파일을 새로 덮어쓰면 **예전 볼륨으로 조용히 돌아간다.** 배포 뒤 `docker inspect multica-postgres-1 multica-backend-1`로 `_mig` 마운트를 확인한다.
+
+## 공개 주소·계정·보존·Mac 정기 작업 (NEX-4381, 실행 전 준비)
+
+아래 변경안은 이관 작업과 별도다. **운영 nginx·DNS·Tailscale·계정·allowlist를 이 문서를 작성하면서 바꾸지 않았다.** 실제 전환은 승인된 stage 11 작업에서만 한다. 현행 설정은 2026-12-24 읽기 전용으로 Oracle의 `/etc/nginx/sites-enabled/aido.nexai.co.kr` 및 `multica.nexai.co.kr`에서 확인했다. Oracle nginx의 aido frontend upstream은 `100.112.247.102:3006` 우선, `3005`와 `3004` 백업이다.
+
+### 공개 경로 변경안
+
+| Host / 경로 | 현행 확인 | 전환 후 설정안 | 격리 검증 대상 |
+|---|---|---|---|
+| `aido.nexai.co.kr` `/api/aido/`, `/api/v1/ai/`, `/api/v1/auth/`, `/api/calls/`, `/api/location/place-name`, `/health` | Mac Tailscale `100.112.247.102`의 8000/8419/18001 upstream | 현행 Mac upstream 유지 | 각 경로가 Mac mock marker 반환 |
+| `aido.nexai.co.kr` 웹 화면, `/api`, `/ws`, `/_next/static/` | frontend upstream `aido_frontend_293f` (3006 우선, 3005/3004 backup) | 자체 서버 `nexai-server-1:443`로 직접 전달. Tailscale 주소를 공개 upstream으로 쓰지 않음 | 웹/API/WS가 자체 서버 mock marker 반환 |
+| `aido.nexai.co.kr` `/api/upload-file` | Mac `100.112.247.102:8081` | 자체 서버 업로드 경로로 전달 | 자체 서버 mock marker 반환 |
+| `multica.nexai.co.kr` 화면 | frontend upstream `aido_frontend_293f` | `https://nexai.co.kr/`로 302 이동 | 302 `Location` 확인 |
+| `multica.nexai.co.kr` `/api`, `/ws` | 현재 frontend upstream | 410 응답. 구 데몬/CLI가 새 서비스에 붙지 않도록 함 | API와 WS 양쪽 410 확인 |
+
+전환 때는 aido의 앱 전용 location을 기존 frontend catch-all보다 먼저 둔다. `/api/aido/call-ingress/`처럼 더 구체적인 기존 location도 그대로 보존한다. 앱 경로가 웹 catch-all로 넘어가면 안 된다. 변경 전 백업은 서버의 보호된 설정 사본으로 만들고, 별도 임시 nginx 설정에서 `nginx -t`와 아래 host/path smoke를 통과한 뒤 운영 적용 순서를 잡는다. 적용 직후와 되돌리기 절차는 다음을 따른다.
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+curl -sS -D- -o /dev/null https://aido.nexai.co.kr/health
+curl -sS -D- -o /dev/null https://aido.nexai.co.kr/
+curl -sS -D- -o /dev/null https://aido.nexai.co.kr/api/upload-file
+curl -sS -D- -o /dev/null https://multica.nexai.co.kr/
+curl -sS -D- -o /dev/null https://multica.nexai.co.kr/api/health
+curl -sS -D- -o /dev/null https://multica.nexai.co.kr/ws
+```
+
+실제 공개 URL smoke는 전환 때 실행한다. 아래 2026-12-24 격리 검증은 합성 upstream의 라우팅만 확인하며 실서비스 연결 증거가 아니다.
+
+### 사용자 계정 생성 순서
+
+이메일 주소는 이 문서와 PR에 쓰지 않는다. 맥 원본의 Karen Castaneda 계정은 원본에서 최근 7일 댓글 138건이 확인됐으나 자체 서버 계정/`ALLOWED_EMAILS` 항목이 없었다. 이관기는 이메일이 같은 사용자만 연결하므로 순서가 중요하다. 기존 `kim@` 사용자도 같은 사전 점검 표에 포함한다.
+
+1. 자체 서버의 인증 환경 설정에서 `ALLOWED_EMAILS`에 두 사용자의 확인된 로그인 주소를 추가한다(값은 비밀 저장소에만 둔다).
+2. 각 사용자가 Google OAuth로 로그인하도록 하여 자체 서버 `users` 계정을 만든다.
+3. 새 계정을 대상 workspace 멤버로 추가하고 역할을 기존 원본 멤버와 대조한다.
+4. 화면 서버의 Google OAuth callback/허용 주소가 새 공개 host를 포함하는지 확인하고, 로그인 사용자 ID와 workspace ID 매핑을 기록한다. OAuth client secret은 출력·문서화하지 않는다.
+5. 이관 전 대상 `users`와 workspace membership을 읽기 전용 조회해 원본 사용자와 이메일/역할이 맞는지 확인한다. 이후에만 history-import의 `mapping.json`을 만든다.
+6. 이관 검증에서 사용자 매핑 누락이 0인지 확인한다. 계정 생성/allowlist 변경은 이 문서 편집 시 수행하지 않는다.
+
+### 이관 범위 밖 자료 보존
+
+원본의 다른 workspace 25개는 시험용(e2e/QA)이며 이슈 1건, 채팅 1건, 댓글·첨부 0건이라 이관하지 않는다. 활동 기록, 실행 이력(`task_message` 약 243만 행), 알림 등 이관하지 않는 표도 원본 전체 DB 덤프에 보존한다. 업로드 저장소 전체 사본도 함께 보존한다.
+
+```bash
+# 맥 원본에서; 단계 2가 만든 umask 077 보호 사본을 재사용
+B=~/nexai/state/multica-migration/stage11
+# source.dump, source-uploads.tar, SHA256SUMS는 단계 2에서 생성·검증한다.
+rclone copy "$B/source.dump" google-backup:nexai-cutover/nex4381/ --immutable
+rclone copy "$B/source-uploads.tar" google-backup:nexai-cutover/nex4381/ --immutable
+rclone copy "$B/SHA256SUMS" google-backup:nexai-cutover/nex4381/ --immutable
+```
+
+Mac의 보호 경로 사본은 30일 둔다. `rclone` 설정은 원격 암호화가 확인된 `google-backup:`이어야 한다. 복원 리허설에서 DB 목록과 uploads 파일 수/바이트/해시를 맞추기 전에는 원본 볼륨 삭제를 검토하지 않는다. 실행하지 않은 `rclone` 보존 명령은 실제 저장소 권한·암호화를 확인한 뒤 실행한다.
+
+### Mac LaunchAgent / cron 전환 분류
+
+2026-12-24 읽기 전용 조사에서 `~/Library/LaunchAgents`와 `/Library/LaunchAgents`의 `.plist` 144개, crontab 1건을 확인했다. 두 개의 Wizvera symlink plist는 Python `plistlib`에서 파싱되지 않았지만 `plutil -lint`는 모두 OK였다. plist의 label/trigger와 실행 파일·인자를 읽고 실행 wrapper도 스캔했다. 아래에 적지 않은 항목의 개별 처분은 census 표에 모두 기록했다. 운영 launchd 상태는 변경하지 않았다.
+
+| Label / 작업 | 확인된 역할·주기 | 전환 분류 | 전환 시 설정 이름 / 순서 |
+|---|---|---|---|
+| `co.nexai.aido-candidate` | 원본 backend runner, KeepAlive | 정지 | 원본 backend가 다시 뜨지 않게 가장 먼저 bootout |
+| `co.nexai.aido-main-backend-deploy` | 원본 backend 자동 배포, 60초 | 정지 | `launchctl bootout` 후 backend 정지. 원본 복귀 때 backend 시작 후 bootstrap |
+| `co.nexai.multica-daemon` | 원본 Multica CLI 데몬, KeepAlive | 정지 | `MULTICA_SERVER_URL`/CLI profile이 원본. KeepAlive 재기동 감시를 함께 차단 |
+| `co.nexai.multica-log-rotate` | Multica daemon 로그, 매일 00:00 | 정지 | 원본 로그 경로를 참조하므로 daemon 중지와 같이 처리 |
+| `co.nexai.offload-t5` | 6시간마다 오래된 Multica workspace 이관 | 주소 변경 후 검증 또는 정지 | `MULTICA` CLI 경로와 workspace roots 4종; 새 서버 프로필을 명시하기 전에는 정지 |
+| `co.nexai.multica-nex4332-selfhost` | NEX-4332 self-host daemon, KeepAlive | 그대로 | `nex4332-selfhost` 별도 프로필. 원본 default daemon과 분리 유지 |
+| `co.nexai.shadow-baseline-exporter` | QA capture 서버로 baseline export | 그대로 | `nex1979-qa` 경로. 운영 history 전환과 별도 |
+| `com.nexai.memory-pull` | 자체 서버 기억 복제본 pull, 60초 | 그대로 | 서버 정본/맥 read-only replica 방향 유지; 복제본 직접 편집 금지 |
+| `co.nexai.claudecodeui` | Claude Code UI, 기동 수동/비활성 | 그대로 | `claudecodeui-proxy-aido-upload.env` 파일 이름만 참조, 비밀값 출력 금지 |
+| `com.nexai.daily-cloud-backup` | 원본 DB dump, 매일 04:00 | 전환 창에서 1회 정지 후 재평가 | `nex1587_daily_cloud_backup.sh`; 새 서버 백업과 중복되지 않게 검증 |
+| `co.nexai.trading-bot`, `co.nexai.5ets-*`, `co.nexai.minute3980`, `co.nexai.nex2715-intraday-sampler`, `co.nexai.nex2655-kr-rebalance-check` | 5ETS 실계좌/시장 데이터 작업 | 그대로, 분리 표기 | **실계좌 경로·계정·스케줄 변경 금지**. 12/26 02:00 KST는 NY 휴장일; 평일 실행 시 장중 영향 재확인 |
+| `co.nexai.task-archive-gc` | task archive GC, 매일 02:15 | 전환 창에서 1회 정지 | 전환 중 원본/신규 DB를 건드리지 않도록 launchd 정지. 다음 날 상태 확인 후 복귀 |
+| `crontab`: `claude_model_catalog_sync.py` | 매일 06:17 | 그대로 | Multica 원본 의존 없음 |
+| census에 개별 기재된 나머지 plist | wrapper/endpoint 참조별 판정 | census 표의 각 분류 적용 | 분류가 바뀌면 전환 당일 census와 대조하고 결정 기록 |
+| `com.wizvera.delfino`, `com.wizvera.veraport` | 제3자 인증 구성, Python parser 오류 | 그대로 | `plutil -lint` 둘 다 OK, 파일 안에 Multica/original endpoint 참조 없음 |
+
+144개 plist의 개별 파일명·Label·trigger·분류와 wrapper가 확인된 항목은 [NEX-4381-MAC-CENSUS.md](NEX-4381-MAC-CENSUS.md)에 기록했다. CLI/API wrapper를 쓰는 자동화는 전환 시간 동안 멈추고, 새 서버용 profile/endpoint가 검증된 뒤 재개한다. 여기에는 chain-controller, chat/issue watchdog, queue/review dispatcher와 기타 census에 표시된 wrapper가 포함된다. 원본의 app/daemon/자동배포는 새 서버가 열리기 전까지 재기동하지 않는다. `co.nexai.service-recovery`, `co.nexai.resource-preflight`, `co.nexai.nex1848-supervisor`, `co.nexai.autonomy-tracker`는 KeepAlive/복구를 일으킬 수 있으므로 전체 daemon freeze의 선행 정지에 넣는다. `com.nexai.weekly-cloud-backup`은 자체 서버 주간 백업이며 원본 dump와 구분해 그대로 둔다. 5ETS 분류는 해당 시스템에서 경로를 바꾸지 않는다는 뜻이다. 전환 당일 plist 개수·wrapper 경로가 바뀌었는지 다시 census한다.
+
+자체 서버(`nexai-server-1`)에서도 2026-12-24 읽기 전용으로 `crontab -l`, 모든 systemd timer, `/etc/cron.{d,daily,hourly,weekly}`를 확인했다. 커스텀 cron 2건은 5분 shadow scheduler와 disk watch이며 원본 Multica 주소/DB를 참조하지 않아 그대로 둔다. 32개 systemd timer 중 NexAI timer는 아래처럼 분류했다. `nex1974-observe-{1..8}`은 이미 지난 2026-12-01~02의 일회성 canary이고 다음 실행이 없다. 나머지 17개는 Ubuntu 표준 관리 timer로 그대로 둔다.
+
+| 서버 timer | 주기/역할 | 전환 분류 | 근거 |
+|---|---|---|---|
+| `nexai-schedule-bridge.timer` | 2분, 서버 스케줄 bridge | 그대로 | server-local runner; 원본 host/DB 참조 없음 |
+| `nex2965-shadow.timer` | 5분, shadow 수집 | 그대로 | 격리 QA shadow 작업 |
+| `nexai-memory-lag.timer` | 5분, 기억 복제 lag 확인 | 그대로 | 자체 서버 기억 정본 관리 |
+| `nexai-memory-reindex.timer`, `nexai-memory-snapshot.timer` | 매시간 | 그대로 | 자체 서버 기억 인덱스/스냅샷 |
+| `nex2748-qa-prune.timer` | 5분, QA 보존 정리 | 그대로 | 별도 QA 자료만 정리 |
+| `nex2748-qa-hourly-backup.timer` | 매시간, QA 백업 | 그대로 | 별도 QA 백업 |
+| `nex1974-observe-{1..8}.timer` | 12/01~02 일회성 8 slot | 변경 없음 | 모든 예약 시각 경과, 다음 실행 없음 |
+
+server cron과 `/etc/cron.*` 파일 목록은 원본 서비스가 아닌 시스템 운영 작업으로 분류했다. 서버에서 `systemctl list-timers --all`, 사용자 `crontab -l`, `/etc/cron.*` 목록, 관련 커스텀 service의 `ExecStart` 경로와 wrapper 문자열을 확인했다. 전환 실행 당일에는 cron/timer 목록이 바뀌었는지 다시 확인하되 운영 timer는 이 절차에서 중지하지 않는다.
+
+### 격리 nginx 검증 기록
+
+실행 전후에 Oracle 운영 설정 파일은 바뀌지 않았다. 별도 `nginx:alpine` 컨테이너에서 합성 marker 설정으로 `nginx -t`를 실행해 `syntax is ok` 및 `test is successful`을 확인했다. 별도 격리 컨테이너에서 `Host`와 URI 기준 15개 요청을 보냈고 앱 경로 7개는 `MAC_APP_MARKER`, 웹/API/upload/WS/static 5개는 `SELFHOST_MARKER`, multica 화면은 `302 Location: https://nexai.co.kr/`, multica API와 WS는 410으로 모두 PASS했다. 외부 DNS와 실제 upstream 도달 여부는 이 격리 검증의 범위가 아니다.
