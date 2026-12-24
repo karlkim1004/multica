@@ -72,7 +72,7 @@ python3 runner_rehearsal.py --root <새 폴더> --selfhost ~/multica-selfhost --
 python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 경로>
 ```
 
-- `runner_rehearsal.py`: DB, 백엔드, compose, 볼륨, 이관 도구는 실제이고 launchd, systemd, Multica CLI, ssh는 대역이다.
+- `runner_rehearsal.py`: DB, 백엔드, compose, 볼륨, 이관 도구, `accounts.sh`는 실제이고 launchd, systemd, Multica CLI, ssh, `screen.sh`, `public.sh`는 대역이다. `screen.sh` 대역도 `accounts.sh`가 만든 토큰 2개로 임시 포트의 `/api/me`를 불러 각자의 계정이 나오는지 확인한다.
 - `runner_rehearsal_mac.py`: `launch`, launchd(1회 작업, 1분 감시, disable), 맥 기본 Python, 맥 Docker, ssh, 운영 원본과 같은 DB 구조까지 실제다. Multica CLI와 서버의 systemd·sudo는 대역이다. 점검 → 마지막 단계 실패 → 이관 중 강제 종료 → 정상을 한 환경에서 잇달아 돌린다.
 - 2026-12-25 결과: 앞의 것 46개 모두 PASS, 뒤의 것 `failed=0`. `nex4411`의 유닛 설치와 감시 점검은 대역을 썼다(각자 시험이 따로 있다). 실패와 강제 종료 뒤 양쪽 기기가 시작 전과 같았다.
 
@@ -85,11 +85,11 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 - 맥을 실제로 재부팅한 뒤 감시 작업이 이어받는 것. 강제 종료 뒤 이어받는 것까지 확인했다.
 - 텔레그램 발송. 읽기 요청으로 대화방만 확인했다.
 - `pilot_unit.sh apply`로 실제 유닛을 설치하고 켜는 것.
-- `accounts.sh`, `screen.sh`, `public.sh`의 운영 `apply`. 리허설에서는 같은 규격의 대역을 썼다.
+- `accounts.sh`, `screen.sh`, `public.sh`의 운영 `apply`. 실행기 리허설은 실제 `accounts.sh`와 나머지 둘의 대역을 썼다. 실제 `screen.sh`와 `public.sh`는 `rehearse.py`, `rehearse_public.py`에서 따로 시험했다.
 
 ### 전환 전후에 사람이 정해 둘 것
 
-- 자체 서버의 기존 봇에는 스킬이 붙어 있지 않다. 실행기는 스킬을 옮기지 않는다.
+- 실행기는 스킬을 옮기지 않는다. NEX-4410에서 미리 옮겼다. 원본을 멈추기 전에 서버에서 `python3 /home/admin/nexai/backups/nex4410/nex4410_compare.py`를 다시 돌려 종료 코드 0인지 본다.
 - `workdir_reaper`, `task_archive_gc`, `codex_home_offload_guard`는 폴더를 지우는 도구이고 옛 작업 폴더를 가리킨다. ID를 자동으로 바꾸지 않고 전환 뒤 꺼 둔다. 새 폴더에 맞게 고치기 전까지 맥 디스크가 저절로 비워지지 않는다.
 - 원본에 대기 중이던 작업은 옮기지 않는다. 건수는 기록의 `queued_tasks_left`에 남는다.
 

@@ -3,8 +3,9 @@
 
 Real: PostgreSQL, the backend, compose, volumes, cutover.sh, the import tools, file transfer, locks.
 Stubbed: launchctl, systemctl, ps/pgrep, multica (keeps its rows per database volume and refuses to
-answer while the backend behind it is down) and the ssh hop. The three hook scripts are stand-ins
-that follow the same check/apply/rollback contract. Everything is named after --prefix.
+answer while the backend behind it is down) and the ssh hop. accounts.sh is real; screen.sh and
+public.sh are stand-ins that follow the same check/apply/rollback contract (rehearse.py and
+rehearse_public.py cover the real ones). Everything is named after --prefix.
 
   runner_rehearsal.py --root <new dir> --selfhost <compose dir> --schema <schema.sql> --secret-tool <binary>
 """
@@ -34,6 +35,7 @@ RUNTIMES = {new(f"rs{i}"): new(f"rt{i}") for i in range(2)}
 BOTS = list(RUNTIMES)
 AGENTS = {new(f"s{i}"): new(f"t{i}") for i in range(3)}
 KEY = "bmV4NDQwNS1zeW50aGV0aWMtcmVoZWFyc2FsLWtleSE="  # synthetic, made for this file
+TOKEN = "mul_" + new("token").replace("-", "")  # the CEO's current screen login; synthetic
 CIPHER = "a3134e448a269e014fa39647c88d0853169b81384bf44aeb9f1e6a67c247db34a3abd5b0f1"
 STUBS = "launchctl systemctl systemd-run sudo multica ps pgrep docker ssh-box".split()
 PILOT = PROD["pilot"]["args"]
@@ -166,24 +168,27 @@ def multica(box, st, args):
 
 
 HOOKS = {
-    "accounts": """#!/bin/bash
-set -euo pipefail
-E="$DIR/.env"
-case $1 in
-check) grep -q '^ALLOWED_EMAILS=' "$E";;
-apply) [ -e "$BACKUP/allowed" ] || grep '^ALLOWED_EMAILS=' "$E" > "$BACKUP/allowed"
-  docker exec -i "$STAGE" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d "$STAGE_DB" <<'S'
-INSERT INTO "user"(id,name,email) VALUES ('@KAREN@','karen','karen@example.invalid') ON CONFLICT DO NOTHING;
-INSERT INTO member(workspace_id,user_id,role) VALUES ('@WS@','@KAREN@','member') ON CONFLICT DO NOTHING;
-S
-  sed -i 's/^ALLOWED_EMAILS=.*/ALLOWED_EMAILS=ceo@example.invalid,karen@example.invalid/' "$E";;
-rollback) [ ! -s "$BACKUP/allowed" ] || { sed -i '/^ALLOWED_EMAILS=/d' "$E"; cat "$BACKUP/allowed" >> "$E"; };;
-esac
-""",
     "screen": """#!/bin/bash
 set -euo pipefail
 F="$DIR/../screen"
-case $1 in check) grep -q old "$F";; apply) echo new > "$F";; rollback) echo old > "$F";; esac
+case $1 in
+check) grep -q old "$F";;
+apply)  # what the real one needs from accounts.sh: each staged token opens the account it was made for
+  python3 - "$DIR/../multica-migration/stage11/screen-accounts.json" "$VERIFY_PORT" <<'P'
+import json, os, subprocess, sys, urllib.request
+accounts = json.load(open(sys.argv[1])).values()
+assert len(accounts) == 2
+for a in accounts:
+    head = {"Authorization": "Bearer " + a["token"], "X-Workspace-ID": a["workspace_id"]}
+    me = json.load(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[2]}/api/me", headers=head), timeout=5))
+    sql = "select id from \\"user\\" where email = '" + a["google_email"] + "'"
+    want = subprocess.run(["docker", "exec", os.environ["STAGE"], "psql", "-XqAt", "-U", "postgres", "-d", os.environ["STAGE_DB"], "-c", sql],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    assert want and me["id"] == want
+P
+  echo new > "$F";;
+rollback) echo old > "$F";;
+esac
 """,
     "public": """#!/bin/bash
 set -euo pipefail
@@ -207,8 +212,9 @@ raise SystemExit((config.parents[3] / "watch-broken").exists())
 
 
 def stand_ins(cutover: Path) -> None:
+    """accounts.sh is not here: it is the real one."""
     for name, text in {**{f"{hook}.sh": text for hook, text in HOOKS.items()}, **FILES}.items():
-        (cutover / name).write_text(text.replace("@KAREN@", new("tkaren")).replace("@WS@", TGT_WS))
+        (cutover / name).write_text(text)
 
 
 # -- world -----------------------------------------------------------------------------------------
@@ -248,7 +254,8 @@ def rows_sql() -> tuple:
             files[f"{name}.bin"] = data
     t = [f"INSERT INTO workspace(id,name,slug,issue_counter) VALUES ('{TGT_WS}','target','target',2);",
          f"INSERT INTO \"user\"(id,name,email) VALUES ('{TCEO}','ceo','ceo@example.invalid');",
-         f"INSERT INTO member(workspace_id,user_id,role) VALUES ('{TGT_WS}','{TCEO}','owner');"]
+         f"INSERT INTO member(workspace_id,user_id,role) VALUES ('{TGT_WS}','{TCEO}','owner');",
+         f"INSERT INTO personal_access_token(user_id,name,token_hash,token_prefix) VALUES ('{TCEO}','screen','{hashlib.sha256(TOKEN.encode()).hexdigest()}','{TOKEN[:12]}');"]
     t += [f"INSERT INTO agent(id,workspace_id,name,runtime_mode) VALUES ('{a}','{TGT_WS}','bot{i}','local');" for i, a in enumerate(AGENTS.values())]
     t += [f"INSERT INTO issue(id,workspace_id,creator_type,creator_id,title,number) VALUES ('{new(f'x{i}')}','{TGT_WS}','member','{TCEO}','existing {i}',{i + 1});" for i in range(2)]
     return "\n".join(s), "\n".join(t), files
@@ -284,6 +291,13 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
     (srv / "selfhost").mkdir(parents=True)
     (srv / "base").mkdir()
     (srv / "screen").write_text("old\n")
+    # Inputs of the real accounts.sh, at the places it looks for them on the server.
+    people = "".join(f"{who}@example.invalid\t{who}\t{TGT_WS}\t{role}\n" for who, role in (("ceo", "owner"), ("karen", "member")))
+    login = {"ceo": {"google_email": "ceo@example.invalid", "token": TOKEN, "workspace_id": TGT_WS, "server_url": "http://127.0.0.1:8080"}}
+    for path, text in (("multica-migration/stage11/accounts.tsv", people), (".config/nexai-workbench-preview/accounts.json", json.dumps(login))):
+        (srv / path).parent.mkdir(parents=True)
+        (srv / path).write_text(text)
+        (srv / path).chmod(0o600)
     home.mkdir()
     (home / "public").write_text("old\n")
     # Target: a compose project shaped like production, on cloned volumes that carry compose's labels.
@@ -377,7 +391,8 @@ def tree(root: Path) -> dict:
             for p in sorted(root.rglob("*")) if p.is_file()}
 
 
-TABLES = ("workspace", '"user"', "member", "agent", "issue", "comment", "chat_session", "chat_message", "chat_secret", "attachment")
+TABLES = ("workspace", '"user"', "member", "agent", "issue", "comment", "chat_session", "chat_message", "chat_secret", "attachment",
+          "personal_access_token")
 
 
 def database(container: str) -> str:
@@ -393,7 +408,8 @@ def world(box: Path, cfg: dict) -> dict:
             "source_api": state["api"]["source"], "target_api": state["api"]["target"],
             "multica": tree(box / "mac/.multica"), "scripts": tree(box / "mac/nexai/real"), "agents": tree(box / "mac/Library/LaunchAgents"),
             "selfhost": tree(box / "srv/selfhost"), "roles": (box / "srv/roles.py").read_text(), "screen": (box / "srv/screen").read_text(),
-            "public": (box / "mac/public").read_text(),
+            "public": (box / "mac/public").read_text(), "logins": [tree(box / "srv" / x) for x in (".config", "multica-migration")],
+            "homes": [p.name for p in (box / "srv/.local/share/nexai-workbench-preview/accounts").glob("*")],
             "containers": [inspect(f"{project}-{c}") for c in ("src-postgres", "src-backend", "postgres-1", "backend-1", "frontend-1")],
             "allowed": sh(f"docker exec {project}-backend-1 printenv ALLOWED_EMAILS"),
             "volumes": sh(f"docker volume ls -q | grep '^{project}[_-]' | sort"), "names": sh(f"docker ps -a --format '{{{{.Names}}}}' | grep '^{project}-' | sort"),
@@ -435,7 +451,9 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         after, api = world(box, cfg), json.loads((box / "state.json").read_text())["api"]["target-new"]
         counts = dict(line.split("|")[:2] for line in after["target_db"].splitlines())
         expect(f"history moved {counts}", (counts["issue"], counts["comment"], counts["chat_message"], counts["attachment"], counts["chat_secret"]) == ("42", "120", "6", "11", "1"))
-        expect("both people linked", sh(f"docker exec {project}-postgres-1 psql -XqAt -U multica -d multica -c \"select count(*) from issue where creator_id in ('{TCEO}','{new('tkaren')}')\"") == "42")
+        sql = "select count(*) from issue i join \"user\" u on u.id = i.creator_id where u.email in ('ceo@example.invalid','karen@example.invalid')"
+        expect("both people linked", sh(f"docker exec -i {project}-postgres-1 psql -XqAt -U multica -d multica", input=sql) == "42")
+        expect("nobody else let in", after["allowed"] == "ceo@example.invalid,karen@example.invalid" and counts['"user"'] == "2")
         expect("source untouched and off", after["source_db"] == before["source_db"] and after["containers"][1].startswith("false no"))
         expect("source stays off after a reboot", {"co.x.source-daemon", "co.x.deploy", "co.x.recovery"} <= set(after["disabled"]) and not {"co.x.source-daemon", "co.x.deploy"} & set(after["jobs"]))
         expect("other jobs on", {"co.x.target-daemon", "co.x.trading", "co.x.controller", "co.x.guard"} <= set(after["jobs"]))
