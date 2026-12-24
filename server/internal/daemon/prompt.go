@@ -17,11 +17,9 @@ import (
 // against is not specific to any one provider or host (MUL-2904, #4182).
 func BuildPrompt(task Task, provider string) string {
 	prompt := buildPrompt(task, provider)
-	if status, handled := positionResultsContext(task); handled {
-		prompt += status
-	} else {
-		prompt += BuildSharedMemoryContext(task)
-	}
+	prompt += BuildSharedMemoryContext(task)
+	// Last, so the reconciled status overrides older outcomes in shared memory.
+	prompt += positionResultsContext(task)
 	return redact.Text(prompt)
 }
 
