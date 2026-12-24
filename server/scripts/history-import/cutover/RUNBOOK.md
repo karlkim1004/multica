@@ -248,7 +248,7 @@ rm -rf -- "$SRC"            # 원본 본문 사본. $WORK 와 맥 백업은 되�
 | Host / 경로 | 현행 확인 | 전환 후 설정안 | 격리 검증 대상 |
 |---|---|---|---|
 | `aido.nexai.co.kr` `/api/aido/`, `/api/v1/ai/`, `/api/v1/auth/`, `/api/calls/`, `/api/location/place-name`, `/health` | Mac Tailscale `100.112.247.102`의 8000/8419/18001 upstream | 현행 Mac upstream 유지 | 각 경로가 Mac mock marker 반환 |
-| `aido.nexai.co.kr` 웹 화면, `/api`, `/ws`, `/_next/static/` | frontend upstream `aido_frontend_293f` (3006 우선, 3005/3004 backup) | 자체 서버 `nexai-server-1:443`로 직접 전달. Tailscale 주소를 공개 upstream으로 쓰지 않음 | 웹/API/WS가 자체 서버 mock marker 반환 |
+| `aido.nexai.co.kr` 웹 화면, `/api`, `/ws`, `/_next/static/` | frontend upstream `aido_frontend_293f` (3006 우선, 3005/3004 backup) | 자체 서버 `nexai-server-1:443`로 직접 전달. `/api/dashboard`는 Next.js(3000)에 유지하고 generic `/api`만 backend(8080)로 전달. Tailscale 주소를 공개 upstream으로 쓰지 않음 | 웹/API/WS가 자체 서버 mock marker 반환 |
 | `aido.nexai.co.kr` `/api/upload-file` | Mac `100.112.247.102:8081` | 자체 서버 업로드 경로로 전달 | 자체 서버 mock marker 반환 |
 | `multica.nexai.co.kr` 화면 | frontend upstream `aido_frontend_293f` | `https://nexai.co.kr/`로 302 이동 | 302 `Location` 확인 |
 | `multica.nexai.co.kr` `/api`, `/ws` | 현재 frontend upstream | 410 응답. 구 데몬/CLI가 새 서비스에 붙지 않도록 함 | API와 WS 양쪽 410 확인 |
@@ -289,7 +289,7 @@ chmod 600 "$STAGE_ROOT/nexai-workbench-server.py"
 echo 'addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d  '"$STAGE_ROOT/nexai-workbench-server.py" | sha256sum -c
 ```
 
-`screen.sh` checks that the currently installed app is either the observed NEX-3784 predecessor (`82753ba2f578a40cffbc40a00400cefd352edcb7899bf40973529dfafc5b1aff`) or the PR #118 version. It atomically installs the staged PR #118 file and changes the screen server origin from `https://nexai-server-1.tail96baca.ts.net:8443` to `https://aido.nexai.co.kr`. After cutover, open the new screen only at `https://aido.nexai.co.kr`; the direct `ts.net` address returns 403 because the app checks the preserved Host header. The command needs noninteractive `sudo -n`; preflight verifies it before any write. Rollback replays the saved 443 root route and verifies it against the saved JSON; 8443 is left untouched and its original response is covered by the disposable rehearsal.
+`screen.sh` checks that the currently installed app is either the observed NEX-3784 predecessor (`82753ba2f578a40cffbc40a00400cefd352edcb7899bf40973529dfafc5b1aff`) or the PR #118 version. It atomically installs the staged PR #118 file and changes the screen server origin from `https://nexai-server-1.tail96baca.ts.net:8443` to `https://aido.nexai.co.kr`. Before changing routes, it probes localhost with `Host: aido.nexai.co.kr` and accepts the app's normal 302 without following it. After cutover, open the new screen only at `https://aido.nexai.co.kr`; the direct `ts.net` address returns 403 because the app checks the preserved Host header. The command needs noninteractive `sudo -n`; preflight verifies it before any write. Rollback replays the saved 443 root route and verifies it against the saved JSON; 8443 is left untouched and its original response is covered by the disposable rehearsal.
 
 전체 disposable 리허설은 임시 PostgreSQL 컨테이너와 실제 Go API backend 및 고정된 실제 `server.py`를 띄워 계정·이관 데이터를 적용합니다. `screen.sh`는 systemd/Tailscale 대역으로 실행하고, 두 PAT의 `/api/me`, `Host`와 `Origin`이 `aido.nexai.co.kr`인 두 Google 로그인 시작 요청, `/`의 302와 `/nexai/issues`의 200, Google callback 주소, rollback 뒤 원래 8443 Host의 응답을 확인합니다. 종료할 때 임시 컨테이너와 파일을 지웁니다. 고정된 검토 화면 소스를 받으려면 Docker와 인증된 `gh` CLI가 필요합니다.
 
