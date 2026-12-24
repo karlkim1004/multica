@@ -14,7 +14,7 @@ python3 runner.py launch --mode check --run <이름> --config production.json --
 python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --config production.json --config $IDS  # 예약
 ```
 
-- `launch`는 이 폴더를 `~/nexai/state/multica-migration/cutover-<이름>-code/`로 복사하고 launchd 1회 작업으로 띄운다. 전환이 봇 데몬을 멈추므로 봇 런 안에서 `apply`를 직접 부르면 거부한다. 예약 취소와 수동 되돌리기 명령은 `launch`가 출력한다.
+- `launch`는 이 폴더를 `~/nexai/state/multica-migration/cutover-<이름>-code/`로 복사하고 launchd 1회 작업으로 띄운다. 전환이 봇 데몬을 멈추므로 봇 런 안에서 `apply`를 직접 부르면 거부한다. 예약 취소와 수동 되돌리기 명령은 `launch`가 출력한다. 예약 뒤 시작 전에 맥이 재부팅되면 예약이 사라지므로 다시 예약한다.
 - 이 저장소는 공개다. 작업 이름, 런타임·정기 실행 ID, 고칠 파일 목록은 `$IDS`(0600)에만 둔다. 실행기는 이 파일이 없으면 시작하지 않는다.
 - 이름은 영문 소문자와 숫자만 쓰고 매번 새로 정한다.
 - 설정을 덮어쓸 때는 `--config`를 한 번 더 준다. 예: 결과 댓글을 받을 이슈 `{"notify_issue": "<UUID>"}`.
