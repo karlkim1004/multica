@@ -1,3 +1,6 @@
+# Google sign-in starts are limited per client address (NEX-4379).
+limit_req_zone $binary_remote_addr zone=aido_google_login:10m rate=5r/m;
+
 upstream aido_frontend_293f {
     server 100.112.247.102:3006 max_fails=2 fail_timeout=5s;
     server 100.112.247.102:3005 backup;
@@ -20,6 +23,13 @@ server {
     client_max_body_size 100M;
     access_log /var/log/nginx/aido_access.log aido_timing;
 
+    # Security headers (NEX-4379). A location with its own add_header inherits none of these.
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), geolocation=(), microphone=(self)" always;
+
     # App endpoints remain on the Mac.
     location ^~ /api/aido/call-ingress/ { proxy_pass http://100.112.247.102:18001/api/calls/; proxy_http_version 1.1; proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto $scheme; proxy_read_timeout 600s; proxy_send_timeout 600s; }
     location ^~ /api/aido/ { proxy_pass http://100.112.247.102:8000; proxy_http_version 1.1; proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto $scheme; proxy_read_timeout 120s; proxy_send_timeout 120s; proxy_buffering off; }
@@ -32,7 +42,8 @@ server {
     # Dashboard and upload requests move to the self-hosted server.
     location = /api/dashboard/llm-limit-status { proxy_pass https://nexai-server-1.tail96baca.ts.net; proxy_ssl_server_name on; proxy_ssl_name nexai-server-1.tail96baca.ts.net; proxy_set_header Host aido.nexai.co.kr; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; }
     location = /api/upload-file { proxy_pass https://nexai-server-1.tail96baca.ts.net; proxy_ssl_server_name on; proxy_ssl_name nexai-server-1.tail96baca.ts.net; proxy_set_header Host aido.nexai.co.kr; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; proxy_request_buffering on; client_body_timeout 600s; proxy_read_timeout 600s; proxy_send_timeout 600s; }
-    location ^~ /_next/static/ { proxy_pass https://nexai-server-1.tail96baca.ts.net; proxy_ssl_server_name on; proxy_ssl_name nexai-server-1.tail96baca.ts.net; proxy_set_header Host aido.nexai.co.kr; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; proxy_cache aido_static; proxy_cache_valid 200 365d; proxy_cache_lock on; proxy_cache_revalidate on; proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504; add_header X-Aido-Static-Cache $upstream_cache_status always; }
+    location ^~ /_next/static/ { proxy_pass https://nexai-server-1.tail96baca.ts.net; proxy_ssl_server_name on; proxy_ssl_name nexai-server-1.tail96baca.ts.net; proxy_set_header Host aido.nexai.co.kr; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; proxy_cache aido_static; proxy_cache_valid 200 365d; proxy_cache_lock on; proxy_cache_revalidate on; proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504; add_header X-Aido-Static-Cache $upstream_cache_status always; add_header Strict-Transport-Security "max-age=31536000" always; add_header X-Content-Type-Options "nosniff" always; add_header X-Frame-Options "DENY" always; add_header Referrer-Policy "strict-origin-when-cross-origin" always; add_header Permissions-Policy "camera=(), geolocation=(), microphone=(self)" always; }
+    location = /auth/google/start { limit_req zone=aido_google_login burst=5 nodelay; limit_req_status 429; proxy_pass https://nexai-server-1.tail96baca.ts.net; proxy_ssl_server_name on; proxy_ssl_name nexai-server-1.tail96baca.ts.net; proxy_set_header Host aido.nexai.co.kr; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; }
     location /ws { proxy_pass https://nexai-server-1.tail96baca.ts.net; proxy_ssl_server_name on; proxy_ssl_name nexai-server-1.tail96baca.ts.net; proxy_set_header Host aido.nexai.co.kr; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; proxy_read_timeout 86400s; proxy_send_timeout 86400s; }
     location / { proxy_pass https://nexai-server-1.tail96baca.ts.net; proxy_ssl_server_name on; proxy_ssl_name nexai-server-1.tail96baca.ts.net; proxy_set_header Host aido.nexai.co.kr; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto https; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; proxy_read_timeout 120s; }
 }
