@@ -2,11 +2,18 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -46,6 +53,7 @@ func TestSignupGating(t *testing.T) {
 type mockDB struct {
 	db.DBTX
 	getUserErr error
+	execCount  int
 }
 
 func (m *mockDB) QueryRow(ctx context.Context, sql string, args ...interface{}) pgx.Row {
@@ -53,6 +61,7 @@ func (m *mockDB) QueryRow(ctx context.Context, sql string, args ...interface{}) 
 }
 
 func (m *mockDB) Exec(ctx context.Context, sql string, args ...interface{}) (pgconn.CommandTag, error) {
+	m.execCount++
 	return pgconn.NewCommandTag("INSERT 1"), nil
 }
 
@@ -62,7 +71,72 @@ type mockRow struct {
 }
 
 func (m *mockRow) Scan(dest ...interface{}) error {
+	if m.err == nil && len(dest) >= 3 {
+		id, _ := uuid.Parse("00000000-0000-4000-8000-000000000001")
+		if v, ok := dest[0].(*pgtype.UUID); ok {
+			v.Bytes, v.Valid = id, true
+		}
+		if v, ok := dest[1].(*string); ok {
+			*v = "synthetic"
+		}
+		if v, ok := dest[2].(*string); ok {
+			*v = "synthetic@example.test"
+		}
+	}
 	return m.err
+}
+
+type googleOAuthRoundTripper struct{}
+
+func (googleOAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body string
+	switch req.URL.Host + req.URL.Path {
+	case "oauth2.googleapis.com/token":
+		body = `{"access_token":"synthetic-access","id_token":"synthetic-id"}`
+	case "www.googleapis.com/oauth2/v2/userinfo":
+		body = `{"email":"synthetic@example.test","name":"synthetic"}`
+	default:
+		return nil, fmt.Errorf("unexpected OAuth request: %s", req.URL.Host+req.URL.Path)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+}
+
+func TestGoogleLoginUsesPrecreatedIdentityAndRejectsUnlistedIdentity(t *testing.T) {
+	t.Setenv("GOOGLE_CLIENT_ID", "synthetic-client")
+	t.Setenv("GOOGLE_CLIENT_SECRET", "synthetic-secret")
+	t.Setenv("JWT_SECRET", "synthetic-jwt-secret-for-test-only")
+	previousClient := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: googleOAuthRoundTripper{}}
+	t.Cleanup(func() { http.DefaultClient = previousClient })
+
+	for _, tc := range []struct {
+		name       string
+		getUserErr error
+		wantStatus int
+		wantEmail  string
+	}{
+		{name: "precreated user", wantStatus: http.StatusOK, wantEmail: "synthetic@example.test"},
+		{name: "unlisted new user", getUserErr: pgx.ErrNoRows, wantStatus: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &mockDB{getUserErr: tc.getUserErr}
+			h := newTestHandler(Config{AllowSignup: false})
+			h.Queries = db.New(store)
+			body, _ := json.Marshal(GoogleLoginRequest{Code: "synthetic-code", RedirectURI: "http://localhost/callback"})
+			req := httptest.NewRequest(http.MethodPost, "/auth/google", strings.NewReader(string(body)))
+			res := httptest.NewRecorder()
+			h.GoogleLogin(res, req)
+			if res.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", res.Code, tc.wantStatus, res.Body.String())
+			}
+			if tc.wantEmail != "" && !strings.Contains(res.Body.String(), `"email":"`+tc.wantEmail+`"`) {
+				t.Fatalf("response did not return precreated identity: %s", res.Body.String())
+			}
+			if store.execCount != 0 {
+				t.Fatalf("Google login created a user unexpectedly: Exec called %d times", store.execCount)
+			}
+		})
+	}
 }
 
 func TestFindOrCreateUserGating(t *testing.T) {
