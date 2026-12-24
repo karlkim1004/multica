@@ -336,6 +336,10 @@ def main():
         page_status, _, _, _ = screen_request(screen_port, "/nexai/issues")
         if root_status != 302 or root_location != "/nexai/issues" or page_status != 200:
             raise RuntimeError("public Host did not receive the expected issue-board responses")
+        tailnet_status, _, _, _ = screen_request(
+            screen_port, "/", host="nexai-server-1.tail96baca.ts.net")
+        if tailnet_status != 403:
+            raise RuntimeError("direct ts.net screen access was not rejected after cutover")
         for _identity in (owner_email, member_email):
             status, location, _, _ = screen_request(screen_port, "/auth/google/start")
             callback = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query).get("redirect_uri", [""])[0]
