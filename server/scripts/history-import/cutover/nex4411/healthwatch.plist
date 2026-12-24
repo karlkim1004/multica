@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>co.nexai.nex4411-healthwatch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/REPLACE_ME/nexai/scripts/nex4411/healthwatch.py</string>
+    <string>--config</string><string>/Users/REPLACE_ME/nexai/state/nex4411/healthwatch.json</string>
+    <string>--state</string><string>/Users/REPLACE_ME/nexai/state/nex4411/healthwatch-state.json</string>
+  </array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/Users/REPLACE_ME/Library/Logs/nex4411-healthwatch.log</string>
+  <key>StandardErrorPath</key><string>/Users/REPLACE_ME/Library/Logs/nex4411-healthwatch.err</string>
+</dict>
+</plist>
