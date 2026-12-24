@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from history_batches import build
 from make_inputs import check_files, mapping, referenced_members
 
-TABLES = ("project", "issue_label", "issue", "comment", "chat_session", "chat_message", "attachment",
+TABLES = ("project", "issue_label", "issue", "comment", "chat_session", "chat_secret", "chat_message", "attachment",
           "issue_to_label", "issue_subscriber", "agent")
 
 

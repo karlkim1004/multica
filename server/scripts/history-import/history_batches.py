@@ -37,12 +37,22 @@ def dump_sql(workspace):
         "issue": f"issue x WHERE x.workspace_id = '{workspace}'",
         "comment": f"comment x WHERE x.workspace_id = '{workspace}'",
         "chat_session": f"chat_session x WHERE x.workspace_id = '{workspace}'",
+        "chat_secret": ("chat_secret x JOIN chat_session s ON s.id = x.chat_session_id "
+                        f"WHERE s.workspace_id = '{workspace}'"),
         "chat_message": ("chat_message x JOIN chat_session s ON s.id = x.chat_session_id "
                          f"WHERE s.workspace_id = '{workspace}'"),
         "attachment": f"attachment x WHERE x.workspace_id = '{workspace}'",
     }
-    queries = [f"SELECT json_build_object('table', '{table}', 'row', to_jsonb(x)) FROM {source};"
-               for table, source in sources.items()]
+    queries = []
+    for table, source in sources.items():
+        if table == "chat_secret":
+            query = ("SELECT json_build_object('table', 'chat_secret', 'row', json_build_object("
+                     "'id', x.secret_ref, 'workspace_id', x.workspace_id, "
+                     "'chat_session_id', x.chat_session_id, 'ciphertext_hex', encode(x.ciphertext, 'hex'), "
+                     "'created_at', x.created_at))")
+        else:
+            query = f"SELECT json_build_object('table', '{table}', 'row', to_jsonb(x))"
+        queries.append(f"{query} FROM {source};")
     # Agents: identity columns only. Instructions, env and runtime are never read.
     queries.append("SELECT json_build_object('table', 'agent', 'row', json_build_object("
                    "'id', id, 'name', name, 'created_at', created_at)) "
@@ -173,6 +183,8 @@ def build(rows, target, mapping, ledger, files_root):
     skipped_messages = {r["id"] for r in rows["chat_message"] if r["chat_session_id"] in skipped_sessions}
     identity_exceptions = {
         "chat_session": sorted(skipped_sessions), "chat_message": sorted(skipped_messages),
+        "chat_secret": sorted(r["id"] for r in rows["chat_secret"]
+                              if r["chat_session_id"] in skipped_sessions),
         "attachment": sorted(r["id"] for r in rows["attachment"]
                              if r.get("chat_session_id") in skipped_sessions
                              or r.get("chat_message_id") in skipped_messages),
@@ -243,6 +255,19 @@ def build(rows, target, mapping, ledger, files_root):
             agent_id=identity("agent", row["agent_id"], "chat_session"),
             **{key: row[key] for key in ("title", "status", "created_at", "updated_at")})
         out["chat_session"].append(session)
+    imported_sessions = {row["id"] for row in out["chat_session"]}
+    for row in rows["chat_secret"]:
+        if row["chat_session_id"] in imported_sessions:
+            ciphertext = row["ciphertext_hex"]
+            if not isinstance(ciphertext, str) or not ciphertext or len(ciphertext) % 2:
+                raise ValueError("invalid chat_secret ciphertext")
+            try:
+                bytes.fromhex(ciphertext)
+            except ValueError as error:
+                raise ValueError("invalid chat_secret ciphertext") from error
+            out["chat_secret"].append(dict(
+                id=row["id"], workspace_id=workspace, chat_session_id=row["chat_session_id"],
+                ciphertext_hex=ciphertext, created_at=row["created_at"]))
     for row in rows["chat_message"]:
         if row["id"] in skipped_messages:
             continue
@@ -455,7 +480,8 @@ def verify(out_dir):
     batches = ",".join(f"'{UUID(entry['batch'])}'" for entry in index["batches"])
     result = {}
     for table in TABLES:
-        query = (f"SELECT r.row_id FROM history_import_row r JOIN {table} t ON t.id = r.row_id "
+        key = "secret_ref" if table == "chat_secret" else "id"
+        query = (f"SELECT r.row_id FROM history_import_row r JOIN {table} t ON t.{key} = r.row_id "
                  f"WHERE r.table_name = '{table}' AND r.import_batch_id IN ({batches});")
         output = subprocess.run(V2_PSQL, input=query, text=True, capture_output=True, check=True)
         actual = Counter(output.stdout.split())
