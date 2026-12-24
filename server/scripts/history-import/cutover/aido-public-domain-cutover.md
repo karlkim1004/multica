@@ -22,3 +22,18 @@
 ## 실행 파일
 
 맥에서 `./public.sh check|apply|rollback`을 호출한다. `check`는 읽기 전용이다. `apply`와 `rollback`은 운영 변경 명령이며 본 이슈에서는 실행하지 않는다. `apply`는 현재 두 사이트 파일의 SHA-256이 각각 `ed8ce46ca883afa8376352041f0e927fa45966ffe5bd51d71680d0964e6ddd02` 및 `68f4cabcca33744492551e5021f8e589683d136f95246731b0779ec56445bab3`일 때만 진행한다.
+
+### 전환 뒤 확인 기준 (NEX-4379)
+
+로그인 시도 제한(`/auth/google/start`, 주소별 분당 5회와 burst 5)과 보안 헤더 5개는 `aido.nexai.co.kr` 파일에 들어 있다. 따로 덧붙이지 않는다. 손으로 고치면 해시가 달라져 `rollback`이 멈춘다.
+
+`apply`가 확인하는 것:
+
+- **맥 앱 경로 6개:** 교체 직전 응답 코드와 같아야 한다. 정상일 때도 404나 303을 주는 경로가 있어 정해진 코드와 비교하지 않는다. 교체 전부터 5xx이던 경로는 경고만 한다.
+- **새 화면:** `/`는 302로 `/nexai/issues`에 가고, `/nexai/issues`는 200이며 보안 헤더 5개가 있다.
+- **로그인 주소:** `/auth/google/start`가 Google로 가고 돌아올 주소가 `https://aido.nexai.co.kr/auth/google/callback`이다. 화면 서버의 `--https-origin`이 `https://aido.nexai.co.kr`이 아니면 화면이 403을 주므로 여기서 멈춘다.
+- **웹소켓:** `/ws?workspace_slug=nexai`가 101이다. 워크스페이스 없는 `/ws`는 400이 정상이다.
+
+실패하면 5초 간격으로 세 번까지 다시 확인하고, 그래도 실패하면 원본으로 되돌린다.
+
+리허설(운영에 닿지 않음, Docker 필요): `python3 rehearse_public.py --original <현행 두 파일 폴더> --workbench <nexai 저장소의 platform/nexai-workbench>`
