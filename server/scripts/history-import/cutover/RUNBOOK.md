@@ -260,9 +260,9 @@ rm -rf -- "$SRC"            # 원본 본문 사본. $WORK 와 맥 백업은 되�
 | `multica.nexai.co.kr` `/` 및 화면 경로 | `https://nexai.co.kr/`로 302 | Location 확인 |
 | `multica.nexai.co.kr` `/api`, `/api/*`, `/ws`, `/ws/*` | 410 | 각 경로 410 확인 |
 
-이 표는 동봉한 [`aido-public-domain-cutover.md`](aido-public-domain-cutover.md)와 같다. 앱이 자주 호출하는 `/api/dashboard/llm-limit-status`와 `/api/upload-file`은 자체 서버로 전달한다. 실행 파일은 `public-domain-cutover.sh`이며, 접속 환경 변수 기본값은 `ubuntu@152.67.216.156` 및 `$HOME/.ssh/oracle_dashboard`이다.
+이 표는 동봉한 [`aido-public-domain-cutover.md`](aido-public-domain-cutover.md)와 같다. 앱이 자주 호출하는 `/api/dashboard/llm-limit-status`와 `/api/upload-file`은 자체 서버로 전달한다. 실행 파일은 `public.sh`이며, 접속 환경 변수 기본값은 `ubuntu@152.67.216.156` 및 `$HOME/.ssh/oracle_dashboard`이다.
 
-`public-domain-cutover.sh check`는 현행 파일이 검토한 SHA-256과 같은지, `nginx -t`와 현재 주요 URL 응답이 정상인지 확인하며 파일을 쓰지 않는다. `apply`는 같은 해시를 다시 확인한 뒤 보호된 백업을 만들고 파일 설치 → `nginx -t` → reload → 경로별 smoke 순서로 실행한다. 문법 또는 경로 확인이 실패하면 원본 파일을 자동 복구하며, 적용 전 해시가 다르면 멈춘다. `rollback`은 저장한 원본을 복구하고 `nginx -t`, reload, 원본 SHA-256을 확인한다. 이 스크립트는 전환 당일 NEX-4333에서만 호출하며 본 이슈에서는 운영 `check`만 수행한다.
+`public.sh check`는 현행 파일이 검토한 SHA-256과 같은지, `nginx -t`와 현재 주요 URL 응답이 정상인지 확인하며 파일을 쓰지 않는다. `apply`는 파일별 원본/목표 해시를 확인한 뒤 보호된 백업을 만들고 파일 설치 → `nginx -t` → reload → 경로별 smoke 순서로 실행한다. 두 사이트 파일이 `sites-enabled` 심볼릭 링크이면 `sites-available`의 링크 대상을 갱신한다. 문법 또는 경로 확인이 실패하면 원본 파일을 자동 복구하며, 원본/목표가 아닌 해시에서는 멈춘다. `rollback`은 이미 원본이면 0으로 끝나고, 저장한 원본이 있으면 복구 후 `nginx -t`, reload, 원본 SHA-256을 확인한다. 이 스크립트는 전환 당일 NEX-4333에서만 호출하며 본 이슈에서는 운영 `check`만 수행한다.
 
 전환 때는 aido의 앱 전용 location을 기존 frontend catch-all보다 먼저 둔다. `/api/aido/call-ingress/`처럼 더 구체적인 기존 location도 그대로 보존한다. 앱 경로가 웹 catch-all로 넘어가면 안 된다. 변경 전 백업은 서버의 보호된 설정 사본으로 만들고, 별도 임시 nginx 설정에서 `nginx -t`와 아래 host/path smoke를 통과한 뒤 운영 적용 순서를 잡는다. 적용 직후와 되돌리기 절차는 다음을 따른다.
 

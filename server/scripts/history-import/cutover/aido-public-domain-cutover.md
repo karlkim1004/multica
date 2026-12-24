@@ -1,6 +1,6 @@
 # 공개 주소 경로 기준표 (NEX-4407)
 
-이 표는 [`RUNBOOK.md`](RUNBOOK.md)의 공개 경로 변경안과 함께 유지한다. 전환은 NEX-4333 실행기에서만 수행한다. 현재 Oracle 파일 해시가 검토한 값과 다르면 `public-domain-cutover.sh apply`는 중단한다.
+이 표는 [`RUNBOOK.md`](RUNBOOK.md)의 공개 경로 변경안과 함께 유지한다. 전환은 NEX-4333 실행기에서만 수행한다. 현재 Oracle 파일 해시가 검토한 값과 다르면 `public.sh apply`는 중단한다.
 
 | Host / 경로 | 전환 후 전달 | 완료 확인 |
 |---|---|---|
@@ -21,4 +21,4 @@
 
 ## 실행 파일
 
-맥에서 `./public-domain-cutover.sh check|apply|rollback`을 호출한다. `check`는 읽기 전용이다. `apply`와 `rollback`은 운영 변경 명령이며 본 이슈에서는 실행하지 않는다. `apply`는 현재 두 사이트 파일의 SHA-256이 각각 `ed8ce46ca883afa8376352041f0e927fa45966ffe5bd51d71680d0964e6ddd02` 및 `68f4cabcca33744492551e5021f8e589683d136f95246731b0779ec56445bab3`일 때만 진행한다.
+맥에서 `./public.sh check|apply|rollback`을 호출한다. `check`는 읽기 전용이다. `apply`와 `rollback`은 운영 변경 명령이며 본 이슈에서는 실행하지 않는다. `apply`는 현재 두 사이트 파일의 SHA-256이 각각 `ed8ce46ca883afa8376352041f0e927fa45966ffe5bd51d71680d0964e6ddd02` 및 `68f4cabcca33744492551e5021f8e589683d136f95246731b0779ec56445bab3`일 때만 진행한다.
