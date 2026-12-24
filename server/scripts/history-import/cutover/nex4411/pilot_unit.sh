@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run on nexai-server-1 as admin. Never stop a daemon until its task count is zero.
+UNIT=nex4078-pilot.service
+DEST=/etc/systemd/system/$UNIT
+TEMPLATE=${TEMPLATE:-$(cd -- "$(dirname -- "$0")" && pwd)/pilot.service}
+ACTION=${1:-check}
+
+active_tasks() {
+  env -u MULTICA_TOKEN -u MULTICA_SERVER_URL multica --profile nex3430-selfhost daemon status --output json |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d.get("active_task_count", -1)))'
+}
+
+check() {
+  test -x /usr/local/bin/multica
+  test -r "$TEMPLATE"
+  test "$(id -un)" = admin
+  test "$(active_tasks)" = 0 || { echo "active tasks prevent unit replacement" >&2; return 2; }
+  if [ -e "$DEST" ]; then
+    cmp -s "$TEMPLATE" "$DEST" || { echo "existing persistent unit differs; refusing overwrite" >&2; return 2; }
+  fi
+  if pgrep -af '[m]ultica daemon start.*--daemon-id nex4078-pilot' >/dev/null; then
+    systemctl is-active --quiet "$UNIT" || { echo "pilot process is not owned by expected systemd unit" >&2; return 2; }
+  fi
+  echo "check PASS: idle; persistent unit can be installed"
+}
+
+apply() {
+  check
+  if [ -e "$DEST" ] && cmp -s "$TEMPLATE" "$DEST"; then
+    sudo systemctl enable --now "$UNIT"
+    [ "$(systemctl show "$UNIT" -p FragmentPath --value)" = "$DEST" ] || {
+      echo "loaded unit is not the persistent file" >&2
+      return 3
+    }
+    echo "apply PASS: unit already installed, enabled, and active"
+    return
+  fi
+  # Keep an exact recovery copy outside /run, which is cleared on reboot.
+  backup="/home/admin/nex4411-pilot.service.before"
+  if [ -e "$DEST" ]; then sudo cp -p "$DEST" "$backup"; fi
+  # The cutover runner stops the transient pilot before this helper is called.
+  # Retain enough information to restore that runtime form if an operator rolls back.
+  touch /home/admin/nex4411-pilot.transient.was-active
+  sudo install -o root -g root -m 0644 "$TEMPLATE" "$DEST"
+  sudo systemctl daemon-reload
+  # Stop the transient instance only after the idle check; systemd owns the replacement.
+  if systemctl is-active --quiet "$UNIT"; then sudo systemctl stop "$UNIT"; fi
+  sudo systemctl enable --now "$UNIT"
+  systemctl is-active --quiet "$UNIT" || { echo "persistent unit failed to start; run rollback" >&2; return 3; }
+  [ "$(systemctl show "$UNIT" -p FragmentPath --value)" = "$DEST" ] || {
+    echo "loaded unit is not the persistent file" >&2
+    return 3
+  }
+  echo "apply PASS: persistent unit enabled and active"
+}
+
+rollback() {
+  backup="/home/admin/nex4411-pilot.service.before"
+  tasks=$(active_tasks) || { echo "cannot read active task count; refusing rollback" >&2; return 2; }
+  [ "$tasks" = 0 ] || { echo "active tasks prevent rollback" >&2; return 2; }
+  if [ -e "$backup" ]; then
+    sudo install -o root -g root -m 0644 "$backup" "$DEST"
+    sudo systemctl daemon-reload
+    sudo systemctl restart "$UNIT"
+    echo "rollback PASS: previous persistent unit restored and restarted"
+  else
+    sudo systemctl disable --now "$UNIT"
+    sudo rm -f "$DEST"
+    sudo systemctl daemon-reload
+    if [ -e /home/admin/nex4411-pilot.transient.was-active ]; then
+      sudo systemd-run --unit=nex4078-pilot --uid=admin --working-directory=/home/admin \
+        --setenv=HOME=/home/admin --setenv=LANG=en_US.UTF-8 \
+        /usr/local/bin/multica daemon start --foreground --daemon-id nex4078-pilot \
+        --device-name nex4078-linux --max-concurrent-tasks 8 --no-auto-update --profile nex3430-selfhost
+      rm -f /home/admin/nex4411-pilot.transient.was-active
+    fi
+    echo "rollback PASS: newly installed persistent unit removed"
+  fi
+}
+
+case "$ACTION" in check) check ;; apply) apply ;; rollback) rollback ;; *) echo "usage: $0 check|apply|rollback" >&2; exit 2 ;; esac
