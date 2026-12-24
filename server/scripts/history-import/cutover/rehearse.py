@@ -4,6 +4,7 @@
 import hashlib
 import base64
 import http.server
+import base64
 import json
 import os
 import pathlib
@@ -16,6 +17,8 @@ import threading
 import time
 import uuid
 import urllib.request
+import urllib.error
+import urllib.parse
 
 
 REPO = pathlib.Path(__file__).resolve().parents[4]
@@ -67,6 +70,23 @@ def screen_probe_server(port):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
+
+
+def screen_request(port, path, host="aido.nexai.co.kr", origin="https://aido.nexai.co.kr", cookie=None):
+    headers = {"Host": host, "Origin": origin}
+    if cookie:
+        headers["Cookie"] = cookie
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers)
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_args, **_kwargs):
+            return None
+    opener = urllib.request.build_opener(NoRedirect)
+    try:
+        response = opener.open(request, timeout=5)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response:
+        return response.status, response.headers.get("Location", ""), response.headers, response.read()
 
 
 def write_fake_tools(bin_dir, serve_state):
@@ -236,6 +256,7 @@ def main():
         shutil.copy2(source, app_dir / "server.py")
         shutil.copy2(source, stage / "nexai-workbench-server.py")
         (app_dir / "web_auth.py").write_bytes(fetch_source("platform/nexai-workbench/web_auth.py"))
+        (app_dir / "index.html").write_bytes(fetch_source("platform/nexai-workbench/index.html"))
         (dropins / "nex3784-google.conf").write_text(
             "[Service]\nExecStart=python server.py --https-origin https://nexai-server-1.tail96baca.ts.net:8443\n")
 
@@ -313,6 +334,38 @@ def main():
         staged_accounts.chmod(0o600)
         for _ in range(2):
             run(["bash", CUTOVER / "screen.sh", "apply"], env=env)
+        if "--https-origin https://aido.nexai.co.kr" not in (dropins / "zz-nex1957-443.conf").read_text():
+            raise RuntimeError("screen apply did not install the public AIDO origin")
+        server.shutdown()
+        server.server_close()
+        server = None
+        cli = bin_dir / "multica"
+        cli.write_text("#!/bin/sh\nexit 0\n")
+        cli.chmod(0o700)
+        screen_env = os.environ | {
+            "NEXAI_GOOGLE_CLIENT_ID": "synthetic-client",
+            "NEXAI_GOOGLE_CLIENT_SECRET": "synthetic-secret",
+            "NEXAI_GOOGLE_ALLOWED_EMAIL": f"{owner_email},{member_email}",
+        }
+        live_screen = subprocess.Popen([
+            "python3", app_dir / "server.py", "--auth-config", screen_accounts,
+            "--https-origin", "https://aido.nexai.co.kr", "--google-env", "--google-only",
+            "--cli-binary", cli, "--port", str(screen_port),
+        ], cwd=app_dir, env=screen_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_port(screen_port)
+        try:
+            root_status, root_location, _, _ = screen_request(screen_port, "/")
+            page_status, _, _, _ = screen_request(screen_port, "/nexai/issues")
+            if root_status != 302 or root_location != "/nexai/issues" or page_status != 200:
+                raise RuntimeError("public Host did not receive the expected issue-board responses")
+            for _identity in (owner_email, member_email):
+                status, location, _, _ = screen_request(screen_port, "/auth/google/start")
+                callback = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query).get("redirect_uri", [""])[0]
+                if status != 302 or callback != "https://aido.nexai.co.kr/auth/google/callback":
+                    raise RuntimeError("Google login did not use the public AIDO callback origin")
+        finally:
+            live_screen.terminate()
+            live_screen.wait(timeout=10)
         run(["docker", "run", "--rm", "--network", "host", *go_mounts, "-e", f"DATABASE_URL={db_url}",
              "-e", f"NEX4406_E2E_EMAILS={owner_email},{member_email}", "-e", f"NEX4406_E2E_WORKSPACE_ID={workspace}",
              IMAGE, "go", "test", "./internal/handler", "-run",
@@ -321,6 +374,24 @@ def main():
             env=os.environ | {"PATH": f"{path_env}:{os.environ['PATH']}", "NEX4406_DB_CONTAINER": db_container})
         for _ in range(2):
             run(["bash", CUTOVER / "screen.sh", "rollback"], env=env)
+        rollback_screen = subprocess.Popen([
+            "python3", app_dir / "server.py", "--auth-config", screen_accounts,
+            "--https-origin", "https://nexai-server-1.tail96baca.ts.net:8443",
+            "--google-env", "--google-only", "--cli-binary", cli, "--port", str(screen_port),
+        ], cwd=app_dir, env=os.environ | {
+            "NEXAI_GOOGLE_CLIENT_ID": "synthetic-client",
+            "NEXAI_GOOGLE_CLIENT_SECRET": "synthetic-secret",
+            "NEXAI_GOOGLE_ALLOWED_EMAIL": owner_email,
+        }, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_port(screen_port)
+        try:
+            rollback_status, rollback_location, _, _ = screen_request(
+                screen_port, "/", host="nexai-server-1.tail96baca.ts.net:8443", origin="")
+            if rollback_status != 302 or rollback_location != "/nexai/issues":
+                raise RuntimeError("rollback did not restore the original 8443 screen response")
+        finally:
+            rollback_screen.terminate()
+            rollback_screen.wait(timeout=10)
         for _ in range(2):
             run(["bash", CUTOVER / "accounts.sh", "rollback"], env=env)
         for path, content in baseline.items():

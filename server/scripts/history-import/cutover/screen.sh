@@ -48,9 +48,9 @@ import sys
 from pathlib import Path
 text = Path(sys.argv[1]).read_text()
 old = "--https-origin https://nexai-server-1.tail96baca.ts.net:8443"
-new = "--https-origin https://nexai-server-1.tail96baca.ts.net"
+new = "--https-origin https://aido.nexai.co.kr"
 old_count, new_count = text.count(old), text.count(new)
-if not ((old_count == 1 and new_count == 1) or (old_count == 0 and new_count == 1)):
+if not ((old_count == 1 and new_count == 0) or (old_count == 0 and new_count == 1)):
     raise SystemExit("STOP: unexpected screen origin in reviewed drop-in")
 PY
 }
@@ -185,13 +185,13 @@ from pathlib import Path
 source, target = map(Path, sys.argv[1:])
 text = source.read_text()
 old = "--https-origin https://nexai-server-1.tail96baca.ts.net:8443"
-new = "--https-origin https://nexai-server-1.tail96baca.ts.net"
+new = "--https-origin https://aido.nexai.co.kr"
 if text.count(old) == 1:
     text = text.replace(old, new, 1)
 elif text.count(new) != 1:
     raise SystemExit("STOP: expected exactly one reviewed HTTPS origin")
-if ":8443" in text.split("--https-origin", 1)[1].split()[0]:
-    raise SystemExit("STOP: HTTPS origin still points at 8443")
+if new not in text or "--https-origin https://nexai-server-1.tail96baca.ts.net" in text:
+    raise SystemExit("STOP: HTTPS origin is not the public AIDO origin")
 target.write_text(text)
 PY
   sudo_run install -D -m 600 "$BACKUP/screen-config.next" "$SCREEN_CONFIG"
