@@ -6,6 +6,7 @@ UNIT=nex4078-pilot.service
 DEST=/etc/systemd/system/$UNIT
 TEMPLATE=${TEMPLATE:-$(cd -- "$(dirname -- "$0")" && pwd)/pilot.service}
 ACTION=${1:-check}
+STARTUP_WAIT_SECONDS=${STARTUP_WAIT_SECONDS:-5}
 
 active_tasks() {
   local status
@@ -43,6 +44,24 @@ check() {
   echo "check PASS: idle; persistent unit can be installed"
 }
 
+verify_started() {
+  local initial_pid current_pid status attempt
+  initial_pid=$(systemctl show "$UNIT" -p MainPID --value)
+  [[ "$initial_pid" =~ ^[1-9][0-9]*$ ]] || initial_pid=0
+  for ((attempt = 0; attempt < STARTUP_WAIT_SECONDS; attempt++)); do
+    sleep 1
+    current_pid=$(systemctl show "$UNIT" -p MainPID --value)
+    if [ "$initial_pid" -gt 0 ] && [ "$current_pid" = "$initial_pid" ] && systemctl is-active --quiet "$UNIT"; then
+      status=$(env -u MULTICA_TOKEN -u MULTICA_SERVER_URL multica --profile nex3430-selfhost daemon status --output json) || continue
+      if python3 -c 'import json,sys; raise SystemExit(0 if json.loads(sys.argv[1]).get("status") == "running" else 1)' "$status"; then
+        return 0
+      fi
+    fi
+  done
+  echo "persistent unit did not remain running with daemon status running; run rollback" >&2
+  return 3
+}
+
 apply() {
   check
   if [ -e "$DEST" ] && cmp -s "$TEMPLATE" "$DEST"; then
@@ -51,6 +70,7 @@ apply() {
       echo "loaded unit is not the persistent file" >&2
       return 3
     }
+    verify_started || return $?
     echo "apply PASS: unit already installed, enabled, and active"
     return
   fi
@@ -66,6 +86,7 @@ apply() {
   if systemctl is-active --quiet "$UNIT"; then sudo systemctl stop "$UNIT"; fi
   sudo systemctl enable --now "$UNIT"
   systemctl is-active --quiet "$UNIT" || { echo "persistent unit failed to start; run rollback" >&2; return 3; }
+  verify_started || return $?
   [ "$(systemctl show "$UNIT" -p FragmentPath --value)" = "$DEST" ] || {
     echo "loaded unit is not the persistent file" >&2
     return 3
@@ -104,4 +125,6 @@ rollback() {
   fi
 }
 
-case "$ACTION" in check) check ;; apply) apply ;; rollback) rollback ;; *) echo "usage: $0 check|apply|rollback" >&2; exit 2 ;; esac
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "$ACTION" in check) check ;; apply) apply ;; rollback) rollback ;; *) echo "usage: $0 check|apply|rollback" >&2; exit 2 ;; esac
+fi
