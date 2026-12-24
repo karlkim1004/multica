@@ -40,36 +40,84 @@ assert_target() {
   [[ ${hashes%% *} == "$TARGET_AIDO" && ${hashes##* } == "$TARGET_MULTICA" ]] || { echo "STOP: current nginx hashes are not this cutover target" >&2; return 1; }
 }
 
-smoke() {
-  "${SSH[@]}" 'sudo bash -s' <<'REMOTE'
+APP_PATHS='/api/aido/ /api/aido/app/latest /api/v1/ai/ /api/v1/auth/ /api/calls/ /api/location/place-name'
+
+# These paths stay on the Mac, and some of them answer 404 or 303 when healthy. So the
+# expectation is what they answered just before the switch, not a fixed list of codes.
+baseline() {
+  "${SSH[@]}" "sudo bash -s -- '$REMOTE_DIR' $APP_PATHS" <<'REMOTE'
 set -euo pipefail
-probe() {
-  host=$1 path=$2 expected=$3
-  status=$(curl --silent --show-error --insecure --max-time 12 --resolve "$host:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$host$path") || return 1
-  [[ ,$expected, == *,${status},* ]] || { echo "FAIL $host $path status=$status expected=${expected//,/, }" >&2; return 1; }
-  printf '%s %s %s\n' "$host" "$path" "$status"
-}
-probe aido.nexai.co.kr /api/aido/ 200,401,405,422
-probe aido.nexai.co.kr /api/v1/ai/ 200,401,405,422
-probe aido.nexai.co.kr /api/v1/auth/ 200,401,405,422
-probe aido.nexai.co.kr /api/calls/ 200,401,405,422
-probe aido.nexai.co.kr /api/location/place-name 200,401,405,422
-probe aido.nexai.co.kr /health 200
-probe aido.nexai.co.kr / 200
-probe aido.nexai.co.kr /api/dashboard/llm-limit-status 200
-probe aido.nexai.co.kr /api/upload-file 200,401,405,422
-ws_status=$(curl --silent --show-error --insecure --http1.1 --max-time 3 --resolve 'aido.nexai.co.kr:443:127.0.0.1' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -o /dev/null -w '%{http_code}' https://aido.nexai.co.kr/ws) || ws_rc=$?
-[[ ${ws_status:-000} == 101 ]] || { echo "FAIL aido.nexai.co.kr /ws websocket status=${ws_status:-000} curl_rc=${ws_rc:-0} expected=101" >&2; exit 1; }
-echo 'aido.nexai.co.kr /ws websocket 101'
-probe multica.nexai.co.kr / 302
-headers=$(curl --silent --show-error --insecure --max-time 12 --resolve 'multica.nexai.co.kr:443:127.0.0.1' -D - -o /dev/null https://multica.nexai.co.kr/)
-grep -Eiq '^location: https://nexai\.co\.kr/' <<<"$headers" || { echo 'FAIL multica.nexai.co.kr / missing expected Location' >&2; exit 1; }
-echo 'multica.nexai.co.kr / Location https://nexai.co.kr/'
-probe multica.nexai.co.kr /api 410
-probe multica.nexai.co.kr /api/health 410
-probe multica.nexai.co.kr /ws 410
-probe multica.nexai.co.kr /ws/ 410
+d=$1; shift
+for path in "$@"; do
+  status=$(curl --silent --insecure --max-time 12 --resolve aido.nexai.co.kr:443:127.0.0.1 -o /dev/null -w '%{http_code}' "https://aido.nexai.co.kr$path") || true
+  printf '%s %s\n' "$path" "${status:-000}"
+done > "$d/app-baseline.next"
+mv "$d/app-baseline.next" "$d/app-baseline"
+sed 's/^/before /' "$d/app-baseline"
 REMOTE
+}
+
+smoke() {
+  "${SSH[@]}" "sudo bash -s -- '$REMOTE_DIR'" <<'REMOTE'
+set -euo pipefail
+d=$1
+A=aido.nexai.co.kr M=multica.nexai.co.kr
+fail() { echo "FAIL $*" >&2; exit 1; }
+get() { # host path [curl options]; prints the status, leaves the headers in $h
+  local host=$1 path=$2; shift 2
+  curl --silent --insecure --max-time 12 --resolve "$host:443:127.0.0.1" -D "$h" -o /dev/null -w '%{http_code}' "$@" "https://$host$path" || true
+}
+probe() {
+  local status; status=$(get "$1" "$2")
+  [[ $status == "$3" ]] || fail "$1 $2 status=$status expected=$3"
+  echo "$1 $2 $status"
+}
+header() { grep -Eiq "$1" "$h" || fail "$2"; }
+h=$(mktemp); trap 'rm -f "$h"' EXIT
+
+[[ -s $d/app-baseline ]] || fail 'no app baseline from before the switch'
+while read -r path before; do
+  now=$(get $A "$path")
+  # An app endpoint that was already down before the switch must not undo it.
+  if [[ $before == 000 || $before == 5?? ]]; then echo "WARN $A $path was $before before the switch, now $now"; continue; fi
+  [[ $now == "$before" ]] || fail "$A $path status=$now before=$before"
+  echo "$A $path $now (same as before)"
+done < "$d/app-baseline"
+probe $A /health 200
+
+probe $A / 302
+header '^location: (https://aido\.nexai\.co\.kr)?/nexai/issues' "$A / does not lead to /nexai/issues"
+probe $A /nexai/issues 200
+for name in Strict-Transport-Security X-Content-Type-Options X-Frame-Options Referrer-Policy Permissions-Policy; do
+  header "^$name:" "$A /nexai/issues has no $name"
+done
+echo "$A security headers 5"
+# Proves that the new screen accepts this address as its own and sends Google back to it.
+probe $A /auth/google/start 302
+header '^location: https://accounts\.google\.com/.*redirect_uri=https%3A%2F%2Faido\.nexai\.co\.kr%2Fauth%2Fgoogle%2Fcallback(&|[[:space:]]|$)' "$A sign-in does not return to $A"
+probe $A /api/dashboard/llm-limit-status 200
+probe $A /api/upload-file 405
+# The server upgrades only with a workspace; a bare /ws is a correct 400. curl then times out on
+# the open socket, which is expected.
+ws=$(get $A '/ws?workspace_slug=nexai' --http1.1 --max-time 3 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+[[ $ws == 101 ]] || fail "$A /ws websocket status=$ws expected=101"
+echo "$A /ws websocket 101"
+
+probe $M / 302
+header '^location: https://nexai\.co\.kr/' "$M / missing expected Location"
+for path in /api /api/health /ws /ws/; do probe $M "$path" 410; done
+REMOTE
+}
+
+# A failed smoke test restores the old address, so a slow first answer must not count as one.
+smoke_retry() {
+  local try
+  for try in 1 2 3; do
+    if smoke; then return 0; fi
+    echo "smoke attempt $try of 3 failed" >&2
+    [[ $try == 3 ]] || sleep "${SMOKE_WAIT:-5}"
+  done
+  return 1
 }
 
 case "$ACTION" in
@@ -110,11 +158,13 @@ REMOTE
     [[ $current_aido == "$EXPECTED_AIDO" || $current_aido == "$TARGET_AIDO" ]] || { echo 'STOP: aido hash is neither original nor target' >&2; exit 1; }
     [[ $current_multica == "$EXPECTED_MULTICA" || $current_multica == "$TARGET_MULTICA" ]] || { echo 'STOP: multica hash is neither original nor target' >&2; exit 1; }
     if [[ $current_aido == "$TARGET_AIDO" && $current_multica == "$TARGET_MULTICA" ]]; then
-      smoke
+      smoke_retry
       echo 'APPLY PASS: already target'
       exit 0
     fi
     "${SSH[@]}" "sudo install -d -m 700 $REMOTE_DIR"
+    # After an interrupted apply the site may already be new; keep the baseline from before it.
+    if [[ $current_aido == "$EXPECTED_AIDO" ]]; then baseline; fi
     "${SCP[@]}" "$HERE/aido.nexai.co.kr" "$HOST:/tmp/nex4407-aido"
     "${SCP[@]}" "$HERE/multica.nexai.co.kr" "$HOST:/tmp/nex4407-multica"
     "${SSH[@]}" "sudo bash -s -- '$EXPECTED_AIDO' '$EXPECTED_MULTICA' '$TARGET_AIDO' '$TARGET_MULTICA' '$REMOTE_DIR'" <<'REMOTE'
@@ -146,7 +196,7 @@ if ! nginx -t; then
 fi
 systemctl reload nginx
 REMOTE
-    if ! smoke; then
+    if ! smoke_retry; then
       "$0" rollback
       echo 'APPLY FAILED: route smoke failed; automatic rollback completed' >&2
       exit 1
