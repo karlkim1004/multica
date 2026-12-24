@@ -267,16 +267,29 @@ curl -sS -D- -o /dev/null https://multica.nexai.co.kr/ws
 
 실제 공개 URL smoke는 전환 때 실행한다. 아래 2026-12-24 격리 검증은 합성 upstream의 라우팅만 확인하며 실서비스 연결 증거가 아니다.
 
-### 사용자 계정 생성 순서
+### 사용자 계정 사전 생성 순서
 
 이메일 주소는 이 문서와 PR에 쓰지 않는다. 맥 원본의 Karen Castaneda 계정은 원본에서 최근 7일 댓글 138건이 확인됐으나 자체 서버 계정/`ALLOWED_EMAILS` 항목이 없었다. 이관기는 이메일이 같은 사용자만 연결하므로 순서가 중요하다. 기존 `kim@` 사용자도 같은 사전 점검 표에 포함한다.
 
-1. 자체 서버의 인증 환경 설정에서 `ALLOWED_EMAILS`에 두 사용자의 확인된 로그인 주소를 추가한다(값은 비밀 저장소에만 둔다).
-2. 각 사용자가 Google OAuth로 로그인하도록 하여 자체 서버 `users` 계정을 만든다.
-3. 새 계정을 대상 workspace 멤버로 추가하고 역할을 기존 원본 멤버와 대조한다.
-4. 화면 서버의 Google OAuth callback/허용 주소가 새 공개 host를 포함하는지 확인하고, 로그인 사용자 ID와 workspace ID 매핑을 기록한다. OAuth client secret은 출력·문서화하지 않는다.
-5. 이관 전 대상 `users`와 workspace membership을 읽기 전용 조회해 원본 사용자와 이메일/역할이 맞는지 확인한다. 이후에만 history-import의 `mapping.json`을 만든다.
-6. 이관 검증에서 사용자 매핑 누락이 0인지 확인한다. 계정 생성/allowlist 변경은 이 문서 편집 시 수행하지 않는다.
+계정은 Google OAuth 전에 격리 DB에 만든다. 전환 때 실제 값은 0600 파일에서만 읽는다. `ACCOUNT_INPUT`은 두 행의 TSV(`email`, name, workspace UUID, role)이고, `SCREEN_ACCOUNTS_INPUT`은 화면 `accounts.json`의 최종 두 계정 객체다. JSON 객체는 화면 서버의 `web_auth.Auth.load` 필드(`salt`, `password_hash`, `home`, `profile`, `server_url`, `workspace_id`, `token`, `writes`, `google_email`)를 충족해야 한다. 파일 내용이나 이메일은 출력·댓글·PR에 넣지 않는다.
+
+```bash
+export ACCOUNT_INPUT=/home/admin/multica-migration/stage11/accounts.tsv
+export ENV_FILE=/home/admin/multica-selfhost/.env
+export SCREEN_ACCOUNTS=/home/admin/.config/nexai-workbench-preview/accounts.json
+export SCREEN_ACCOUNTS_INPUT=/home/admin/multica-migration/stage11/screen-accounts.json
+export SCREEN_ENV_FILE=/home/admin/.config/nexai-workbench-preview/google.env
+export SCREEN_CONFIG=/etc/systemd/system/nexai-workbench-preview.service.d/zz-nex1957-443.conf
+export SCREEN_SOURCE=/etc/systemd/system/nexai-workbench-preview.service.d/nex3784-google.conf
+export SERVE_BEFORE=/home/admin/multica-migration/stage11/serve-before.json
+export BACKUP=/home/admin/multica-migration/stage11/work/accounts-screen
+bash cutover/accounts.sh check
+bash cutover/screen.sh check
+bash cutover/accounts.sh apply
+bash cutover/screen.sh apply
+```
+
+두 `check` 명령은 읽기 전용이다. 공개 경로를 열기 전 실패하면 실행기가 역순으로 `rollback`을 부른다. `screen.sh rollback`은 계정 파일과 문서에 정한 443 기본 경로를 복구하며, 새 화면을 연 뒤에는 실행하지 않는다. Google callback 등록은 미리 끝나야 하고 별도 Google 환경 허용 목록은 JSON의 두 계정과 정확히 일치해야 한다. 계정 작업은 반복 적용해도 결과가 같으며 재시도는 같은 `BACKUP` 폴더를 사용한다.
 
 ### 이관 범위 밖 자료 보존
 
