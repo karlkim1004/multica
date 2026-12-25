@@ -87,6 +87,10 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 - `pilot_unit.sh apply`로 실제 유닛을 설치하고 켜는 것.
 - `accounts.sh`, `screen.sh`, `public.sh`의 운영 `apply`. 실행기 리허설은 실제 `accounts.sh`와 나머지 둘의 대역을 썼다. 실제 `screen.sh`와 `public.sh`는 `rehearse.py`, `rehearse_public.py`에서 따로 시험했다.
 
+### 첫 운영 실행 (2026-12-26 02:00, `apply1226t0200`)
+
+이관과 대조(누락·초과 0), 교체, 봇 이동까지 통과했고 `screen`에서 실패해 자동으로 전부 되돌렸다. 새 서버는 열지 않았다. 원인은 `screen.sh`의 대기 루프가 재시작 직후의 연결 거부를 재시도하지 않은 것이다. `rehearse.py`는 화면을 미리 켜 두고 `apply`를 불러 이 틈을 재현하지 못했다. `test_screen_wait.py`가 이 틈을 시험한다. `gate`부터 뒤의 단계는 아직 운영에서 실행되지 않았다.
+
 ### 전환 전후에 사람이 정해 둘 것
 
 - 실행기는 스킬을 옮기지 않는다. NEX-4410에서 미리 옮겼다. 원본을 멈추기 전에 서버에서 `python3 /home/admin/nexai/backups/nex4410/nex4410_compare.py`를 다시 돌려 종료 코드 0인지 본다.
