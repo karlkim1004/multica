@@ -248,6 +248,8 @@ while True:
             status = response.status
     except urllib.error.HTTPError as response:
         status = response.code
+    except OSError:  # refused or reset until the restarted service listens
+        status = 0
     if 200 <= status < 400:
         raise SystemExit(0)
     else:
