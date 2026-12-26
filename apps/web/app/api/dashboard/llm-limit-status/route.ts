@@ -119,7 +119,24 @@ async function readJsonSnapshot(pathname: string): Promise<TokenSnapshot> {
 	} catch { return {}; }
 }
 
+// A secondary server has no local snapshot producers; it can relay the primary's
+// public status instead. A failed relay falls through to the local snapshots,
+// which report "unavailable" when absent.
+async function readUpstreamStatus(url: string): Promise<TokenSnapshot | null> {
+	try {
+		const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(5000) });
+		if (!response.ok) return null;
+		const parsed: unknown = await response.json();
+		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as TokenSnapshot : null;
+	} catch { return null; }
+}
+
 export async function GET() {
+	const upstreamUrl = process.env.NEXAI_LLM_LIMIT_UPSTREAM_URL;
+	if (upstreamUrl) {
+		const upstream = await readUpstreamStatus(upstreamUrl);
+		if (upstream) return NextResponse.json(upstream, { headers: { "Cache-Control": "no-store" } });
+	}
 	const [snapshot, codexStatus, claudeRuntime, geminiQuota] = await Promise.all([
 		readJsonSnapshot(process.env.NEXAI_TOKEN_SNAPSHOT_PATH ?? DEFAULT_TOKEN_SNAPSHOT_PATH),
 		readJsonSnapshot(process.env.NEXAI_CODEX_STATUS_SNAPSHOT_PATH ?? DEFAULT_CODEX_STATUS_SNAPSHOT_PATH),

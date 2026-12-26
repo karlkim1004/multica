@@ -1,7 +1,7 @@
 import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 let snapshotDir: string | undefined;
 
@@ -214,5 +214,40 @@ describe("Gemini (Antigravity) quota snapshot", () => {
 		expect(data.gemini_status).not.toBe("available");
 		expect(data.gemini_five_hour_pct).toBeNull();
 		expect(data.gemini_seven_day_pct).toBeNull();
+	});
+});
+
+describe("GET /api/dashboard/llm-limit-status with an upstream", () => {
+	afterEach(() => {
+		delete process.env.NEXAI_LLM_LIMIT_UPSTREAM_URL;
+		vi.unstubAllGlobals();
+	});
+
+	it("relays the upstream status with a plain GET", async () => {
+		process.env.NEXAI_LLM_LIMIT_UPSTREAM_URL = "https://primary.example/status";
+		const fetchMock = vi.fn().mockResolvedValue(Response.json({ five_hour_pct: 19, claude_status: "available" }));
+		vi.stubGlobal("fetch", fetchMock);
+
+		const { GET } = await import("./route");
+		const response = await GET();
+
+		expect(await response.json()).toEqual({ five_hour_pct: 19, claude_status: "available" });
+		expect(response.headers.get("Cache-Control")).toBe("no-store");
+		expect(fetchMock).toHaveBeenCalledWith("https://primary.example/status", expect.objectContaining({ cache: "no-store" }));
+		expect(fetchMock.mock.calls[0]?.[1]).not.toHaveProperty("headers");
+	});
+
+	it.each([
+		["an error status", () => Promise.resolve(Response.json({ five_hour_pct: 19 }, { status: 502 }))],
+		["a non-JSON body", () => Promise.resolve(new Response("<html>"))],
+		["a network failure", () => Promise.reject(new Error("down"))],
+	])("reports unavailable on %s", async (_name, reply) => {
+		process.env.NEXAI_LLM_LIMIT_UPSTREAM_URL = "https://primary.example/status";
+		vi.stubGlobal("fetch", vi.fn(reply));
+
+		const { GET } = await import("./route");
+		const data = await (await GET()).json();
+
+		expect(data).toMatchObject({ claude_status: "unavailable", gpt_status: "unavailable", five_hour_pct: null });
 	});
 });
