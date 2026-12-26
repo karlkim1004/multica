@@ -196,6 +196,19 @@ func TestBuildChatHistoryText(t *testing.T) {
 }
 
 func TestClaimTask_ChatCoalescedFollowUpsDoNotRunEmpty(t *testing.T) {
+	testChatCoalescedFollowUps(t, 0)
+}
+
+func TestClaimTask_ChatCoalescedFollowUpsRetireAnsweredRetry(t *testing.T) {
+	testChatCoalescedFollowUps(t, 1)
+}
+
+func TestClaimTask_ChatCoalescedFollowUpsRetireSecondGenerationRetry(t *testing.T) {
+	testChatCoalescedFollowUps(t, 2)
+}
+
+func testChatCoalescedFollowUps(t *testing.T, retryDepth int) {
+	t.Helper()
 	ctx := context.Background()
 	agent, runtime, daemon := createRuntimeGuardAgent(t, ctx)
 	session := createHandlerTestChatSession(t, agent)
@@ -234,11 +247,35 @@ func TestClaimTask_ChatCoalescedFollowUpsDoNotRunEmpty(t *testing.T) {
 		t.Fatalf("first claim = %q, want A", got)
 	}
 	active := start(first.TaskID)
+	if retryDepth == 2 {
+		if _, err := testPool.Exec(ctx, "UPDATE agent_task_queue SET max_attempts = 3 WHERE id = $1", active); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := testHandler.TaskService.FailTask(ctx, active, "test timeout", "", "", "timeout"); err != nil {
+			t.Fatal(err)
+		}
+		var retryID string
+		if err := testPool.QueryRow(ctx, "SELECT id FROM agent_task_queue WHERE parent_task_id = $1", active).Scan(&retryID); err != nil {
+			t.Fatal(err)
+		}
+		if got := claimTaskForRuntimeGuard(t, runtime, daemon).ChatMessage; got != "A" {
+			t.Fatalf("unanswered retry input = %q, want A", got)
+		}
+		active = start(retryID)
+	}
 	second := send("B")
 	third := send("C")
-	finish(active)
-	if got := claimTaskForRuntimeGuard(t, runtime, daemon).ChatMessage; got != "B\n\nC" {
-		t.Fatalf("second claim = %q, want B and C", got)
+	want := "B\n\nC"
+	if retryDepth > 0 {
+		if _, err := testHandler.TaskService.FailTask(ctx, active, "test timeout", "", "", "timeout"); err != nil {
+			t.Fatal(err)
+		}
+		want = "A\n\n" + want
+	} else {
+		finish(active)
+	}
+	if got := claimTaskForRuntimeGuard(t, runtime, daemon).ChatMessage; got != want {
+		t.Fatalf("second claim = %q, want %q", got, want)
 	}
 	finish(start(second.TaskID))
 	if got := claimRuntimeGuardTaskOrNil(t, runtime, daemon); got != nil {
@@ -252,6 +289,20 @@ func TestClaimTask_ChatCoalescedFollowUpsDoNotRunEmpty(t *testing.T) {
 	if err := testPool.QueryRow(ctx, "SELECT content FROM chat_message WHERE id = $1 AND task_id = $2", third.MessageID, third.TaskID).Scan(&kept); err != nil || kept != "C" {
 		t.Fatalf("stored C = %q, err=%v", kept, err)
 	}
+	if retryDepth > 0 {
+		if got := claimRuntimeGuardTaskOrNil(t, runtime, daemon); got != nil {
+			t.Fatalf("answered retry was dispatched with input %q", got.ChatMessage)
+		}
+		var status string
+		var startedAt pgtype.Timestamptz
+		err := testPool.QueryRow(ctx, `
+			SELECT status, started_at FROM agent_task_queue WHERE parent_task_id = $1
+		`, active).Scan(&status, &startedAt)
+		if err != nil || status != "completed" || startedAt.Valid {
+			t.Fatalf("answered retry status=%q started=%t err=%v", status, startedAt.Valid, err)
+		}
+	}
+
 	send("D")
 	if got := claimTaskForRuntimeGuard(t, runtime, daemon).ChatMessage; got != "D" {
 		t.Fatalf("next claim = %q, want D", got)

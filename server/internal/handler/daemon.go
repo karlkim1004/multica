@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/analytics"
 	"github.com/multica-ai/multica/server/internal/auth"
@@ -1820,11 +1821,12 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if len(unanswered) == 0 {
-					for _, message := range history {
-						if message.Role == "user" && message.TaskID == task.ID {
-							chatInputAlreadyAnswered = true
-							break
-						}
+					chatInputAlreadyAnswered, err = h.chatInputInHistory(r.Context(), *task, history)
+					if err != nil {
+						outcome = "error_chat_retry_lineage"
+						slog.Error("task claim: failed to load chat retry lineage", "task_id", uuidToString(task.ID), "error", err)
+						writeError(w, http.StatusInternalServerError, "failed to resolve chat retry input")
+						return
 					}
 				}
 
@@ -2265,6 +2267,31 @@ func (h *Handler) ResolveTaskSkillBundles(w http.ResponseWriter, r *http.Request
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"bundles": resolved})
+}
+
+// Native retries keep their original input linked to an ancestor task.
+func (h *Handler) chatInputInHistory(ctx context.Context, task db.AgentTaskQueue, history []db.ChatMessage) (bool, error) {
+	for {
+		if slices.ContainsFunc(history, func(message db.ChatMessage) bool {
+			return message.Role == "user" && message.TaskID == task.ID
+		}) {
+			return true, nil
+		}
+		if !task.ParentTaskID.Valid || task.Attempt <= 1 {
+			return false, nil
+		}
+		parent, err := h.Queries.GetAgentTask(ctx, task.ParentTaskID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if parent.ChatSessionID != task.ChatSessionID || parent.AgentID != task.AgentID || parent.Attempt >= task.Attempt {
+			return false, nil
+		}
+		task = parent
+	}
 }
 
 func watchdogChatTarget(task *db.AgentTaskQueue) (pgtype.UUID, bool) {
