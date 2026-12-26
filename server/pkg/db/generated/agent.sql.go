@@ -869,6 +869,57 @@ func (q *Queries) CountRecentAgentTaskStarts(ctx context.Context, arg CountRecen
 	return column_1, err
 }
 
+const completeAnsweredChatDispatch = `-- name: CompleteAnsweredChatDispatch :one
+UPDATE agent_task_queue
+SET status = 'completed', completed_at = now(), prepare_lease_expires_at = NULL
+WHERE id = $1 AND dispatched_at = $2 AND status = 'dispatched' AND chat_session_id IS NOT NULL
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, running_lease_expires_at, execution_policy
+`
+
+type CompleteAnsweredChatDispatchParams struct {
+	ID           pgtype.UUID        `json:"id"`
+	DispatchedAt pgtype.Timestamptz `json:"dispatched_at"`
+}
+
+func (q *Queries) CompleteAnsweredChatDispatch(ctx context.Context, arg CompleteAnsweredChatDispatchParams) (AgentTaskQueue, error) {
+	row := q.db.QueryRow(ctx, completeAnsweredChatDispatch, arg.ID, arg.DispatchedAt)
+	var i AgentTaskQueue
+	err := row.Scan(
+		&i.ID,
+		&i.AgentID,
+		&i.IssueID,
+		&i.Status,
+		&i.Priority,
+		&i.DispatchedAt,
+		&i.StartedAt,
+		&i.CompletedAt,
+		&i.Result,
+		&i.Error,
+		&i.CreatedAt,
+		&i.Context,
+		&i.RuntimeID,
+		&i.SessionID,
+		&i.WorkDir,
+		&i.TriggerCommentID,
+		&i.ChatSessionID,
+		&i.AutopilotRunID,
+		&i.Attempt,
+		&i.MaxAttempts,
+		&i.ParentTaskID,
+		&i.FailureReason,
+		&i.TriggerSummary,
+		&i.ForceFreshSession,
+		&i.IsLeaderTask,
+		&i.WaitReason,
+		&i.InitiatorUserID,
+		&i.HandoffNote,
+		&i.PrepareLeaseExpiresAt,
+		&i.RunningLeaseExpiresAt,
+		&i.ExecutionPolicy,
+	)
+	return i, err
+}
+
 const countRunningTasks = `-- name: CountRunningTasks :one
 SELECT count(*) FROM agent_task_queue
 WHERE agent_id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')

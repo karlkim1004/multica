@@ -513,6 +513,12 @@ SET status = 'completed', completed_at = now(), result = $2, session_id = $3, wo
 WHERE id = $1 AND status = 'running'
 RETURNING *;
 
+-- name: CompleteAnsweredChatDispatch :one
+UPDATE agent_task_queue
+SET status = 'completed', completed_at = now(), prepare_lease_expires_at = NULL
+WHERE id = $1 AND dispatched_at = $2 AND status = 'dispatched' AND chat_session_id IS NOT NULL
+RETURNING *;
+
 -- name: GetLastTaskSession :one
 -- Returns the session_id and work_dir from the most recent task for a given
 -- (agent_id, issue_id) pair, used for session resumption on the auto-retry

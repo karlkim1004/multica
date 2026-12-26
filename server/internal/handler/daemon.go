@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/analytics"
 	"github.com/multica-ai/multica/server/internal/auth"
@@ -1426,6 +1427,8 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 	outcome = "claimed"
 	buildStart = time.Now()
 
+	var chatInputAlreadyAnswered bool
+
 	// Build response with fresh agent data (name + skills + custom_env + custom_args).
 	resp := taskToResponse(*task, runtimeWorkspaceID)
 	agentConfig, agentErr := h.Queries.GetAgent(r.Context(), task.AgentID)
@@ -1778,33 +1781,30 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			// Build the chat prompt from EVERY user message that has arrived
-			// since the agent's last reply — not just the most recent one. A
-			// short-window debounce (MUL-2968) can land several user messages
-			// before a single run fires; the agent resumes its prior session
-			// and only learns of new input through resp.ChatMessage, so
-			// delivering just the latest message would silently drop the
-			// earlier ones (e.g. "看上海天气" then "还有青岛" → only Qingdao
-			// answered). The unanswered set is the trailing run of user
-			// messages after the last chat reply. Scheduled reports can arrive
-			// while a chat task is queued and do not answer those messages.
-			// Notices from a failed or unfinished task also leave inputs unanswered.
-			// Attachments are collected from each included message so
-			// the agent can `multica attachment download <id>` — the markdown
-			// URL alone is signed and 30-min expiring on the private CDN.
+			// The prompt includes every unanswered message available at dispatch,
+			// including a debounced burst. Replies are saved after execution, so
+			// their row timestamps alone cannot identify which inputs they answered.
 			if msgs, err := h.Queries.ListChatMessages(r.Context(), cs.ID); err == nil && len(msgs) > 0 {
-				history, unanswered := splitChatMessages(msgs, func(message db.ChatMessage) bool {
+				watchdogAnswers := make(map[pgtype.UUID]pgtype.UUID)
+				history, unanswered := splitChatMessages(msgs, task.DispatchedAt, watchdogAnswers, func(message db.ChatMessage) (pgtype.Timestamptz, bool) {
 					if !message.TaskID.Valid {
-						return true // Legacy replies have no task linkage.
+						return pgtype.Timestamptz{}, true // Legacy replies have no task linkage.
 					}
 					replyTask, err := h.Queries.GetAgentTask(r.Context(), message.TaskID)
 					switch {
 					case err != nil || replyTask.Status == "cancelled":
-						return true // Preserve legacy boundaries and explicit stops.
+						return pgtype.Timestamptz{}, true // Preserve legacy boundaries and explicit stops.
 					case replyTask.Status == "completed":
-						return !replyTask.CompletedAt.Valid || !message.CreatedAt.Time.Before(replyTask.CompletedAt.Time)
+						if replyTask.CompletedAt.Valid && message.CreatedAt.Time.Before(replyTask.CompletedAt.Time) {
+							return pgtype.Timestamptz{}, false
+						}
+						if target, watchdog := watchdogChatTarget(&replyTask); watchdog {
+							watchdogAnswers[target] = replyTask.ParentTaskID
+							return pgtype.Timestamptz{}, false
+						}
+						return replyTask.DispatchedAt, true
 					default:
-						return false
+						return pgtype.Timestamptz{}, false
 					}
 				})
 				if target, ok := watchdogChatTarget(task); ok {
@@ -1820,6 +1820,16 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				}
+				if len(unanswered) == 0 {
+					chatInputAlreadyAnswered, err = h.chatInputInHistory(r.Context(), *task, history)
+					if err != nil {
+						outcome = "error_chat_retry_lineage"
+						slog.Error("task claim: failed to load chat retry lineage", "task_id", uuidToString(task.ID), "error", err)
+						writeError(w, http.StatusInternalServerError, "failed to resolve chat retry input")
+						return
+					}
+				}
+
 				parts := make([]string, 0, len(unanswered))
 				for _, m := range unanswered {
 					if strings.TrimSpace(m.Content) != "" {
@@ -2090,6 +2100,20 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A prior claim may have batched this task's input with another message.
+	// Retire this dispatch without issuing a token or starting a daemon run.
+	if chatInputAlreadyAnswered {
+		if err := h.TaskService.CompleteAnsweredChatDispatch(r.Context(), *task); err != nil {
+			outcome = "error_answered_chat_dispatch"
+			slog.Error("task claim: failed to finish answered chat dispatch", "task_id", uuidToString(task.ID), "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to finish answered chat task")
+			return
+		}
+		outcome = "answered_chat_dispatch"
+		payloadBytes, _ = writeMeasuredJSON(w, http.StatusOK, map[string]any{"task": nil})
+		return
+	}
+
 	// Workspace-level Context (workspace.context DB column) — the per-workspace
 	// system prompt that workspace owners set in Settings → General. Inject it
 	// into the brief regardless of task kind (issue / chat / autopilot /
@@ -2245,6 +2269,31 @@ func (h *Handler) ResolveTaskSkillBundles(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"bundles": resolved})
 }
 
+// Native retries keep their original input linked to an ancestor task.
+func (h *Handler) chatInputInHistory(ctx context.Context, task db.AgentTaskQueue, history []db.ChatMessage) (bool, error) {
+	for {
+		if slices.ContainsFunc(history, func(message db.ChatMessage) bool {
+			return message.Role == "user" && message.TaskID == task.ID
+		}) {
+			return true, nil
+		}
+		if !task.ParentTaskID.Valid || task.Attempt <= 1 {
+			return false, nil
+		}
+		parent, err := h.Queries.GetAgentTask(ctx, task.ParentTaskID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if parent.ChatSessionID != task.ChatSessionID || parent.AgentID != task.AgentID || parent.Attempt >= task.Attempt {
+			return false, nil
+		}
+		task = parent
+	}
+}
+
 func watchdogChatTarget(task *db.AgentTaskQueue) (pgtype.UUID, bool) {
 	var marker struct {
 		MessageID string `json:"watchdog_message_id"`
@@ -2256,23 +2305,39 @@ func watchdogChatTarget(task *db.AgentTaskQueue) (pgtype.UUID, bool) {
 	return id, err == nil
 }
 
-// splitChatMessages keeps scheduled reports in history so they cannot
-// consume unanswered user messages. A debounced burst can contain several
-// unanswered messages, all of which belong in the next chat prompt.
-func splitChatMessages(msgs []db.ChatMessage, isReply func(db.ChatMessage) bool) (history, unanswered []db.ChatMessage) {
+// splitChatMessages divides the transcript at the last reply's input cutoff.
+// For legacy replies the reply's position supplies the cutoff instead.
+func splitChatMessages(
+	msgs []db.ChatMessage,
+	dispatchedAt pgtype.Timestamptz,
+	watchdogAnswers map[pgtype.UUID]pgtype.UUID,
+	replyCutoff func(db.ChatMessage) (pgtype.Timestamptz, bool),
+) (history, unanswered []db.ChatMessage) {
 	start := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != "user" && !msgs[i].AutopilotRunID.Valid && !msgs[i].FailureReason.Valid && isReply(msgs[i]) {
-			start = i + 1
-			break
+		message := msgs[i]
+		if message.Role == "user" || message.AutopilotRunID.Valid || message.FailureReason.Valid {
+			continue
 		}
+		cutoff, isReply := replyCutoff(message)
+		if !isReply {
+			continue
+		}
+		start = i + 1
+		if cutoff.Valid {
+			for start > 0 && msgs[start-1].CreatedAt.Time.After(cutoff.Time) {
+				start--
+			}
+		}
+		break
 	}
 	history = msgs[:start:start]
 	for _, message := range msgs[start:] {
-		if message.Role == "user" {
-			unanswered = append(unanswered, message)
-		} else {
+		parent, answeredByWatchdog := watchdogAnswers[message.ID]
+		if message.Role != "user" || (answeredByWatchdog && message.TaskID == parent) {
 			history = append(history, message)
+		} else if !dispatchedAt.Valid || !message.CreatedAt.Time.After(dispatchedAt.Time) {
+			unanswered = append(unanswered, message)
 		}
 	}
 	return history, unanswered
