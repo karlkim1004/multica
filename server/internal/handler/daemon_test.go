@@ -3158,6 +3158,16 @@ type claimRuntimeGuardTask struct {
 func claimTaskForRuntimeGuard(t *testing.T, runtimeID, daemonID string) *claimRuntimeGuardTask {
 	t.Helper()
 
+	task := claimRuntimeGuardTaskOrNil(t, runtimeID, daemonID)
+	if task == nil {
+		t.Fatal("expected a task in response, got nil")
+	}
+	return task
+}
+
+func claimRuntimeGuardTaskOrNil(t *testing.T, runtimeID, daemonID string) *claimRuntimeGuardTask {
+	t.Helper()
+
 	w := httptest.NewRecorder()
 	req := newDaemonTokenRequest("POST", "/api/daemon/runtimes/"+runtimeID+"/claim", nil,
 		testWorkspaceID, daemonID)
@@ -3175,9 +3185,6 @@ func claimTaskForRuntimeGuard(t *testing.T, runtimeID, daemonID string) *claimRu
 	}
 	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode response: %v", err)
-	}
-	if resp.Task == nil {
-		t.Fatal("expected a task in response, got nil")
 	}
 	return resp.Task
 }
@@ -3674,8 +3681,8 @@ func TestClaimTask_ChatRuntimeSwitchInjectsHistory(t *testing.T) {
 	// re-delivered via ChatMessage on the next claim, only via ChatHistory.
 	if _, err := testPool.Exec(ctx, `
 		INSERT INTO chat_message (chat_session_id, role, content, created_at) VALUES
-			($1, 'user', 'my favorite color is blue, remember that', now()),
-			($1, 'assistant', 'got it — your favorite color is blue.', now() + interval '1 second')
+			($1, 'user', 'my favorite color is blue, remember that', now() - interval '3 seconds'),
+			($1, 'assistant', 'got it — your favorite color is blue.', now() - interval '2 seconds')
 	`, sessionID); err != nil {
 		t.Fatalf("setup: insert fact exchange: %v", err)
 	}
@@ -3691,7 +3698,7 @@ func TestClaimTask_ChatRuntimeSwitchInjectsHistory(t *testing.T) {
 	// chat task claimed on runtime B.
 	if _, err := testPool.Exec(ctx, `
 		INSERT INTO chat_message (chat_session_id, role, content, created_at)
-		VALUES ($1, 'user', 'what is my favorite color?', now() + interval '2 second')
+		VALUES ($1, 'user', 'what is my favorite color?', now() - interval '1 second')
 	`, sessionID); err != nil {
 		t.Fatalf("setup: insert follow-up question: %v", err)
 	}
@@ -3732,7 +3739,7 @@ func TestClaimTask_ChatRuntimeSwitchInjectsHistory(t *testing.T) {
 	}
 	if _, err := testPool.Exec(ctx, `
 		INSERT INTO chat_message (chat_session_id, role, content, created_at)
-		VALUES ($1, 'user', 'and my favorite animal?', now() + interval '3 second')
+		VALUES ($1, 'user', 'and my favorite animal?', now())
 	`, sessionID); err != nil {
 		t.Fatalf("setup: insert second follow-up: %v", err)
 	}
@@ -3779,8 +3786,8 @@ func TestClaimTask_ChatDeliversAllUnansweredUserMessages(t *testing.T) {
 	// ASC ordering is deterministic).
 	if _, err := testPool.Exec(ctx, `
 		INSERT INTO chat_message (chat_session_id, role, content, created_at) VALUES
-			($1, 'user', '看上海天气', now()),
-			($1, 'user', '还有青岛',   now() + interval '1 second')
+			($1, 'user', '看上海天气', now() - interval '3 seconds'),
+			($1, 'user', '还有青岛',   now() - interval '2 seconds')
 	`, sessionID); err != nil {
 		t.Fatalf("setup: insert user messages: %v", err)
 	}
@@ -3799,8 +3806,15 @@ func TestClaimTask_ChatDeliversAllUnansweredUserMessages(t *testing.T) {
 		t.Fatalf("chat task thread_name = %q, want chat session title", task.ThreadName)
 	}
 
-	// Complete the run and record the agent's assistant reply, then send a
-	// fresh user message — only the new one should be delivered next.
+	// A follow-up is saved while the first task is still in flight.
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO chat_message (chat_session_id, role, content)
+		VALUES ($1, 'user', '广州呢')
+	`, sessionID); err != nil {
+		t.Fatalf("setup: insert follow-up while task is in flight: %v", err)
+	}
+	// Save the first task's reply and then another follow-up. Both follow-ups
+	// belong to the next claim, regardless of the reply's row position.
 	if _, err := testPool.Exec(ctx, `
 		UPDATE agent_task_queue SET status = 'completed', completed_at = now()
 		WHERE chat_session_id = $1 AND status IN ('dispatched', 'running')
@@ -3808,14 +3822,15 @@ func TestClaimTask_ChatDeliversAllUnansweredUserMessages(t *testing.T) {
 		t.Fatalf("setup: complete first chat task: %v", err)
 	}
 	if _, err := testPool.Exec(ctx, `
-		INSERT INTO chat_message (chat_session_id, role, content, created_at)
-		VALUES ($1, 'assistant', '上海与青岛天气如下…', now() + interval '2 second')
+		INSERT INTO chat_message (chat_session_id, role, content, task_id)
+		SELECT $1, 'assistant', '上海与青岛天气如下…', id
+		FROM agent_task_queue WHERE chat_session_id = $1 AND status = 'completed'
 	`, sessionID); err != nil {
 		t.Fatalf("setup: insert assistant reply: %v", err)
 	}
 	if _, err := testPool.Exec(ctx, `
 		INSERT INTO chat_message (chat_session_id, role, content, created_at)
-		VALUES ($1, 'user', '深圳呢', now() + interval '3 second')
+		VALUES ($1, 'user', '深圳呢', now())
 	`, sessionID); err != nil {
 		t.Fatalf("setup: insert follow-up user message: %v", err)
 	}
@@ -3827,8 +3842,8 @@ func TestClaimTask_ChatDeliversAllUnansweredUserMessages(t *testing.T) {
 	}
 
 	task = claimTaskForRuntimeGuard(t, runtimeID, daemonID)
-	if task.ChatMessage != "深圳呢" {
-		t.Fatalf("after a reply, only the new user message must be delivered; got %q", task.ChatMessage)
+	if task.ChatMessage != "广州呢\n\n深圳呢" {
+		t.Fatalf("next claim must deliver both follow-ups; got %q", task.ChatMessage)
 	}
 }
 
@@ -3992,7 +4007,7 @@ func testClaimTaskFreshChat(t *testing.T, bounded bool) {
 	}
 	if _, err := testPool.Exec(ctx, `
 		INSERT INTO chat_message (chat_session_id, role, content, created_at)
-		SELECT $1, role, role || i, now() + (2 * i + offset_seconds) * interval '1 second'
+		SELECT $1, role, role || i, now() + (2 * i + offset_seconds - 20) * interval '1 second'
 		FROM generate_series(1, 5) AS i
 		CROSS JOIN (VALUES ('user', 0), ('assistant', 1)) AS roles(role, offset_seconds)
 		WHERE role = 'user' OR i < 5
