@@ -77,6 +77,33 @@ func newTestHubWithMembershipChecker(t *testing.T, mc MembershipChecker) (*Hub, 
 	return hub, server
 }
 
+func TestHandleWebSocket_LoginCookie(t *testing.T) {
+	_, server := newTestHub(t)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws?workspace_id=" + testWorkspaceID
+	for _, tc := range []struct {
+		name   string
+		token  string
+		status int
+	}{
+		{"stale login cookie", "invalid-test-session", http.StatusUnauthorized},
+		{"fresh login cookie", makeTestToken(t), http.StatusSwitchingProtocols},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{"Cookie": {auth.AuthCookieName + "=" + tc.token}}
+			conn, resp, err := websocket.DefaultDialer.Dial(wsURL, header)
+			if conn != nil {
+				defer conn.Close()
+			}
+			if resp == nil || resp.StatusCode != tc.status {
+				t.Fatalf("handshake response = %v, error = %v, want status %d", resp, err, tc.status)
+			}
+			defer resp.Body.Close()
+		})
+	}
+}
+
 func TestHandleWebSocket_WriteOnlyMemberReceivesNoWorkspaceEvents(t *testing.T) {
 	hub, server := newTestHubWithMembershipChecker(t, &mockMembershipChecker{denyRealtime: true})
 	defer server.Close()

@@ -1778,33 +1778,25 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			// Build the chat prompt from EVERY user message that has arrived
-			// since the agent's last reply — not just the most recent one. A
-			// short-window debounce (MUL-2968) can land several user messages
-			// before a single run fires; the agent resumes its prior session
-			// and only learns of new input through resp.ChatMessage, so
-			// delivering just the latest message would silently drop the
-			// earlier ones (e.g. "看上海天气" then "还有青岛" → only Qingdao
-			// answered). The unanswered set is the trailing run of user
-			// messages after the last chat reply. Scheduled reports can arrive
-			// while a chat task is queued and do not answer those messages.
-			// Notices from a failed or unfinished task also leave inputs unanswered.
-			// Attachments are collected from each included message so
-			// the agent can `multica attachment download <id>` — the markdown
-			// URL alone is signed and 30-min expiring on the private CDN.
+			// The prompt includes every unanswered message available at dispatch,
+			// including a debounced burst. Replies are saved after execution, so
+			// their row timestamps alone cannot identify which inputs they answered.
 			if msgs, err := h.Queries.ListChatMessages(r.Context(), cs.ID); err == nil && len(msgs) > 0 {
-				history, unanswered := splitChatMessages(msgs, func(message db.ChatMessage) bool {
+				history, unanswered := splitChatMessages(msgs, task.DispatchedAt, func(message db.ChatMessage) (pgtype.Timestamptz, bool) {
 					if !message.TaskID.Valid {
-						return true // Legacy replies have no task linkage.
+						return pgtype.Timestamptz{}, true // Legacy replies have no task linkage.
 					}
 					replyTask, err := h.Queries.GetAgentTask(r.Context(), message.TaskID)
 					switch {
 					case err != nil || replyTask.Status == "cancelled":
-						return true // Preserve legacy boundaries and explicit stops.
+						return pgtype.Timestamptz{}, true // Preserve legacy boundaries and explicit stops.
 					case replyTask.Status == "completed":
-						return !replyTask.CompletedAt.Valid || !message.CreatedAt.Time.Before(replyTask.CompletedAt.Time)
+						if _, watchdog := watchdogChatTarget(&replyTask); watchdog {
+							return pgtype.Timestamptz{}, false // A watchdog reply only addresses its target.
+						}
+						return replyTask.DispatchedAt, !replyTask.CompletedAt.Valid || !message.CreatedAt.Time.Before(replyTask.CompletedAt.Time)
 					default:
-						return false
+						return pgtype.Timestamptz{}, false
 					}
 				})
 				if target, ok := watchdogChatTarget(task); ok {
@@ -2256,23 +2248,37 @@ func watchdogChatTarget(task *db.AgentTaskQueue) (pgtype.UUID, bool) {
 	return id, err == nil
 }
 
-// splitChatMessages keeps scheduled reports in history so they cannot
-// consume unanswered user messages. A debounced burst can contain several
-// unanswered messages, all of which belong in the next chat prompt.
-func splitChatMessages(msgs []db.ChatMessage, isReply func(db.ChatMessage) bool) (history, unanswered []db.ChatMessage) {
+// splitChatMessages divides the transcript at the last reply's input cutoff.
+// For legacy replies the reply's position supplies the cutoff instead.
+func splitChatMessages(
+	msgs []db.ChatMessage,
+	dispatchedAt pgtype.Timestamptz,
+	replyCutoff func(db.ChatMessage) (pgtype.Timestamptz, bool),
+) (history, unanswered []db.ChatMessage) {
 	start := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != "user" && !msgs[i].AutopilotRunID.Valid && !msgs[i].FailureReason.Valid && isReply(msgs[i]) {
-			start = i + 1
-			break
+		message := msgs[i]
+		if message.Role == "user" || message.AutopilotRunID.Valid || message.FailureReason.Valid {
+			continue
 		}
+		cutoff, isReply := replyCutoff(message)
+		if !isReply {
+			continue
+		}
+		start = i + 1
+		if cutoff.Valid {
+			for start > 0 && msgs[start-1].CreatedAt.Time.After(cutoff.Time) {
+				start--
+			}
+		}
+		break
 	}
 	history = msgs[:start:start]
 	for _, message := range msgs[start:] {
-		if message.Role == "user" {
-			unanswered = append(unanswered, message)
-		} else {
+		if message.Role != "user" {
 			history = append(history, message)
+		} else if !dispatchedAt.Valid || !message.CreatedAt.Time.After(dispatchedAt.Time) {
+			unanswered = append(unanswered, message)
 		}
 	}
 	return history, unanswered

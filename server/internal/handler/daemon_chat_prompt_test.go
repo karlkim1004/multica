@@ -3,6 +3,7 @@ package handler
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -105,8 +106,8 @@ func TestSplitChatMessages(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			history, unanswered := splitChatMessages(tc.in, func(message db.ChatMessage) bool {
-				return message.Content != intermediate.Content
+			history, unanswered := splitChatMessages(tc.in, pgtype.Timestamptz{}, func(message db.ChatMessage) (pgtype.Timestamptz, bool) {
+				return pgtype.Timestamptz{}, message.Content != intermediate.Content
 			})
 			got := contents(unanswered)
 			if !eq(got, tc.want) {
@@ -116,6 +117,28 @@ func TestSplitChatMessages(t *testing.T) {
 				t.Fatalf("history = %v, want %v", contents(history), tc.wantHistory)
 			}
 		})
+	}
+}
+
+func TestSplitChatMessages_FollowUpDuringReply(t *testing.T) {
+	stamp := func(seconds int64) pgtype.Timestamptz {
+		return pgtype.Timestamptz{Time: time.Unix(seconds, 0), Valid: true}
+	}
+	first := msg("user", "initial question")
+	first.CreatedAt = stamp(1)
+	followUp := msg("user", "follow-up during reply")
+	followUp.CreatedAt = stamp(3)
+	reply := msg("assistant", "answer to initial question")
+	reply.CreatedAt = stamp(4)
+	next := msg("user", "saved after next dispatch")
+	next.CreatedAt = stamp(6)
+	history, unanswered := splitChatMessages([]db.ChatMessage{first, followUp, reply, next},
+		stamp(5), func(db.ChatMessage) (pgtype.Timestamptz, bool) { return stamp(2), true })
+	if !eq(contents(unanswered), []string{followUp.Content}) {
+		t.Fatalf("unanswered messages = %v, want follow-up", contents(unanswered))
+	}
+	if !eq(contents(history), []string{first.Content, reply.Content}) {
+		t.Fatalf("history = %v, want initial question and reply", contents(history))
 	}
 }
 
