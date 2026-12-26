@@ -18,6 +18,8 @@ import (
 func BuildPrompt(task Task, provider string) string {
 	prompt := buildPrompt(task, provider)
 	prompt += BuildSharedMemoryContext(task)
+	// Last, so the reconciled status overrides older outcomes in shared memory.
+	prompt += positionResultsContext(task)
 	return redact.Text(prompt)
 }
 
