@@ -3158,6 +3158,16 @@ type claimRuntimeGuardTask struct {
 func claimTaskForRuntimeGuard(t *testing.T, runtimeID, daemonID string) *claimRuntimeGuardTask {
 	t.Helper()
 
+	task := claimRuntimeGuardTaskOrNil(t, runtimeID, daemonID)
+	if task == nil {
+		t.Fatal("expected a task in response, got nil")
+	}
+	return task
+}
+
+func claimRuntimeGuardTaskOrNil(t *testing.T, runtimeID, daemonID string) *claimRuntimeGuardTask {
+	t.Helper()
+
 	w := httptest.NewRecorder()
 	req := newDaemonTokenRequest("POST", "/api/daemon/runtimes/"+runtimeID+"/claim", nil,
 		testWorkspaceID, daemonID)
@@ -3175,9 +3185,6 @@ func claimTaskForRuntimeGuard(t *testing.T, runtimeID, daemonID string) *claimRu
 	}
 	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode response: %v", err)
-	}
-	if resp.Task == nil {
-		t.Fatal("expected a task in response, got nil")
 	}
 	return resp.Task
 }

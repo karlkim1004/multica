@@ -847,6 +847,15 @@ var ErrChatTaskAgentNoRuntime = errors.New("chat task: agent has no runtime")
 // latest message in the silence window. Stored on the task so the daemon brief
 // can attribute the run to the right person. See MUL-2645.
 func (s *TaskService) EnqueueChatTask(ctx context.Context, chatSession db.ChatSession, initiatorUserID pgtype.UUID) (db.AgentTaskQueue, error) {
+	return s.enqueueChatTask(ctx, chatSession, initiatorUserID, pgtype.UUID{})
+}
+
+// EnqueueChatMessageTask links the web message before the queued task becomes claimable.
+func (s *TaskService) EnqueueChatMessageTask(ctx context.Context, chatSession db.ChatSession, initiatorUserID, messageID pgtype.UUID) (db.AgentTaskQueue, error) {
+	return s.enqueueChatTask(ctx, chatSession, initiatorUserID, messageID)
+}
+
+func (s *TaskService) enqueueChatTask(ctx context.Context, chatSession db.ChatSession, initiatorUserID, messageID pgtype.UUID) (db.AgentTaskQueue, error) {
 	agent, err := s.Queries.GetAgent(ctx, chatSession.AgentID)
 	if err != nil {
 		slog.Error("chat task enqueue failed", "chat_session_id", util.UUIDToString(chatSession.ID), "error", err)
@@ -862,13 +871,26 @@ func (s *TaskService) EnqueueChatTask(ctx context.Context, chatSession db.ChatSe
 		return db.AgentTaskQueue{}, err
 	}
 
-	task, err := s.Queries.CreateChatTask(ctx, db.CreateChatTaskParams{
+	params := db.CreateChatTaskParams{
 		AgentID:         chatSession.AgentID,
 		RuntimeID:       agent.RuntimeID,
 		Priority:        2, // medium priority for chat
 		ChatSessionID:   chatSession.ID,
 		InitiatorUserID: initiatorUserID,
-	})
+	}
+	var task db.AgentTaskQueue
+	if messageID.Valid {
+		err = s.runInTx(ctx, func(qtx *db.Queries) error {
+			created, err := qtx.CreateChatTask(ctx, params)
+			if err != nil {
+				return err
+			}
+			task = created
+			return qtx.LinkChatMessageToTask(ctx, db.LinkChatMessageToTaskParams{ID: messageID, TaskID: task.ID})
+		})
+	} else {
+		task, err = s.Queries.CreateChatTask(ctx, params)
+	}
 	if err != nil {
 		slog.Error("chat task enqueue failed", "chat_session_id", util.UUIDToString(chatSession.ID), "error", err)
 		return db.AgentTaskQueue{}, fmt.Errorf("create chat task: %w", err)
@@ -1500,6 +1522,7 @@ func (s *TaskService) MarkTaskWaitingLocalDirectory(ctx context.Context, taskID 
 // causing the new task to resume against a stale (or NULL) session.
 func (s *TaskService) CompleteTask(ctx context.Context, taskID pgtype.UUID, result []byte, sessionID, workDir string) (*db.AgentTaskQueue, error) {
 	var task db.AgentTaskQueue
+	var assistantMsg *db.ChatMessage
 	if err := s.runInTx(ctx, func(qtx *db.Queries) error {
 		t, err := qtx.CompleteAgentTask(ctx, db.CompleteAgentTaskParams{
 			ID:        taskID,
@@ -1530,6 +1553,22 @@ func (s *TaskService) CompleteTask(ctx context.Context, taskID pgtype.UUID, resu
 				RuntimeID: sessionRuntimeID,
 			}); err != nil {
 				return fmt.Errorf("update chat session resume pointer: %w", err)
+			}
+			// Publish completion and its reply in the same commit so a
+			// concurrent claim sees the reply's input boundary.
+			var payload protocol.TaskCompletedPayload
+			if err := json.Unmarshal(result, &payload); err == nil && payload.Output != "" {
+				row, err := qtx.CreateChatMessage(ctx, db.CreateChatMessageParams{
+					ChatSessionID: t.ChatSessionID,
+					Role:          "assistant",
+					Content:       redact.Text(util.UnescapeBackslashEscapes(payload.Output)),
+					TaskID:        t.ID,
+					ElapsedMs:     computeChatElapsedMs(t),
+				})
+				if err != nil {
+					return fmt.Errorf("save assistant chat message: %w", err)
+				}
+				assistantMsg = &row
 			}
 		}
 		return nil
@@ -1623,34 +1662,11 @@ func (s *TaskService) CompleteTask(ctx context.Context, taskID pgtype.UUID, resu
 		s.notifyQuickCreateCompleted(ctx, task, qc)
 	}
 
-	// For chat tasks, save assistant reply and broadcast chat:done. The
-	// resume pointer was already persisted inside the transaction above.
 	if task.ChatSessionID.Valid {
-		var assistantMsg *db.ChatMessage
-		var payload protocol.TaskCompletedPayload
-		if err := json.Unmarshal(result, &payload); err == nil && payload.Output != "" {
-			// Same unescape as the issue-comment path above: literal `\n` from
-			// agent stdout becomes a real newline so the chat panel renders
-			// paragraph breaks instead of one wall of prose.
-			body := util.UnescapeBackslashEscapes(payload.Output)
-			row, err := s.Queries.CreateChatMessage(ctx, db.CreateChatMessageParams{
-				ChatSessionID: task.ChatSessionID,
-				Role:          "assistant",
-				Content:       redact.Text(body),
-				TaskID:        task.ID,
-				ElapsedMs:     computeChatElapsedMs(task),
-			})
-			if err != nil {
-				slog.Error("failed to save assistant chat message", "task_id", util.UUIDToString(task.ID), "error", err)
-			} else {
-				assistantMsg = &row
-				// Event-driven unread: stamp unread_since on the first unread
-				// assistant message. No-op if the session already has unread.
-				// If the user is actively viewing the session, the frontend's
-				// auto-mark-read effect will clear this within a tick.
-				if err := s.Queries.SetUnreadSinceIfNull(ctx, task.ChatSessionID); err != nil {
-					slog.Warn("failed to set unread_since", "chat_session_id", util.UUIDToString(task.ChatSessionID), "error", err)
-				}
+		// Stamp unread_since on the first unread assistant message.
+		if assistantMsg != nil {
+			if err := s.Queries.SetUnreadSinceIfNull(ctx, task.ChatSessionID); err != nil {
+				slog.Warn("failed to set unread_since", "chat_session_id", util.UUIDToString(task.ChatSessionID), "error", err)
 			}
 		}
 		s.broadcastChatDone(ctx, task, assistantMsg)
@@ -1667,6 +1683,27 @@ func (s *TaskService) CompleteTask(ctx context.Context, taskID pgtype.UUID, resu
 	s.broadcastTaskEvent(ctx, protocol.EventTaskCompleted, task)
 
 	return &task, nil
+}
+
+// CompleteAnsweredChatDispatch retires a redundant dispatch while preserving
+// the already-answered transcript and the chat's native resume pointer.
+func (s *TaskService) CompleteAnsweredChatDispatch(ctx context.Context, dispatch db.AgentTaskQueue) error {
+	task, err := s.Queries.CompleteAnsweredChatDispatch(ctx, db.CompleteAnsweredChatDispatchParams{
+		ID:           dispatch.ID,
+		DispatchedAt: dispatch.DispatchedAt,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // The dispatch was already finalized, reclaimed, or started.
+	}
+	if err != nil {
+		return err
+	}
+	s.captureTaskCompleted(ctx, task)
+	s.ReconcileAgentStatus(ctx, task.AgentID)
+	s.broadcastChatDone(ctx, task, nil)
+	s.notifyTaskAvailable(task)
+	s.broadcastTaskEvent(ctx, protocol.EventTaskCompleted, task)
+	return nil
 }
 
 // FailTask marks a task as failed.

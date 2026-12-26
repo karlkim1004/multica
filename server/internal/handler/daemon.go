@@ -1426,6 +1426,8 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 	outcome = "claimed"
 	buildStart = time.Now()
 
+	var chatInputAlreadyAnswered bool
+
 	// Build response with fresh agent data (name + skills + custom_env + custom_args).
 	resp := taskToResponse(*task, runtimeWorkspaceID)
 	agentConfig, agentErr := h.Queries.GetAgent(r.Context(), task.AgentID)
@@ -1782,7 +1784,8 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 			// including a debounced burst. Replies are saved after execution, so
 			// their row timestamps alone cannot identify which inputs they answered.
 			if msgs, err := h.Queries.ListChatMessages(r.Context(), cs.ID); err == nil && len(msgs) > 0 {
-				history, unanswered := splitChatMessages(msgs, task.DispatchedAt, func(message db.ChatMessage) (pgtype.Timestamptz, bool) {
+				watchdogAnswers := make(map[pgtype.UUID]pgtype.UUID)
+				history, unanswered := splitChatMessages(msgs, task.DispatchedAt, watchdogAnswers, func(message db.ChatMessage) (pgtype.Timestamptz, bool) {
 					if !message.TaskID.Valid {
 						return pgtype.Timestamptz{}, true // Legacy replies have no task linkage.
 					}
@@ -1791,10 +1794,14 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 					case err != nil || replyTask.Status == "cancelled":
 						return pgtype.Timestamptz{}, true // Preserve legacy boundaries and explicit stops.
 					case replyTask.Status == "completed":
-						if _, watchdog := watchdogChatTarget(&replyTask); watchdog {
-							return pgtype.Timestamptz{}, false // A watchdog reply only addresses its target.
+						if replyTask.CompletedAt.Valid && message.CreatedAt.Time.Before(replyTask.CompletedAt.Time) {
+							return pgtype.Timestamptz{}, false
 						}
-						return replyTask.DispatchedAt, !replyTask.CompletedAt.Valid || !message.CreatedAt.Time.Before(replyTask.CompletedAt.Time)
+						if target, watchdog := watchdogChatTarget(&replyTask); watchdog {
+							watchdogAnswers[target] = replyTask.ParentTaskID
+							return pgtype.Timestamptz{}, false
+						}
+						return replyTask.DispatchedAt, true
 					default:
 						return pgtype.Timestamptz{}, false
 					}
@@ -1812,6 +1819,15 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				}
+				if len(unanswered) == 0 {
+					for _, message := range history {
+						if message.Role == "user" && message.TaskID == task.ID {
+							chatInputAlreadyAnswered = true
+							break
+						}
+					}
+				}
+
 				parts := make([]string, 0, len(unanswered))
 				for _, m := range unanswered {
 					if strings.TrimSpace(m.Content) != "" {
@@ -2082,6 +2098,20 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A prior claim may have batched this task's input with another message.
+	// Retire this dispatch without issuing a token or starting a daemon run.
+	if chatInputAlreadyAnswered {
+		if err := h.TaskService.CompleteAnsweredChatDispatch(r.Context(), *task); err != nil {
+			outcome = "error_answered_chat_dispatch"
+			slog.Error("task claim: failed to finish answered chat dispatch", "task_id", uuidToString(task.ID), "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to finish answered chat task")
+			return
+		}
+		outcome = "answered_chat_dispatch"
+		payloadBytes, _ = writeMeasuredJSON(w, http.StatusOK, map[string]any{"task": nil})
+		return
+	}
+
 	// Workspace-level Context (workspace.context DB column) — the per-workspace
 	// system prompt that workspace owners set in Settings → General. Inject it
 	// into the brief regardless of task kind (issue / chat / autopilot /
@@ -2253,6 +2283,7 @@ func watchdogChatTarget(task *db.AgentTaskQueue) (pgtype.UUID, bool) {
 func splitChatMessages(
 	msgs []db.ChatMessage,
 	dispatchedAt pgtype.Timestamptz,
+	watchdogAnswers map[pgtype.UUID]pgtype.UUID,
 	replyCutoff func(db.ChatMessage) (pgtype.Timestamptz, bool),
 ) (history, unanswered []db.ChatMessage) {
 	start := 0
@@ -2275,7 +2306,8 @@ func splitChatMessages(
 	}
 	history = msgs[:start:start]
 	for _, message := range msgs[start:] {
-		if message.Role != "user" {
+		parent, answeredByWatchdog := watchdogAnswers[message.ID]
+		if message.Role != "user" || (answeredByWatchdog && message.TaskID == parent) {
 			history = append(history, message)
 		} else if !dispatchedAt.Valid || !message.CreatedAt.Time.After(dispatchedAt.Time) {
 			unanswered = append(unanswered, message)

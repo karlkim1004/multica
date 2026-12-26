@@ -1,6 +1,10 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -106,7 +110,7 @@ func TestSplitChatMessages(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			history, unanswered := splitChatMessages(tc.in, pgtype.Timestamptz{}, func(message db.ChatMessage) (pgtype.Timestamptz, bool) {
+			history, unanswered := splitChatMessages(tc.in, pgtype.Timestamptz{}, nil, func(message db.ChatMessage) (pgtype.Timestamptz, bool) {
 				return pgtype.Timestamptz{}, message.Content != intermediate.Content
 			})
 			got := contents(unanswered)
@@ -133,7 +137,7 @@ func TestSplitChatMessages_FollowUpDuringReply(t *testing.T) {
 	next := msg("user", "saved after next dispatch")
 	next.CreatedAt = stamp(6)
 	history, unanswered := splitChatMessages([]db.ChatMessage{first, followUp, reply, next},
-		stamp(5), func(db.ChatMessage) (pgtype.Timestamptz, bool) { return stamp(2), true })
+		stamp(5), nil, func(db.ChatMessage) (pgtype.Timestamptz, bool) { return stamp(2), true })
 	if !eq(contents(unanswered), []string{followUp.Content}) {
 		t.Fatalf("unanswered messages = %v, want follow-up", contents(unanswered))
 	}
@@ -189,4 +193,117 @@ func TestBuildChatHistoryText(t *testing.T) {
 			t.Fatalf("expected the most recent message to survive truncation, got suffix %q", got[max(0, len(got)-60):])
 		}
 	})
+}
+
+func TestClaimTask_ChatCoalescedFollowUpsDoNotRunEmpty(t *testing.T) {
+	ctx := context.Background()
+	agent, runtime, daemon := createRuntimeGuardAgent(t, ctx)
+	session := createHandlerTestChatSession(t, agent)
+	send := func(content string) SendChatMessageResponse {
+		t.Helper()
+		req := newRequest("POST", "/api/chat-sessions/"+session+"/messages", map[string]any{"content": content})
+		req = withChatTestWorkspaceCtx(t, withURLParam(req, "sessionId", session))
+		w := httptest.NewRecorder()
+		testHandler.SendChatMessage(w, req)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("send %q = %d: %s", content, w.Code, w.Body.String())
+		}
+		var result SendChatMessageResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	start := func(id string) pgtype.UUID {
+		t.Helper()
+		key := parseUUID(id)
+		if _, err := testHandler.TaskService.StartTask(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	finish := func(id pgtype.UUID) {
+		t.Helper()
+		if _, err := testHandler.TaskService.CompleteTask(ctx, id, []byte(`{"output":"answer"}`), "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	first := send("A")
+	if got := claimTaskForRuntimeGuard(t, runtime, daemon).ChatMessage; got != "A" {
+		t.Fatalf("first claim = %q, want A", got)
+	}
+	active := start(first.TaskID)
+	second := send("B")
+	third := send("C")
+	finish(active)
+	if got := claimTaskForRuntimeGuard(t, runtime, daemon).ChatMessage; got != "B\n\nC" {
+		t.Fatalf("second claim = %q, want B and C", got)
+	}
+	finish(start(second.TaskID))
+	if got := claimRuntimeGuardTaskOrNil(t, runtime, daemon); got != nil {
+		t.Fatalf("third claim dispatched a redundant task with input %q", got.ChatMessage)
+	}
+	task, err := testHandler.Queries.GetAgentTask(ctx, parseUUID(third.TaskID))
+	if err != nil || task.Status != "completed" || task.StartedAt.Valid {
+		t.Fatalf("redundant task status=%q started=%t err=%v", task.Status, task.StartedAt.Valid, err)
+	}
+	var kept string
+	if err := testPool.QueryRow(ctx, "SELECT content FROM chat_message WHERE id = $1 AND task_id = $2", third.MessageID, third.TaskID).Scan(&kept); err != nil || kept != "C" {
+		t.Fatalf("stored C = %q, err=%v", kept, err)
+	}
+	send("D")
+	if got := claimTaskForRuntimeGuard(t, runtime, daemon).ChatMessage; got != "D" {
+		t.Fatalf("next claim = %q, want D", got)
+	}
+}
+
+func TestClaimTask_ChatWatchdogReplyConsumesOnlyTarget(t *testing.T) {
+	ctx := context.Background()
+	agent, runtime, daemon := createRuntimeGuardAgent(t, ctx)
+	session := createHandlerTestChatSession(t, agent)
+	var parent, target, watchdog string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, chat_session_id, status)
+		VALUES ($1,$2,$3,'failed') RETURNING id
+	`, agent, runtime, session).Scan(&parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO chat_message (chat_session_id,role,content,task_id)
+		VALUES ($1,'user','WATCHDOG-TARGET',$2) RETURNING id
+	`, session, parent).Scan(&target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testPool.Exec(ctx, "INSERT INTO chat_message (chat_session_id,role,content) VALUES ($1,'user','PENDING')", session); err != nil {
+		t.Fatal(err)
+	}
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (agent_id,runtime_id,chat_session_id,status,parent_task_id,force_fresh_session,context)
+		VALUES ($1,$2,$3,'queued',$4,true,jsonb_build_object('watchdog_message_id',$5::text)) RETURNING id
+	`, agent, runtime, session, parent, target).Scan(&watchdog); err != nil {
+		t.Fatal(err)
+	}
+	if got := claimTaskForRuntimeGuard(t, runtime, daemon).ChatMessage; got != "WATCHDOG-TARGET" {
+		t.Fatalf("watchdog claim = %q", got)
+	}
+	id := parseUUID(watchdog)
+	if _, err := testHandler.TaskService.StartTask(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testHandler.TaskService.CompleteTask(ctx, id, []byte(`{"output":"watchdog answer"}`), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testPool.Exec(ctx, "INSERT INTO chat_message (chat_session_id,role,content) VALUES ($1,'user','NEXT')", session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO agent_task_queue (agent_id,runtime_id,chat_session_id,status)
+		VALUES ($1,$2,$3,'queued')
+	`, agent, runtime, session); err != nil {
+		t.Fatal(err)
+	}
+	if got := claimTaskForRuntimeGuard(t, runtime, daemon).ChatMessage; got != "PENDING\n\nNEXT" {
+		t.Fatalf("claim after watchdog = %q, want only PENDING and NEXT", got)
+	}
 }
