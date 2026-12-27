@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/daemonws"
+	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -1339,6 +1340,54 @@ func withURLParams(req *http.Request, kv ...string) *http.Request {
 		rctx.URLParams.Add(kv[i], kv[i+1])
 	}
 	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+}
+
+func TestReportTaskMessagesRedactsMulticaTokens(t *testing.T) {
+	ctx := context.Background()
+	runtimeID := createClaimReclaimRuntime(t, ctx, "token redaction")
+	agentID, issueID := createClaimReclaimAgentAndIssue(t, ctx, runtimeID, "token redaction")
+	taskID := createDispatchedClaimFixtureTask(t, ctx, agentID, runtimeID, issueID, "1 minute", true)
+
+	h := &Handler{Queries: testHandler.Queries, TaskService: testHandler.TaskService, Bus: events.New()}
+	var live protocol.TaskMessagePayload
+	h.Bus.Subscribe(protocol.EventTaskMessage, func(e events.Event) {
+		live, _ = e.Payload.(protocol.TaskMessagePayload)
+	})
+	req := newDaemonTokenRequest(http.MethodPost, "/api/daemon/tasks/"+taskID+"/messages",
+		TaskMessageBatchRequest{Messages: []TaskMessageRequest{{
+			Seq: 1, Type: "tool_result",
+			Content: "issued mul_" + strings.Repeat("ab", 20),
+			Output:  "returned mat_" + strings.Repeat("cd", 20),
+			Input:   map[string]any{"args": []any{map[string]any{"token": "mcn_" + strings.Repeat("ef", 24)}}},
+		}}}, testWorkspaceID, "test-daemon")
+	rec := httptest.NewRecorder()
+	h.ReportTaskMessages(rec, withURLParam(req, "taskId", taskID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("report messages status = %d", rec.Code)
+	}
+
+	stored, err := h.Queries.ListTaskMessages(ctx, parseUUID(taskID))
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("expected one persisted message, got %d: %v", len(stored), err)
+	}
+	const masked = "[REDACTED MULTICA TOKEN]"
+	for _, result := range []struct {
+		name string
+		msg  protocol.TaskMessagePayload
+	}{
+		{"stored", taskMessageToPayload(stored[0], taskID, issueID)},
+		{"live", live},
+	} {
+		t.Run(result.name, func(t *testing.T) {
+			if result.msg.TaskID != taskID || result.msg.Content != "issued "+masked || result.msg.Output != "returned "+masked {
+				t.Fatal("missing message or unmasked content/output")
+			}
+			input, err := json.Marshal(result.msg.Input)
+			if err != nil || string(input) != `{"args":[{"token":"`+masked+`"}]}` {
+				t.Fatal("missing or unmasked nested input")
+			}
+		})
+	}
 }
 
 func TestListTaskMessagesByUser_InvalidTaskIDReturnsBadRequest(t *testing.T) {

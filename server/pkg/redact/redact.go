@@ -23,6 +23,13 @@ var piiMappingLogState sync.Map
 var chatPasswordPattern = regexp.MustCompile(`(?i)((?:비밀번호|비번|패스워드|암호|password|passwd|pw)\s*(?:(?:가|은|는|이|is)\s*|[:=]\s*|\s+))([A-Za-z0-9][^\s,;]*)`)
 var chatPrivateKey = regexp.MustCompile(`(?s)-----BEGIN[A-Z\s]*PRIVATE KEY-----.*?-----END[A-Z\s]*PRIVATE KEY-----`)
 var chatToken = regexp.MustCompile(`(?i)(?:AKIA[0-9A-Z]{16}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|sk-[A-Za-z0-9_-]{15,}|glpat-[A-Za-z0-9_-]{15,}|eyJ[A-Za-z0-9_-]{30,}|xox[bporase]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._~+/=-]{20,})`)
+
+// The local issuers generate 40 lowercase hex characters. Cloud Node PATs
+// are opaque to this server, so accept longer URL-safe bodies after mcn_.
+var multicaToken = regexp.MustCompile(`(?:mul|mat)_[0-9a-f]{40}|mcn_[A-Za-z0-9_-]{20,}`)
+
+const multicaTokenMask = "[REDACTED MULTICA TOKEN]"
+
 var secretReference = regexp.MustCompile(`\[secret:[^\]\r\n]+\]`)
 var secretLabelWithReference = regexp.MustCompile(`(?i)(?:비밀번호|비번|패스워드|암호|password|passwd|pw)\s*(?:(?:가|은|는|이|is)\s*|[:=]\s*|\s+)?\x00SECRETREF[^\x00]+\x00`)
 
@@ -143,21 +150,35 @@ var patterns = []secretPattern{
 	{regexp.MustCompile(`(?i)(?:API_KEY|API_SECRET|SECRET_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|DATABASE_URL|DB_PASSWORD|DB_URL|REDIS_URL|PASSWORD|TOKEN)\s*[=:]\s*\S+`), "[REDACTED CREDENTIAL]"},
 }
 
-// InputMap returns a copy of m with all string values passed through Text.
-// Non-string values are preserved as-is.
+// InputMap returns a redacted copy of a JSON object, including nested
+// objects and arrays. Other JSON values are preserved.
 func InputMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
 	}
 	out := make(map[string]any, len(m))
-	for k, v := range m {
-		if s, ok := v.(string); ok {
-			out[k] = Text(s)
-		} else {
-			out[k] = v
-		}
+	for key, value := range m {
+		key = multicaToken.ReplaceAllString(key, multicaTokenMask)
+		out[key] = redactInputValue(value)
 	}
 	return out
+}
+
+func redactInputValue(value any) any {
+	switch value := value.(type) {
+	case string:
+		return Text(value)
+	case map[string]any:
+		return InputMap(value)
+	case []any:
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = redactInputValue(item)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // homeDir is resolved once at init for path redaction.
@@ -175,6 +196,7 @@ func init() {
 // matches with safe placeholders. It also masks the local user's home
 // directory path to prevent leaking the username.
 func Text(s string) string {
+	s = multicaToken.ReplaceAllString(s, multicaTokenMask)
 	s = Personal(s)
 	for _, p := range patterns {
 		s = p.re.ReplaceAllString(s, p.replacement)

@@ -357,3 +357,49 @@ func TestTextUUIDPhoneRedaction(t *testing.T) {
 		})
 	}
 }
+
+func TestMulticaTokens(t *testing.T) {
+	t.Parallel()
+	pat := "mul_" + strings.Repeat("ab", 20)
+	task := "mat_" + strings.Repeat("cd", 20)
+	cloud := "mcn_" + strings.Repeat("ef", 24)
+	const masked = "[REDACTED MULTICA TOKEN]"
+
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"JSON", `{"token": "` + pat + `"}`, `{"token": "` + masked + `"}`},
+		{"inline", "issued (" + task + ") successfully", "issued (" + masked + ") successfully"},
+		{"multiple", pat + "," + task + "\n" + cloud, masked + "," + masked + "\n" + masked},
+		{"short descriptions", "mul_ 토큰, mul_example, mat_demo, mcn_example", "mul_ 토큰, mul_example, mat_demo, mcn_example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Text(tc.input); got != tc.want {
+				t.Fatalf("Text() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInputMapNestedMulticaTokens(t *testing.T) {
+	t.Parallel()
+	pat := "mul_" + strings.Repeat("ab", 20)
+	task := "mat_" + strings.Repeat("cd", 20)
+	cloud := "mcn_" + strings.Repeat("ef", 24)
+	const masked = "[REDACTED MULTICA TOKEN]"
+
+	options := map[string]any{"token": cloud, "enabled": true}
+	input := map[string]any{
+		"token": pat,
+		"args":  []any{task, options, nil},
+	}
+	got := InputMap(input)
+	args := got["args"].([]any)
+	gotOptions := args[1].(map[string]any)
+	if got["token"] != masked || args[0] != masked || gotOptions["token"] != masked {
+		t.Fatal("token survived in tool input")
+	}
+	if gotOptions["enabled"] != true || args[2] != nil || options["token"] != cloud || input["token"] != pat {
+		t.Fatal("redaction altered the original input or non-string values")
+	}
+}
