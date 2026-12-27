@@ -1,0 +1,10 @@
+# Opt-in chat dictation: add `-f docker-compose.stt.yml` after the main file.
+# The stt service publishes no port; only the backend can reach it.
+services:
+  stt:
+    build: ./docker/stt
+    image: ${MULTICA_STT_IMAGE:-local/multica-stt:small}
+    restart: unless-stopped
+  backend:
+    environment:
+      STT_URL: http://stt:8000

@@ -24,12 +24,13 @@ import type { UploadResult } from "@multica/core/hooks/use-file-upload";
 import type { MentionItem } from "../../editor/extensions/mention-suggestion";
 import type { Attachment } from "@multica/core/types";
 import { useT } from "../../i18n";
-import { Mic, MicOff } from "lucide-react";
+import { Loader2, Mic, MicOff } from "lucide-react";
+import { useVoiceDictation } from "./use-voice-dictation";
 
 const logger = createLogger("chat.ui");
 const EMPTY_ATTACHMENTS: Attachment[] = [];
-const VOICE_SILENCE_TIMEOUT_MS = 3_500;
-const VOICE_RESTART_DELAY_MS = 250;
+// Server transcripts may start with the wake word users were taught to say.
+const WAKE_WORD = /^(hi aido|하이 아이두)[\s,.!?]*/i;
 // No server-side or DB-level cap exists on chat_message.content today (plain
 // TEXT column, empty-string-only validation in SendChatMessage) — this is a
 // client-side guard so a message that will never render sanely doesn't get
@@ -56,37 +57,6 @@ function attachmentReferenceUrls(attachment: Attachment): string[] {
 
 function isAttachmentReferenced(content: string, attachment: Attachment): boolean {
   return attachmentReferenceUrls(attachment).some((url) => content.includes(url));
-}
-
-type SpeechRecognitionLike = {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  start: () => void;
-  stop: () => void;
-  onresult: ((event: SpeechRecognitionResultEvent) => void) | null;
-  onerror: ((event: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-};
-
-type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
-type SpeechRecognitionResultEvent = {
-  resultIndex?: number;
-  results: ArrayLike<ArrayLike<{ transcript?: string }> & { isFinal?: boolean }>;
-};
-
-function isAidoWakeWord(transcript: string): boolean {
-  const normalized = transcript.trim().toLowerCase().replace(/\s+/g, " ");
-  return normalized === "hi aido" || normalized === "하이 아이두";
-}
-
-function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null {
-  if (typeof window === "undefined") return null;
-  const candidate = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionConstructor;
-    webkitSpeechRecognition?: SpeechRecognitionConstructor;
-  };
-  return candidate.SpeechRecognition ?? candidate.webkitSpeechRecognition ?? null;
 }
 
 interface ChatInputProps {
@@ -195,14 +165,6 @@ export function ChatInput({
     draftKey: string;
   } | null>(null);
   const consumedRestoreIdRef = useRef<string | null>(null);
-  const [voiceSupport, setVoiceSupport] = useState<"checking" | "supported" | "unsupported">("checking");
-  const [isListening, setIsListening] = useState(false);
-  const [voiceStatus, setVoiceStatus] = useState("");
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const keepListeningRef = useRef(false);
-  const wakeWordDetectedRef = useRef(false);
-  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeRestore = editorRestore?.draftKey === draftKey ? editorRestore : null;
   const editorKey = `${selectedAgentId ?? "no-agent"}:${activeRestore?.id ?? "base"}`;
   // Number of in-flight uploads. We track this explicitly (rather than
@@ -226,41 +188,6 @@ export function ChatInput({
   // `onSend` call would silently drop `attachment_ids` so the
   // attachment never binds to the chat message.
   const uploadMapRef = useRef<Map<string, string>>(new Map());
-
-  useEffect(() => {
-    const supported = !!getSpeechRecognitionConstructor();
-    setVoiceSupport(supported ? "supported" : "unsupported");
-    if (!supported) setVoiceStatus(t(($) => $.input.voice_unsupported));
-  }, [t]);
-
-  const clearVoiceTimers = useCallback(() => {
-    if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-    if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-    silenceTimerRef.current = null;
-    restartTimerRef.current = null;
-  }, []);
-
-  const stopVoiceInput = useCallback(
-    (status?: string) => {
-      keepListeningRef.current = false;
-      clearVoiceTimers();
-      recognitionRef.current?.stop();
-      setIsListening(false);
-      if (status) setVoiceStatus(status);
-    },
-    [clearVoiceTimers],
-  );
-
-  useEffect(() => {
-    const stopWhenHidden = () => {
-      if (document.visibilityState !== "visible") stopVoiceInput();
-    };
-    document.addEventListener("visibilitychange", stopWhenHidden);
-    return () => {
-      document.removeEventListener("visibilitychange", stopWhenHidden);
-      stopVoiceInput();
-    };
-  }, [stopVoiceInput]);
 
   useEffect(() => {
     if (!restoreDraftRequest) {
@@ -330,102 +257,30 @@ export function ChatInput({
     onDrop: (files) => files.forEach((f) => editorRef.current?.uploadFile(f)),
   });
 
-  const setDraftFromVoice = useCallback(
-    (content: string) => {
-      setInputDraft(draftKey, content);
-      setIsEmpty(!content.trim());
-      setContentLength(content.length);
-      setEditorRestore({
-        id: `voice-${Date.now()}`,
-        content,
-        draftKey,
-      });
-    },
-    [draftKey, setInputDraft],
-  );
-
-  const handleVoiceInput = useCallback(() => {
-    if (isListening) {
-      stopVoiceInput();
-      return;
-    }
-
-    const Recognition = getSpeechRecognitionConstructor();
-    if (!Recognition) {
-      setVoiceSupport("unsupported");
-      setVoiceStatus(t(($) => $.input.voice_unsupported));
-      return;
-    }
-    if (document.visibilityState !== "visible") {
-      setVoiceStatus(t(($) => $.input.voice_active_screen_only));
-      return;
-    }
-
-    const recognition = new Recognition();
-    recognitionRef.current = recognition;
-    keepListeningRef.current = true;
-    wakeWordDetectedRef.current = false;
-    recognition.lang = "ko-KR";
-    recognition.interimResults = true;
-    recognition.continuous = true;
-    recognition.onresult = (event) => {
-      const transcript = Array.from(event.results)
-        .slice(event.resultIndex ?? 0)
-        .map((result) => result[0]?.transcript ?? "")
-        .join("")
-        .trim();
-      if (!transcript) return;
-
-      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
-      silenceTimerRef.current = setTimeout(() => {
-        stopVoiceInput(t(($) => $.input.voice_complete));
-      }, VOICE_SILENCE_TIMEOUT_MS);
-
-      if (!wakeWordDetectedRef.current && isAidoWakeWord(transcript)) {
-        wakeWordDetectedRef.current = true;
-        setVoiceStatus(t(($) => $.input.voice_wake_word_detected));
-        return;
-      }
-      setDraftFromVoice(transcript);
-      setVoiceStatus(t(($) => $.input.voice_captured));
-    };
-    recognition.onerror = (event) => {
-      const denied = event.error === "not-allowed" || event.error === "service-not-allowed";
-      const noSpeech = event.error === "no-speech";
-      const audioUnavailable = event.error === "audio-capture";
-      const serviceUnavailable = event.error === "network";
-      setVoiceStatus(
-        denied
-          ? t(($) => $.input.voice_permission_denied)
-          : noSpeech
-            ? t(($) => $.input.voice_no_speech)
-            : audioUnavailable
-              ? t(($) => $.input.voice_audio_unavailable)
-              : serviceUnavailable
-              ? t(($) => $.input.voice_service_unavailable)
-                : t(($) => $.input.voice_failed),
-      );
-      if (!noSpeech) stopVoiceInput();
-    };
-    recognition.onend = () => {
-      if (!keepListeningRef.current || document.visibilityState !== "visible") {
-        setIsListening(false);
-        return;
-      }
-      restartTimerRef.current = setTimeout(() => {
-        if (!keepListeningRef.current || document.visibilityState !== "visible") return;
-        try {
-          recognition.start();
-        } catch {
-          stopVoiceInput(t(($) => $.input.voice_failed));
-        }
-      }, VOICE_RESTART_DELAY_MS);
-    };
-
-    setVoiceStatus(t(($) => $.input.voice_listening));
-    setIsListening(true);
-    recognition.start();
-  }, [isListening, setDraftFromVoice, stopVoiceInput, t]);
+  // Appends after whatever is already typed, then remounts the editor with it.
+  const insertTranscript = (transcript: string) => {
+    const text = transcript.replace(WAKE_WORD, "").trim();
+    if (!text) return;
+    const current = editorRef.current?.getMarkdown()?.trimEnd() ?? "";
+    const content = current ? `${current} ${text}` : text;
+    setInputDraft(draftKey, content);
+    setIsEmpty(false);
+    setContentLength(content.length);
+    setEditorRestore({ id: `voice-${Date.now()}`, content, draftKey });
+  };
+  const voice = useVoiceDictation(draftKey, insertTranscript);
+  const isRecording = voice.state === "recording";
+  const voiceUnsupported = voice.supported === false;
+  const voiceLabel = voiceUnsupported
+    ? t(($) => $.input.voice_unsupported_label)
+    : isRecording
+      ? t(($) => $.input.voice_stop_label)
+      : t(($) => $.input.voice_start_label);
+  const voiceStatus = voiceUnsupported
+    ? t(($) => $.input.voice_unsupported)
+    : voice.notice
+      ? t(($) => $.input[`voice_${voice.notice!}`])
+      : "";
 
   const handleSend = async () => {
     const content = editorRef.current?.getMarkdown()?.replace(/(\n\s*)+$/, "").trim();
@@ -691,27 +546,31 @@ export function ChatInput({
                   size="icon-sm"
                   className={cn(
                     "rounded-full text-muted-foreground",
-                    isListening && "text-brand",
+                    isRecording && "text-brand",
                   )}
-                  aria-label={
-                    voiceSupport !== "supported"
-                      ? t(($) => $.input.voice_unsupported_label)
-                      : t(($) => $.input.voice_start_label)
-                  }
-                  aria-pressed={isListening}
+                  aria-label={voiceLabel}
+                  aria-pressed={isRecording}
                   data-acceptance="voice-input-button"
-                  disabled={voiceSupport !== "supported" || !!disabled || !!noAgent || isSubmitting}
-                  onClick={handleVoiceInput}
+                  disabled={
+                    voice.supported !== true ||
+                    voice.state === "transcribing" ||
+                    !!disabled ||
+                    !!noAgent ||
+                    isSubmitting
+                  }
+                  onClick={voice.toggle}
                 />
               }
             >
-              {voiceSupport !== "supported" ? <MicOff /> : <Mic />}
+              {voiceUnsupported ? (
+                <MicOff />
+              ) : voice.state === "transcribing" ? (
+                <Loader2 className="animate-spin" />
+              ) : (
+                <Mic />
+              )}
             </TooltipTrigger>
-            <TooltipContent side="top">
-              {voiceSupport !== "supported"
-                ? t(($) => $.input.voice_unsupported_label)
-                : t(($) => $.input.voice_start_label)}
-            </TooltipContent>
+            <TooltipContent side="top">{voiceLabel}</TooltipContent>
           </Tooltip>
           {uploadEnabled && (
             <FileUploadButton
@@ -738,15 +597,18 @@ export function ChatInput({
             stopTooltip={t(($) => $.input.stop_tooltip)}
           />
         </div>
+        {uploadEnabled && isDragOver && <FileDropOverlay />}
+      </div>
+      {/* Below the card and wrapping, so long guidance stays readable on phones. */}
+      <div role="status">
         {voiceStatus && (
-          <div
-            className="absolute bottom-1.5 left-1/2 max-w-[45%] -translate-x-1/2 truncate text-center text-xs text-muted-foreground"
+          <p
+            className="mx-auto max-w-4xl pt-1 text-center text-xs text-muted-foreground"
             data-acceptance="voice-input-status"
           >
             {voiceStatus}
-          </div>
+          </p>
         )}
-        {uploadEnabled && isDragOver && <FileDropOverlay />}
       </div>
     </div>
   );
