@@ -370,129 +370,92 @@ describe("ChatInput attachment wiring", () => {
 });
 
 describe("ChatInput voice input", () => {
-  type SpeechRecognitionResultEvent = {
-    results: ArrayLike<ArrayLike<{ transcript?: string }> & { isFinal?: boolean }>;
-  };
-
-  class MockSpeechRecognition {
-    static instances: MockSpeechRecognition[] = [];
-    lang = "";
-    interimResults = true;
-    continuous = false;
-    onresult: ((event: SpeechRecognitionResultEvent) => void) | null = null;
-    onerror: ((event: { error: string }) => void) | null = null;
-    onend: (() => void) | null = null;
-    start = vi.fn();
-    stop = vi.fn();
-
-    constructor() {
-      MockSpeechRecognition.instances.push(this);
+  class MockMediaRecorder {
+    state = "inactive";
+    mimeType = "audio/webm";
+    ondataavailable: ((event: { data: Blob }) => void) | null = null;
+    onstop: (() => void) | null = null;
+    start() {
+      this.state = "recording";
+    }
+    stop() {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob(["audio"]) });
+      this.onstop?.();
     }
   }
+  const stopTrack = vi.fn();
+  const getUserMedia = vi.fn();
 
   beforeEach(() => {
-    MockSpeechRecognition.instances = [];
-    vi.stubGlobal("SpeechRecognition", MockSpeechRecognition);
+    transcribeAudio.mockReset();
+    stopTrack.mockReset();
+    getUserMedia.mockReset().mockResolvedValue({ getTracks: () => [{ stop: stopTrack }] });
+    vi.stubGlobal("MediaRecorder", MockMediaRecorder);
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia },
+    });
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, "mediaDevices");
   });
 
-  it("fills the editor with the final Korean speech transcript", async () => {
-    renderInput();
-
-    await userEvent.click(await screen.findByRole("button", { name: "Start voice input" }));
-
-    const recognition = MockSpeechRecognition.instances[0]!;
-    expect(recognition.lang).toBe("ko-KR");
-    expect(recognition.start).toHaveBeenCalledTimes(1);
-
-    recognition.onresult?.({
-      results: [
-        [{ transcript: "오늘 일정 알려줘" }],
-      ],
-    } as SpeechRecognitionResultEvent);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("editor")).toHaveValue("오늘 일정 알려줘");
-    });
-  });
-
-  it("keeps the mobile voice session through a short pause and ends it after 3.5 seconds", async () => {
-    renderInput();
+  const record = async () => {
     const button = await screen.findByRole("button", { name: "Start voice input" });
-
-    vi.useFakeTimers();
-    try {
-      fireEvent.click(button);
-      const recognition = MockSpeechRecognition.instances[0]!;
-
-      expect(recognition.continuous).toBe(true);
-      recognition.onresult?.({
-        results: [Object.assign([{ transcript: "회의 일정" }], { isFinal: true })],
-      } as SpeechRecognitionResultEvent);
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(3_000);
-      });
-      expect(recognition.stop).not.toHaveBeenCalled();
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(500);
-      });
-      expect(recognition.stop).toHaveBeenCalledTimes(1);
-      expect(screen.getByText("Voice input complete.")).toBeInTheDocument();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("switches from an active-screen wake word to dictation without placing the wake word in the draft", async () => {
-    renderInput();
-
-    await userEvent.click(await screen.findByRole("button", { name: "Start voice input" }));
-    const recognition = MockSpeechRecognition.instances[0]!;
-
-    recognition.onresult?.({
-        results: [Object.assign([{ transcript: "하이 아이두" }], { isFinal: true })],
-    } as SpeechRecognitionResultEvent);
-
-    await waitFor(() => {
-      expect(screen.getByText("Wake word detected. Listening for your message.")).toBeInTheDocument();
-    });
-    expect(screen.getByTestId("editor")).toHaveValue("");
-
-    recognition.onresult?.({
-        results: [Object.assign([{ transcript: "오늘 일정 알려줘" }], { isFinal: true })],
-    } as SpeechRecognitionResultEvent);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("editor")).toHaveValue("오늘 일정 알려줘");
-    });
-  });
-
-  it("keeps a stable acceptance hook and explains no-speech recognition errors", async () => {
-    renderInput();
-
-    const button = await screen.findByRole("button", { name: "Start voice input" });
-    expect(button).toHaveAttribute("data-acceptance", "voice-input-button");
-
     await userEvent.click(button);
-    expect(screen.getByText("Listening...")).toHaveAttribute("data-acceptance", "voice-input-status");
+    await userEvent.click(await screen.findByRole("button", { name: "Stop voice input" }));
+  };
 
-    const recognition = MockSpeechRecognition.instances[0]!;
-    recognition.onerror?.({ error: "no-speech" });
+  it("records, uploads and fills the editor without any browser speech recognition", async () => {
+    transcribeAudio.mockResolvedValue({ text: "하이 아이두, 회의를 잡아 줘", silent: false });
+    renderInput();
 
-    await waitFor(() => {
-      expect(screen.getByText("No speech was detected. Try speaking again.")).toBeInTheDocument();
-    });
-    expect(screen.queryByText("Voice input failed. Try again.")).not.toBeInTheDocument();
+    await record();
+
+    await waitFor(() => expect(screen.getByTestId("editor")).toHaveValue("회의를 잡아 줘"));
+    expect(screen.getByText("Voice input complete.")).toBeInTheDocument();
+    expect(stopTrack).toHaveBeenCalled();
   });
 
-  it("disables the microphone button when speech recognition is unsupported", async () => {
-    vi.unstubAllGlobals();
+  it.each([
+    [{ text: "", silent: true }, "No sound is coming from the microphone. Check that your microphone is connected."],
+    [{ text: "", silent: false }, "No speech was detected. Try speaking again."],
+  ])("explains %o without inserting anything", async (result, message) => {
+    transcribeAudio.mockResolvedValue(result);
+    renderInput();
 
+    await record();
+
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.getByTestId("editor")).toHaveValue("");
+  });
+
+  it("reports a server failure and stays usable", async () => {
+    transcribeAudio.mockRejectedValue(new Error("boom"));
+    renderInput();
+
+    await record();
+
+    expect(
+      await screen.findByText("Voice recognition is temporarily unavailable. Try again."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start voice input" })).toBeEnabled();
+  });
+
+  it("explains a denied microphone permission", async () => {
+    getUserMedia.mockRejectedValue(Object.assign(new Error(), { name: "NotAllowedError" }));
+    renderInput();
+
+    await userEvent.click(await screen.findByRole("button", { name: "Start voice input" }));
+
+    expect(await screen.findByText("Microphone permission was denied.")).toBeInTheDocument();
+  });
+
+  it("disables the microphone button when recording is unsupported", async () => {
+    vi.stubGlobal("MediaRecorder", undefined);
     renderInput();
 
     const button = await screen.findByRole("button", { name: "Voice input unsupported" });
@@ -500,6 +463,9 @@ describe("ChatInput voice input", () => {
     expect(screen.getByText("Voice input is not supported in this browser.")).toBeInTheDocument();
   });
 });
+
+const transcribeAudio = vi.hoisted(() => vi.fn());
+vi.mock("@multica/core/api", () => ({ api: { transcribeAudio } }));
 
 describe("ChatInput async send", () => {
   it("restores a cancelled empty run draft into the editor", async () => {

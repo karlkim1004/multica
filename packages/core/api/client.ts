@@ -139,6 +139,7 @@ import {
   AgentTemplateSchema,
   AgentTemplateSummaryListSchema,
   AttachmentResponseSchema,
+  TranscriptionSchema,
   CancelTaskResponseSchema,
   ChildIssuesResponseSchema,
   CommentsListSchema,
@@ -155,6 +156,8 @@ import {
   EMPTY_AGENT_TEMPLATE_SUMMARY_LIST,
   EMPTY_APP_CONFIG,
   EMPTY_ATTACHMENT,
+  EMPTY_TRANSCRIPTION,
+  type Transcription,
   EMPTY_CLOUD_RUNTIME_NODE,
   EMPTY_CLOUD_RUNTIME_NODE_LIST,
   EMPTY_CREATE_AGENT_FROM_TEMPLATE_RESPONSE,
@@ -1699,6 +1702,19 @@ export class ApiClient {
     const raw = (await res.json()) as unknown;
     return parseWithFallback(raw, AttachmentResponseSchema, EMPTY_ATTACHMENT, {
       endpoint: "POST /api/upload-file",
+    });
+  }
+
+  // Chat dictation. The recording is sent as the raw request body.
+  async transcribeAudio(audio: Blob): Promise<Transcription> {
+    const res = await this.fetchRaw("/api/transcribe", {
+      method: "POST",
+      body: audio,
+      extraHeaders: { "Content-Type": audio.type || "application/octet-stream" },
+    });
+    const raw = (await res.json()) as unknown;
+    return parseWithFallback(raw, TranscriptionSchema, EMPTY_TRANSCRIPTION, {
+      endpoint: "POST /api/transcribe",
     });
   }
 

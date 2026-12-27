@@ -166,6 +166,18 @@ export const AttachmentResponseSchema = z.object({
   chat_message_id: z.string().nullable().optional(),
 }).loose();
 
+export interface Transcription {
+  text: string;
+  /** The recording had no sound at all, e.g. a dead microphone. */
+  silent: boolean;
+}
+
+export const TranscriptionSchema = z
+  .object({ text: z.string(), silent: z.boolean().optional().default(false) })
+  .loose();
+
+export const EMPTY_TRANSCRIPTION: Transcription = { text: "", silent: false };
+
 export const EMPTY_ATTACHMENT: Attachment = {
   id: "",
   workspace_id: "",

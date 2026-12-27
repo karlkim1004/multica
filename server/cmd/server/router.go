@@ -556,6 +556,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Post("/api/me/onboarding/no-runtime-bootstrap", h.BootstrapOnboardingNoRuntime)
 		r.Post("/api/cli-token", h.IssueCliToken)
 		r.Post("/api/upload-file", h.UploadFile)
+		r.Post("/api/transcribe", h.TranscribeAudio)
 		r.Post("/api/feedback", h.CreateFeedback)
 
 		// Attachment download — user-scoped (auth-only), NOT

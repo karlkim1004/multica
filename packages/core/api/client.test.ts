@@ -682,3 +682,31 @@ describe("ApiClient", () => {
     });
   });
 });
+
+describe("ApiClient.transcribeAudio", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const respond = (body: unknown) => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(body), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  };
+
+  it("posts the recording as the raw body", async () => {
+    const fetchMock = respond({ text: "안녕", silent: false });
+    const audio = new Blob(["a"], { type: "audio/webm" });
+    const result = await new ApiClient("").transcribeAudio(audio);
+    expect(result).toMatchObject({ text: "안녕", silent: false });
+    expect(fetchMock.mock.calls[0]![0]).toBe("/api/transcribe");
+    expect(fetchMock.mock.calls[0]![1].body).toBe(audio);
+    expect(fetchMock.mock.calls[0]![1].headers["Content-Type"]).toBe("audio/webm");
+  });
+
+  it("falls back to an empty result for a malformed response", async () => {
+    respond({ text: 7 });
+    const result = await new ApiClient("").transcribeAudio(new Blob(["a"]));
+    expect(result).toEqual({ text: "", silent: false });
+  });
+});
