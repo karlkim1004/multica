@@ -1746,13 +1746,17 @@ export class ApiClient {
     });
   }
 
-  async listChatMessages(sessionId: string): Promise<ChatMessage[]> {
-    return this.fetch(`/api/chat/sessions/${sessionId}/messages`);
+  async listChatMessages(sessionId: string, signal?: AbortSignal): Promise<ChatMessage[]> {
+    return this.fetch(`/api/chat/sessions/${sessionId}/messages`, { signal });
   }
 
   async listChatMessagesPage(
     sessionId: string,
-    params: { before?: { created_at: string; id: string } | null; limit?: number } = {},
+    params: {
+      before?: { created_at: string; id: string } | null;
+      limit?: number;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<ChatMessagesPage> {
     const limit = params.limit ?? 50;
     const query = new URLSearchParams({ limit: String(limit) });
@@ -1763,6 +1767,7 @@ export class ApiClient {
     try {
       return await this.fetch(
         `/api/chat/sessions/${sessionId}/messages/page?${query.toString()}`,
+        { signal: params.signal },
       );
     } catch (err) {
       // Deployment-order compatibility: a backend deployed before this endpoint
@@ -1774,7 +1779,7 @@ export class ApiClient {
       // request to translate. A 404 on a cursor request is an unexpected state
       // and propagates instead of duplicating the whole list.
       if (err instanceof ApiError && err.status === 404 && !params.before) {
-        const messages = await this.listChatMessages(sessionId);
+        const messages = await this.listChatMessages(sessionId, params.signal);
         return { messages, limit, has_more: false, next_cursor: null };
       }
       throw err;
