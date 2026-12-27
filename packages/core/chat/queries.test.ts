@@ -2,7 +2,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 
 import { setApiInstance } from "../api";
-import type { ApiClient } from "../api/client";
+import { ApiClient } from "../api/client";
 import type { TaskMessagePayload } from "../types/events";
 import type { ChatMessagesPage, ChatSession } from "../types";
 import {
@@ -66,6 +66,27 @@ describe("taskMessagesOptions", () => {
 });
 
 describe("chatMessagesPageOptions", () => {
+  it("cancels the underlying request when the paginated query is cancelled", async () => {
+    const client = createQueryClient();
+    const options = chatMessagesPageOptions("session-1");
+    const fetchMock = vi.fn((_url: string, _init?: RequestInit) =>
+      new Promise<Response>(() => {}),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    setApiInstance(new ApiClient("https://api.example.test"));
+
+    try {
+      const pending = client.fetchInfiniteQuery(options).catch(() => {});
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+      await client.cancelQueries({ queryKey: options.queryKey });
+      await pending;
+      expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    } finally {
+      client.clear();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("defaults the initial page to 5 messages — NEX-881 web chat 5+more", async () => {
     const listChatMessagesPage = vi.fn(async () => ({
       messages: [],

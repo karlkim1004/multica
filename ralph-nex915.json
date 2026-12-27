@@ -1,0 +1,22 @@
+{
+  "accept": [
+    "corepack", "pnpm", "-r", "--no-bail",
+    "--filter", "@multica/core", "--filter", "@multica/views",
+    "test", "chat/queries.test.ts", "api/client.test.ts",
+    "chat-window.pagination.test.tsx", "chat-message-list.test.tsx"
+  ],
+  "protect": [
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "packages/core/package.json",
+    "packages/core/vitest.config.ts",
+    "packages/core/api/client.test.ts",
+    "packages/core/chat/queries.test.ts",
+    "packages/views/package.json",
+    "packages/views/vitest.config.ts",
+    "packages/views/test/setup.ts",
+    "packages/views/chat/components/chat-window.pagination.test.tsx",
+    "packages/views/chat/components/chat-message-list.test.tsx"
+  ]
+}
