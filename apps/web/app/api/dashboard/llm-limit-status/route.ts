@@ -9,6 +9,8 @@ const DEFAULT_CODEX_STATUS_SNAPSHOT_PATH = "/home/iaas/nexai/state/codex_status_
 const DEFAULT_GEMINI_QUOTA_SNAPSHOT_PATH = "/home/iaas/nexai/state/gemini_quota_snapshot.json";
 const DEFAULT_GEMINI_APP_QUOTA_SNAPSHOT_PATH = "/home/iaas/nexai/state/gemini_app_quota_snapshot.json";
 const MAX_AGE_MS = 30 * 60 * 1000;
+// The app collector runs every 30 minutes; leave five minutes for scheduler/runtime jitter.
+const GEMINI_APP_MAX_AGE_MS = 35 * 60 * 1000;
 const DEFAULT_CLAUDE_RUNTIME_PATH = "/home/iaas/nexai/state/runtime_snapshot_claude.json";
 
 type TokenSnapshot = Record<string, unknown>;
@@ -59,10 +61,10 @@ function observedAt(snapshot: TokenSnapshot) {
 	return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
-function snapshotState(snapshot: TokenSnapshot, observed: string | null) {
+function snapshotState(snapshot: TokenSnapshot, observed: string | null, maxAgeMs = MAX_AGE_MS) {
 	if (snapshot.invalid === true || snapshot.healthy === false || !observed) return "unavailable";
 	const age = Date.now() - Date.parse(observed);
-	return age < -60_000 || age > MAX_AGE_MS ? "stale" : "available";
+	return age < -60_000 || age > maxAgeMs ? "stale" : "available";
 }
 
 function resetTimestamp(value: unknown): string | null {
@@ -169,7 +171,7 @@ export async function GET() {
 	const geminiAppObserved = observedAt(geminiAppQuota);
 	const geminiAppFive = nullableNumberFrom(geminiAppQuota, ["five_hour_used_pct"]);
 	const geminiAppSeven = nullableNumberFrom(geminiAppQuota, ["seven_day_used_pct"]);
-	const geminiAppState = geminiAppFive === null || geminiAppSeven === null ? "unavailable" : snapshotState(geminiAppQuota, geminiAppObserved);
+	const geminiAppState = geminiAppFive === null || geminiAppSeven === null ? "unavailable" : snapshotState(geminiAppQuota, geminiAppObserved, GEMINI_APP_MAX_AGE_MS);
 	const geminiAppFresh = geminiAppState === "available";
 	const fiveHourResetsAt = optionalStringFrom(snapshot, ["five_hour_resets_at"]);
 	const sevenDayResetsAt = optionalStringFrom(snapshot, ["seven_day_resets_at"]);

@@ -147,11 +147,13 @@ describe("reset countdown", () => {
       gpt_seven_resets_at: "2026-11-25T07:17:00Z",
       gemini_status: "available", gemini_five_hour_pct: 1, gemini_seven_day_pct: 1,
       gemini_seven_resets_at: "2026-11-30T12:40:00Z",
+      gemini_app_status: "available", gemini_app_five_resets_at: "2026-11-23T13:40:00Z",
+      gemini_app_seven_resets_at: "2026-11-28T12:40:00Z",
     }) })));
     vi.spyOn(Date, "now").mockReturnValue(now);
     renderBadge();
     const countdown = await screen.findByTestId("chat-reset-countdown");
-      expect(countdown.textContent).toBe("C 리셋까지 3일 2시간 19분 · G 리셋까지 1일 18시간 37분 · Ag 리셋까지 7일 0시간 0분 · Ga 리셋까지 남은 시간 확인 불가");
+      expect(countdown.textContent).toBe("C 리셋까지 3일 2시간 19분 · G 리셋까지 1일 18시간 37분 · Ag 리셋까지 7일 0시간 0분 · Ga 5h 리셋까지 1시간 0분 · Ga 7d 리셋까지 5일 0시간 0분");
   });
 
   it("shows one limiting reset per provider and falls back when its timestamp is missing", async () => {
@@ -171,8 +173,8 @@ describe("reset countdown", () => {
     const countdown = screen.getByTestId("chat-reset-countdown");
     expect(screen.getAllByTestId("chat-reset-countdown")).toHaveLength(1);
     expect(countdown).toHaveClass("flex-wrap");
-    expect(countdown.children).toHaveLength(4);
-    expect(countdown.textContent).toBe("C 리셋까지 1일 0시간 59분 · G 리셋까지 2시간 59분 · Ag 리셋까지 남은 시간 확인 불가 · Ga 리셋까지 남은 시간 확인 불가");
+    expect(countdown.children).toHaveLength(5);
+    expect(countdown.textContent).toBe("C 리셋까지 1일 0시간 59분 · G 리셋까지 2시간 59분 · Ag 리셋까지 남은 시간 확인 불가 · Ga 5h 리셋까지 남은 시간 확인 불가 · Ga 7d 리셋까지 남은 시간 확인 불가");
     expect(countdown.querySelectorAll("time, [title]")).toHaveLength(0);
     expect(countdown).not.toHaveTextContent(/KST|오전|오후|\d월|\d{1,2}:\d{2}/);
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
@@ -207,11 +209,12 @@ describe("reset countdown", () => {
       renderBadge();
 
       const countdown = await screen.findByTestId("chat-reset-countdown");
-      expect(countdown.children).toHaveLength(4);
+      expect(countdown.children).toHaveLength(5);
       expect(countdown.children[0]).toHaveTextContent(/^C 리셋까지 3일 \d+시간 \d+분$/);
       expect(countdown.children[1]).toHaveTextContent(/^· G 리셋까지 2일 \d+시간 \d+분$/);
       expect(countdown.children[2]).toHaveTextContent(/^· Ag 리셋까지 남은 시간 확인 불가$/);
-      expect(countdown.children[3]).toHaveTextContent(/^· Ga 리셋까지 남은 시간 확인 불가$/);
+      expect(countdown.children[3]).toHaveTextContent(/^· Ga 5h 리셋까지 남은 시간 확인 불가$/);
+      expect(countdown.children[4]).toHaveTextContent(/^· Ga 7d 리셋까지 남은 시간 확인 불가$/);
     } finally {
       vi.unstubAllGlobals();
     }
