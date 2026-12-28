@@ -68,7 +68,7 @@ function ResetCountdown({ data }: { data: LlmLimitStatus }) {
   return (
     <div
       data-testid="chat-reset-countdown"
-      className="min-w-0 overflow-x-auto whitespace-nowrap pb-0.5 text-[10px] leading-4 tabular-nums"
+      className="flex min-w-0 flex-wrap gap-x-2 gap-y-0.5 pb-0.5 text-[10px] leading-4 tabular-nums"
       aria-label={t($ => $.limit_reset.countdown_label)}
     >
       {providers.map(([provider, target], index) => {
@@ -79,7 +79,7 @@ function ResetCountdown({ data }: { data: LlmLimitStatus }) {
           minutes: totalMinutes % 60,
         };
         return (
-          <span key={provider}>
+          <span className="whitespace-nowrap" key={provider}>
             {index > 0 && " · "}
             {provider} {t($ => $.limit_reset.label)}{" "}
             {target
@@ -174,7 +174,7 @@ export function LlmRemainingBadge({ className }: { className?: string }) {
     `G${gptLastKnown ? "*" : ""}: 5h ${compactRemainingLabel(gptFiveHourRemaining)}/7d ${compactRemainingLabel(gptSevenDayRemaining)}`,
     `Ag${geminiLastKnown ? "*" : ""} (Antigravity): 5h ${compactRemainingLabel(geminiFiveHourRemaining)}/7d ${compactRemainingLabel(geminiSevenDayRemaining)}`,
     `Ga (Gemini 앱): 5h ${compactRemainingLabel(geminiAppFiveHourRemaining)}/7d ${compactRemainingLabel(geminiAppSevenDayRemaining)}`,
-  ].join(" · ");
+  ];
 
   return (
     <div
@@ -191,9 +191,13 @@ export function LlmRemainingBadge({ className }: { className?: string }) {
       <span
         data-acceptance="chat-token-gauge"
         data-testid="chat-llm-gauge-compact"
-        className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-medium tabular-nums text-foreground"
+        className="flex min-w-0 flex-1 flex-wrap gap-x-2 gap-y-0.5 font-medium tabular-nums text-foreground"
       >
-        {compactLabel}
+        {compactLabel.map((item, index) => (
+          <span className="whitespace-nowrap" key={item}>
+            {index > 0 && " · "}{item}
+          </span>
+        ))}
       </span>
       <span
         data-acceptance="chat-claude-token-remaining-badge"

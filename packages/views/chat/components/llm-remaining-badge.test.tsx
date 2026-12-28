@@ -91,7 +91,7 @@ describe("LlmRemainingBadge", () => {
     const compactGauge = await screen.findByTestId("chat-llm-gauge-compact");
 
     expect(compactGauge).toHaveTextContent("C: 5h 75%/7d 40% · G: 5h 90%/7d 70% · Ag (Antigravity): 5h 98%/7d 89% · Ga (Gemini 앱): 5h 65%/7d 80%");
-    expect(compactGauge).toHaveClass("whitespace-nowrap");
+    expect(compactGauge).toHaveClass("flex-wrap");
     expect(compactGauge).toHaveAttribute("data-acceptance", "chat-token-gauge");
   });
 
@@ -170,7 +170,7 @@ describe("reset countdown", () => {
     act(() => { vi.advanceTimersByTime(1000); });
     const countdown = screen.getByTestId("chat-reset-countdown");
     expect(screen.getAllByTestId("chat-reset-countdown")).toHaveLength(1);
-    expect(countdown).toHaveClass("whitespace-nowrap");
+    expect(countdown).toHaveClass("flex-wrap");
     expect(countdown.children).toHaveLength(4);
     expect(countdown.textContent).toBe("C 리셋까지 1일 0시간 59분 · G 리셋까지 2시간 59분 · Ag 리셋까지 남은 시간 확인 불가 · Ga 리셋까지 남은 시간 확인 불가");
     expect(countdown.querySelectorAll("time, [title]")).toHaveLength(0);
