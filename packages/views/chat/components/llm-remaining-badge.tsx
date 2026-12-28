@@ -63,7 +63,8 @@ function ResetCountdown({ data }: { data: LlmLimitStatus }) {
     ["C", weeklyFirstReset(now, data.seven_day_resets_at, data.sonnet_resets_at, data.five_hour_resets_at)],
     ["G", weeklyFirstReset(now, data.gpt_seven_resets_at, data.gpt_five_resets_at)],
     ["Ag", weeklyFirstReset(now, data.gemini_seven_resets_at, data.gemini_five_resets_at)],
-    ["Ga", weeklyFirstReset(now, data.gemini_app_seven_resets_at, data.gemini_app_five_resets_at)],
+    ["Ga 5h", futureResetAt(data.gemini_app_five_resets_at, now)],
+    ["Ga 7d", futureResetAt(data.gemini_app_seven_resets_at, now)],
   ] as const;
   return (
     <div
