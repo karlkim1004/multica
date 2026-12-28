@@ -32,6 +32,9 @@ describe("LlmRemainingBadge", () => {
           gemini_five_hour_pct: 2,
           gemini_seven_day_pct: 11,
           gemini_status: "available",
+          gemini_app_status: "available",
+          gemini_app_five_hour_pct: 35,
+          gemini_app_seven_day_pct: 20,
           five_hour_reset_label: "(수) 오후 9:30에 재설정",
           seven_day_reset_label: "(금) 오전 12:00에 재설정",
           sonnet_reset_label: "(토) 오전 9:00에 재설정",
@@ -62,13 +65,17 @@ describe("LlmRemainingBadge", () => {
     );
     expect(
       screen.getByLabelText(
-        "채팅 LLM 잔량: Claude 5시간 75%, Claude 1주 40%, GPT 5시간 90%, GPT 1주 70%, Gemini 5시간 98%, Gemini 1주 89%",
+        "채팅 LLM 잔량: Claude 5시간 75%, Claude 1주 40%, GPT 5시간 90%, GPT 1주 70%, Gemini 5시간 98%, Gemini 1주 89%, Gemini 앱 5시간 65%, Gemini 앱 1주 80%",
       ),
     ).toBeInTheDocument();
-    expect(screen.getByTestId("chat-llm-gauge-compact")).toHaveTextContent("· Gm: 5h 98%/7d 89%");
+    expect(screen.getByTestId("chat-llm-gauge-compact")).toHaveTextContent("Ag (Antigravity): 5h 98%/7d 89% · Ga (Gemini 앱): 5h 65%/7d 80%");
     expect(document.querySelector("[data-acceptance='chat-gemini-token-remaining-badge']")).toHaveAttribute(
       "aria-label",
       "Gemini 5시간 잔량 98%; Gemini 1주 잔량 89%",
+    );
+    expect(document.querySelector("[data-acceptance='chat-gemini-app-token-remaining-badge']")).toHaveAttribute(
+      "aria-label",
+      "Gemini 앱 5시간 잔량 65%; Gemini 앱 1주 잔량 80%",
     );
     fireEvent.click(screen.getByLabelText("채팅 LLM 잔량 새로고침"));
     expect(document.querySelector("[data-acceptance='chat-llm-gauge-manual-refresh']")).toBeTruthy();
@@ -83,7 +90,7 @@ describe("LlmRemainingBadge", () => {
 
     const compactGauge = await screen.findByTestId("chat-llm-gauge-compact");
 
-    expect(compactGauge).toHaveTextContent("C: 5h 75%/7d 40% · G: 5h 90%/7d 70%");
+    expect(compactGauge).toHaveTextContent("C: 5h 75%/7d 40% · G: 5h 90%/7d 70% · Ag (Antigravity): 5h 98%/7d 89% · Ga (Gemini 앱): 5h 65%/7d 80%");
     expect(compactGauge).toHaveClass("whitespace-nowrap");
     expect(compactGauge).toHaveAttribute("data-acceptance", "chat-token-gauge");
   });
@@ -144,7 +151,7 @@ describe("reset countdown", () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     renderBadge();
     const countdown = await screen.findByTestId("chat-reset-countdown");
-    expect(countdown.textContent).toBe("C 리셋까지 3일 2시간 19분 · G 리셋까지 1일 18시간 37분 · Gm 리셋까지 7일 0시간 0분");
+      expect(countdown.textContent).toBe("C 리셋까지 3일 2시간 19분 · G 리셋까지 1일 18시간 37분 · Ag 리셋까지 7일 0시간 0분 · Ga 리셋까지 남은 시간 확인 불가");
   });
 
   it("shows one limiting reset per provider and falls back when its timestamp is missing", async () => {
@@ -164,8 +171,8 @@ describe("reset countdown", () => {
     const countdown = screen.getByTestId("chat-reset-countdown");
     expect(screen.getAllByTestId("chat-reset-countdown")).toHaveLength(1);
     expect(countdown).toHaveClass("whitespace-nowrap");
-    expect(countdown.children).toHaveLength(3);
-    expect(countdown.textContent).toBe("C 리셋까지 1일 0시간 59분 · G 리셋까지 2시간 59분 · Gm 리셋까지 남은 시간 확인 불가");
+    expect(countdown.children).toHaveLength(4);
+    expect(countdown.textContent).toBe("C 리셋까지 1일 0시간 59분 · G 리셋까지 2시간 59분 · Ag 리셋까지 남은 시간 확인 불가 · Ga 리셋까지 남은 시간 확인 불가");
     expect(countdown.querySelectorAll("time, [title]")).toHaveLength(0);
     expect(countdown).not.toHaveTextContent(/KST|오전|오후|\d월|\d{1,2}:\d{2}/);
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
@@ -200,9 +207,11 @@ describe("reset countdown", () => {
       renderBadge();
 
       const countdown = await screen.findByTestId("chat-reset-countdown");
-      expect(countdown.children).toHaveLength(3);
+      expect(countdown.children).toHaveLength(4);
       expect(countdown.children[0]).toHaveTextContent(/^C 리셋까지 3일 \d+시간 \d+분$/);
       expect(countdown.children[1]).toHaveTextContent(/^· G 리셋까지 2일 \d+시간 \d+분$/);
+      expect(countdown.children[2]).toHaveTextContent(/^· Ag 리셋까지 남은 시간 확인 불가$/);
+      expect(countdown.children[3]).toHaveTextContent(/^· Ga 리셋까지 남은 시간 확인 불가$/);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -260,6 +269,16 @@ it("marks a retained weekly-only observation", async () => {
   renderBadge();
   await waitFor(() => expect(screen.getByTestId("chat-llm-gauge-compact")).toHaveTextContent("C*: 5h 확인 불가/7d 18%"));
   vi.unstubAllGlobals();
+});
+
+it("never retains an old Gemini app quota after a failed or stale response", () => {
+  const previous = llmLimitStatusSchema.parse({gemini_app_status: "available", gemini_app_five_hour_pct: 76, gemini_app_seven_day_pct: 20});
+  const current = llmLimitStatusSchema.parse({gemini_app_status: "unavailable", gemini_app_five_hour_pct: 0, gemini_app_seven_day_pct: 0});
+  expect(retainKnownQuota(previous, current)).toMatchObject({
+    gemini_app_status: "unavailable",
+    gemini_app_five_hour_pct: null,
+    gemini_app_seven_day_pct: null,
+  });
 });
 
 

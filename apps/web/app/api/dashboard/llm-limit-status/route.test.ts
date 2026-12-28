@@ -10,10 +10,52 @@ afterEach(async () => {
 	delete process.env.NEXAI_TOKEN_SNAPSHOT_PATH;
 	delete process.env.NEXAI_CODEX_STATUS_SNAPSHOT_PATH;
 	delete process.env.NEXAI_GEMINI_QUOTA_SNAPSHOT_PATH;
+	delete process.env.NEXAI_GEMINI_APP_QUOTA_SNAPSHOT_PATH;
 	if (snapshotDir) {
 		await rm(snapshotDir, { recursive: true, force: true });
 		snapshotDir = undefined;
 	}
+});
+
+describe("Gemini app quota snapshot", () => {
+	it("returns fresh app usage and resets independently of Antigravity", async () => {
+		snapshotDir = await mkdtemp(path.join(tmpdir(), "llm-limit-status-"));
+		process.env.NEXAI_TOKEN_SNAPSHOT_PATH = path.join(snapshotDir, "missing-token.json");
+		process.env.NEXAI_CODEX_STATUS_SNAPSHOT_PATH = path.join(snapshotDir, "missing-codex.json");
+		process.env.NEXAI_CLAUDE_RUNTIME_SNAPSHOT_PATH = path.join(snapshotDir, "missing-runtime.json");
+		process.env.NEXAI_GEMINI_QUOTA_SNAPSHOT_PATH = path.join(snapshotDir, "missing-agy.json");
+		const appPath = path.join(snapshotDir, "gemini-app.json");
+		process.env.NEXAI_GEMINI_APP_QUOTA_SNAPSHOT_PATH = appPath;
+		await writeFile(appPath, JSON.stringify({
+			recorded_at: new Date().toISOString(), invalid: false,
+			five_hour_used_pct: 76, seven_day_used_pct: 20,
+			five_hour_reset_at: "2026-12-28T04:30:00Z", seven_day_reset_at: "2026-12-30T14:30:00Z",
+		}));
+		const { GET } = await import("./route");
+		expect(await (await GET()).json()).toMatchObject({
+			gemini_app_status: "available", gemini_app_five_hour_pct: 76, gemini_app_seven_day_pct: 20,
+			gemini_app_five_resets_at: "2026-12-28T04:30:00.000Z", gemini_app_seven_resets_at: "2026-12-30T14:30:00.000Z",
+		});
+	});
+
+	it.each([
+		{ invalid: true, recorded_at: new Date().toISOString(), five_hour_used_pct: 0, seven_day_used_pct: 0 },
+		{ recorded_at: new Date(Date.now() - 31 * 60_000).toISOString(), five_hour_used_pct: 0, seven_day_used_pct: 0 },
+		{ recorded_at: new Date().toISOString() },
+	])("marks invalid or stale app values unavailable: %j", async (snapshot) => {
+		snapshotDir = await mkdtemp(path.join(tmpdir(), "llm-limit-status-"));
+		process.env.NEXAI_TOKEN_SNAPSHOT_PATH = path.join(snapshotDir, "missing-token.json");
+		process.env.NEXAI_CODEX_STATUS_SNAPSHOT_PATH = path.join(snapshotDir, "missing-codex.json");
+		process.env.NEXAI_CLAUDE_RUNTIME_SNAPSHOT_PATH = path.join(snapshotDir, "missing-runtime.json");
+		process.env.NEXAI_GEMINI_QUOTA_SNAPSHOT_PATH = path.join(snapshotDir, "missing-agy.json");
+		process.env.NEXAI_GEMINI_APP_QUOTA_SNAPSHOT_PATH = path.join(snapshotDir, "app.json");
+		await writeFile(process.env.NEXAI_GEMINI_APP_QUOTA_SNAPSHOT_PATH, JSON.stringify(snapshot));
+		const { GET } = await import("./route");
+		const data = await (await GET()).json();
+		expect(data.gemini_app_status).not.toBe("available");
+		expect(data.gemini_app_five_hour_pct).toBeNull();
+		expect(data.gemini_app_seven_day_pct).toBeNull();
+	});
 });
 
 describe("GET /api/dashboard/llm-limit-status", () => {
