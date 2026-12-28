@@ -7,6 +7,7 @@ export const runtime = "nodejs";
 const DEFAULT_TOKEN_SNAPSHOT_PATH = "/home/iaas/nexai/state/token_snapshot.json";
 const DEFAULT_CODEX_STATUS_SNAPSHOT_PATH = "/home/iaas/nexai/state/codex_status_snapshot.json";
 const DEFAULT_GEMINI_QUOTA_SNAPSHOT_PATH = "/home/iaas/nexai/state/gemini_quota_snapshot.json";
+const DEFAULT_GEMINI_APP_QUOTA_SNAPSHOT_PATH = "/home/iaas/nexai/state/gemini_app_quota_snapshot.json";
 const MAX_AGE_MS = 30 * 60 * 1000;
 const DEFAULT_CLAUDE_RUNTIME_PATH = "/home/iaas/nexai/state/runtime_snapshot_claude.json";
 
@@ -137,11 +138,12 @@ export async function GET() {
 		const upstream = await readUpstreamStatus(upstreamUrl);
 		if (upstream) return NextResponse.json(upstream, { headers: { "Cache-Control": "no-store" } });
 	}
-	const [snapshot, codexStatus, claudeRuntime, geminiQuota] = await Promise.all([
+	const [snapshot, codexStatus, claudeRuntime, geminiQuota, geminiAppQuota] = await Promise.all([
 		readJsonSnapshot(process.env.NEXAI_TOKEN_SNAPSHOT_PATH ?? DEFAULT_TOKEN_SNAPSHOT_PATH),
 		readJsonSnapshot(process.env.NEXAI_CODEX_STATUS_SNAPSHOT_PATH ?? DEFAULT_CODEX_STATUS_SNAPSHOT_PATH),
 		readJsonSnapshot(process.env.NEXAI_CLAUDE_RUNTIME_SNAPSHOT_PATH ?? DEFAULT_CLAUDE_RUNTIME_PATH),
 		readJsonSnapshot(process.env.NEXAI_GEMINI_QUOTA_SNAPSHOT_PATH ?? DEFAULT_GEMINI_QUOTA_SNAPSHOT_PATH),
+		readJsonSnapshot(process.env.NEXAI_GEMINI_APP_QUOTA_SNAPSHOT_PATH ?? DEFAULT_GEMINI_APP_QUOTA_SNAPSHOT_PATH),
 	]);
 	const hasRuntime = Object.keys(claudeRuntime).length > 0;
 	const claudeObserved = observedAt(hasRuntime ? claudeRuntime : snapshot);
@@ -163,6 +165,12 @@ export async function GET() {
 	const geminiSeven = usageFromFreshCodexStatus(geminiQuota, ["seven_day_used_pct"], ["seven_day_left_pct"]);
 	const geminiState = geminiFive === null || geminiSeven === null ? "unavailable" : snapshotState(geminiQuota, geminiObserved);
 	const geminiFresh = geminiState === "available";
+	// Gemini web app has a separate quota from the Antigravity CLI snapshot above.
+	const geminiAppObserved = observedAt(geminiAppQuota);
+	const geminiAppFive = nullableNumberFrom(geminiAppQuota, ["five_hour_used_pct"]);
+	const geminiAppSeven = nullableNumberFrom(geminiAppQuota, ["seven_day_used_pct"]);
+	const geminiAppState = geminiAppFive === null || geminiAppSeven === null ? "unavailable" : snapshotState(geminiAppQuota, geminiAppObserved);
+	const geminiAppFresh = geminiAppState === "available";
 	const fiveHourResetsAt = optionalStringFrom(snapshot, ["five_hour_resets_at"]);
 	const sevenDayResetsAt = optionalStringFrom(snapshot, ["seven_day_resets_at"]);
 	const sonnetResetsAt = optionalStringFrom(snapshot, ["seven_day_sonnet_resets_at"]);
@@ -203,6 +211,12 @@ export async function GET() {
 		gemini_seven_day_pct: geminiFresh ? geminiSeven : null,
 		gemini_five_resets_at: geminiFresh ? resetTimestamp(geminiQuota.five_hour_reset_at) : null,
 		gemini_seven_resets_at: geminiFresh ? resetTimestamp(geminiQuota.seven_day_reset_at) : null,
+		gemini_app_status: geminiAppState,
+		gemini_app_last_observed_at: geminiAppObserved,
+		gemini_app_five_hour_pct: geminiAppFresh ? geminiAppFive : null,
+		gemini_app_seven_day_pct: geminiAppFresh ? geminiAppSeven : null,
+		gemini_app_five_resets_at: geminiAppFresh ? resetTimestamp(geminiAppQuota.five_hour_reset_at) : null,
+		gemini_app_seven_resets_at: geminiAppFresh ? resetTimestamp(geminiAppQuota.seven_day_reset_at) : null,
 		gpt_status_source: codexStatusFresh ? "codex_status_snapshot" : "unavailable",
 		updated_at: observedAt(snapshot),
 	}, { headers: { "Cache-Control": "no-store" } });

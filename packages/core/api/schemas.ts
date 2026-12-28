@@ -39,6 +39,12 @@ export const llmLimitStatusSchema = z.object({
   gemini_seven_day_pct: quotaPct,
   gemini_status: z.string().optional(),
   gemini_last_observed_at: z.string().nullable().optional(),
+  gemini_app_five_resets_at: resetAt,
+  gemini_app_seven_resets_at: resetAt,
+  gemini_app_five_hour_pct: quotaPct,
+  gemini_app_seven_day_pct: quotaPct,
+  gemini_app_status: z.string().optional(),
+  gemini_app_last_observed_at: z.string().nullable().optional(),
 }).transform((data) => {
   if (data.claude_status && data.claude_status !== "available") {
     data.five_hour_resets_at = futureResetAt(data.five_hour_resets_at);
@@ -53,6 +59,10 @@ export const llmLimitStatusSchema = z.object({
   if (data.gemini_status && data.gemini_status !== "available") {
     data.gemini_five_resets_at = data.gemini_seven_resets_at = null;
     data.gemini_five_hour_pct = data.gemini_seven_day_pct = null;
+  }
+  if (data.gemini_app_status && data.gemini_app_status !== "available") {
+    data.gemini_app_five_resets_at = data.gemini_app_seven_resets_at = null;
+    data.gemini_app_five_hour_pct = data.gemini_app_seven_day_pct = null;
   }
   return data;
 });
