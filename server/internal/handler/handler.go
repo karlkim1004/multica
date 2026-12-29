@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -308,6 +309,12 @@ func parseUUIDSliceOrBadRequest(w http.ResponseWriter, ids []string, fieldName s
 
 // publish sends a domain event through the event bus.
 func (h *Handler) publish(eventType, workspaceID, actorType, actorID string, payload any) {
+	if strings.HasPrefix(eventType, "agent:") {
+		// Agent events are workspace-wide cache invalidation signals. Keep
+		// their payload opaque so private agent metadata never crosses the
+		// WebSocket boundary to ordinary workspace members or agent tokens.
+		payload = agentRefreshPayload(payload)
+	}
 	h.Bus.Publish(events.Event{
 		Type:        eventType,
 		WorkspaceID: workspaceID,
@@ -315,6 +322,20 @@ func (h *Handler) publish(eventType, workspaceID, actorType, actorID string, pay
 		ActorID:     actorID,
 		Payload:     payload,
 	})
+}
+
+func agentRefreshPayload(payload any) map[string]any {
+	var id, status string
+	switch value := payload.(type) {
+	case map[string]any:
+		if agent, ok := value["agent"].(AgentResponse); ok {
+			id, status = agent.ID, agent.Status
+		} else {
+			id, _ = value["agent_id"].(string)
+			status, _ = value["status"].(string)
+		}
+	}
+	return map[string]any{"agent_id": id, "status": status}
 }
 
 // publishTask is publish() plus a TaskID hint so the realtime layer can route

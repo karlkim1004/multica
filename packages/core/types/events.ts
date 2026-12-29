@@ -1,5 +1,4 @@
 import type { Issue, IssueMetadata, IssueReaction } from "./issue";
-import type { Agent } from "./agent";
 import type { InboxItem } from "./inbox";
 import type { Comment, Reaction } from "./comment";
 import type { TimelineEntry } from "./activity";
@@ -118,19 +117,23 @@ export interface IssueMetadataChangedPayload {
 }
 
 export interface AgentStatusPayload {
-  agent: Agent;
+  agent_id: string;
+  status: string;
 }
 
 export interface AgentCreatedPayload {
-  agent: Agent;
+  agent_id: string;
+  status: string;
 }
 
 export interface AgentArchivedPayload {
-  agent: Agent;
+  agent_id: string;
+  status: string;
 }
 
 export interface AgentRestoredPayload {
-  agent: Agent;
+  agent_id: string;
+  status: string;
 }
 
 export interface InboxNewPayload {
