@@ -2155,6 +2155,7 @@ func (s *TaskService) HandleFailedTasks(ctx context.Context, tasks []db.AgentTas
 				Type:        protocol.EventTaskFailed,
 				WorkspaceID: workspaceID,
 				ActorType:   "system",
+				TaskID:      util.UUIDToString(t.ID),
 				Payload: map[string]any{
 					"task_id":        util.UUIDToString(t.ID),
 					"agent_id":       util.UUIDToString(t.AgentID),
@@ -2469,6 +2470,7 @@ func (s *TaskService) broadcastTaskDispatch(ctx context.Context, task db.AgentTa
 	s.Bus.Publish(events.Event{
 		Type:        protocol.EventTaskDispatch,
 		WorkspaceID: workspaceID,
+		TaskID:      util.UUIDToString(task.ID),
 		ActorType:   "system",
 		ActorID:     "",
 		Payload:     payload,
@@ -2494,6 +2496,7 @@ func (s *TaskService) broadcastTaskEvent(ctx context.Context, eventType string, 
 		WorkspaceID: workspaceID,
 		ActorType:   "system",
 		ActorID:     "",
+		TaskID:      util.UUIDToString(task.ID),
 		Payload:     payload,
 	})
 }

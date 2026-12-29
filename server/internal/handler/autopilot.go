@@ -255,17 +255,6 @@ func runToResponse(r db.AutopilotRun) AutopilotRunResponse {
 	}
 }
 
-// runToResponseSlim mirrors runToResponse but omits TriggerPayload, intended
-// for list endpoints where echoing the full webhook envelope (up to
-// 256 KiB × N rows) would dominate response size. Clients fetch the full
-// payload via GET /api/autopilots/{id}/runs/{runId} when the user opens
-// the run detail dialog.
-func runToResponseSlim(r db.AutopilotRun) AutopilotRunResponse {
-	resp := runToResponse(r)
-	resp.TriggerPayload = nil
-	return resp
-}
-
 // ── Request types ───────────────────────────────────────────────────────────
 
 type CreateAutopilotRequest struct {
@@ -1491,7 +1480,8 @@ func (h *Handler) ListAutopilotRuns(w http.ResponseWriter, r *http.Request) {
 		// can be up to 256 KiB and `limit` defaults to 20, so the full
 		// list would be a ~5 MB worst case. Detail dialog fetches the
 		// full payload from GetAutopilotRun.
-		resp[i] = runToResponseSlim(run)
+		resp[i] = runToCallerResponse(r, autopilot, run)
+		resp[i].TriggerPayload = nil
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"runs": resp, "total": len(resp)})
 }
@@ -1528,7 +1518,28 @@ func (h *Handler) GetAutopilotRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, runToResponse(run))
+	writeJSON(w, http.StatusOK, runToCallerResponse(r, autopilot, run))
+}
+
+// runToCallerResponse maps a run and drops the report when the caller may not
+// read it. Every run response goes through here.
+func runToCallerResponse(r *http.Request, ap db.Autopilot, run db.AutopilotRun) AutopilotRunResponse {
+	resp := runToResponse(run)
+	if !canReadAutopilotReport(r, ap, run) {
+		resp.Result, resp.FailureReason = nil, nil
+	}
+	return resp
+}
+
+// canReadAutopilotReport mirrors the autopilot branch of ListTaskAudiences: a
+// report meant for a chat is readable only by the chat's owner, who is always
+// the autopilot's creator. The run keeps its own record of that, so removing
+// the chat or the delivery setting later does not change who may read it.
+func canReadAutopilotReport(r *http.Request, ap db.Autopilot, run db.AutopilotRun) bool {
+	if !ap.DeliveryChatSessionID.Valid && run.DeliveryStatus == "not_requested" {
+		return true
+	}
+	return ap.CreatedByType == "member" && uuidToString(ap.CreatedByID) == requestUserID(r)
 }
 
 // ── Manual trigger ──────────────────────────────────────────────────────────
@@ -1552,7 +1563,7 @@ func (h *Handler) TriggerAutopilot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, runToResponse(*run))
+	writeJSON(w, http.StatusOK, runToCallerResponse(r, autopilot, *run))
 }
 
 // Chat delivery is deliberately limited to the creator's own agent session.
@@ -1617,5 +1628,5 @@ func (h *Handler) RetryAutopilotDelivery(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "delivery status unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, runToResponse(run))
+	writeJSON(w, http.StatusOK, runToCallerResponse(r, ap, run))
 }

@@ -60,6 +60,7 @@ export function usePresenceRealtime() {
         ws.on("task:completed", invalidateSnapshot),
         ws.on("task:failed", invalidateSnapshot),
         ws.on("task:cancelled", invalidateSnapshot),
+        ws.on("task:activity", invalidateSnapshot),
 
         // We may have missed sweeper-driven runtime offline transitions
         // while disconnected — refetch runtimes + snapshot. Agents not

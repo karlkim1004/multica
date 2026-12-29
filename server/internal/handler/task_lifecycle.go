@@ -156,7 +156,7 @@ func (h *Handler) RerunIssue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusAccepted, taskToResponse(*task, uuidToString(issue.WorkspaceID)))
+	writeJSON(w, http.StatusAccepted, h.taskToCallerResponse(r, *task, uuidToString(issue.WorkspaceID)))
 }
 
 // Manual reruns are an explicit wake path and must not resurrect terminal or

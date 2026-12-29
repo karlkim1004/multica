@@ -2438,9 +2438,10 @@ func (h *Handler) ListPendingTasksByRuntime(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	resp := make([]AgentTaskResponse, len(tasks))
-	for i, t := range tasks {
-		resp[i] = taskToResponse(t, workspaceID)
+	resp, err := h.tasksToResponse(r, tasks, workspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve task access")
+		return
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -2476,7 +2477,7 @@ func (h *Handler) ExtendTaskPrepareLease(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, taskToResponse(*updated, taskWorkspaceID))
+	writeJSON(w, http.StatusOK, h.taskToCallerResponse(r, *updated, taskWorkspaceID))
 }
 
 // ExtendTaskRunningLease keeps a running task protected while the daemon's
@@ -2509,7 +2510,7 @@ func (h *Handler) ExtendTaskRunningLease(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, taskToResponse(*updated, taskWorkspaceID))
+	writeJSON(w, http.StatusOK, h.taskToCallerResponse(r, *updated, taskWorkspaceID))
 }
 
 // StartTask marks a dispatched task as running.
@@ -2530,7 +2531,7 @@ func (h *Handler) StartTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("task started", "task_id", taskID, "agent_id", uuidToString(task.AgentID))
-	writeJSON(w, http.StatusOK, taskToResponse(*task, workspaceID))
+	writeJSON(w, http.StatusOK, h.taskToCallerResponse(r, *task, workspaceID))
 }
 
 // TaskWaitLocalDirectoryRequest is the body the daemon POSTs when it parks
@@ -2570,7 +2571,7 @@ func (h *Handler) MarkTaskWaitingLocalDirectory(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	writeJSON(w, http.StatusOK, taskToResponse(*task, workspaceID))
+	writeJSON(w, http.StatusOK, h.taskToCallerResponse(r, *task, workspaceID))
 }
 
 // ReportTaskProgress broadcasts a progress update.
@@ -2650,7 +2651,7 @@ func (h *Handler) CompleteTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("task completed", "task_id", taskID, "agent_id", uuidToString(task.AgentID))
-	writeJSON(w, http.StatusOK, taskToResponse(*task, workspaceID))
+	writeJSON(w, http.StatusOK, h.taskToCallerResponse(r, *task, workspaceID))
 }
 
 // emitIssueExecutedOnFirstCompletion atomically flips issue.first_executed_at
@@ -2814,7 +2815,7 @@ func (h *Handler) FailTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("task failed", "task_id", taskID, "agent_id", uuidToString(task.AgentID), "task_error", req.Error, "failure_reason", req.FailureReason)
-	writeJSON(w, http.StatusOK, taskToResponse(*task, workspaceID))
+	writeJSON(w, http.StatusOK, h.taskToCallerResponse(r, *task, workspaceID))
 }
 
 // ---------------------------------------------------------------------------
@@ -2931,6 +2932,9 @@ func (h *Handler) ListTaskMessages(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !h.requireTaskReader(w, r, task) {
+		return
+	}
 
 	var (
 		messages []db.TaskMessage
@@ -2978,10 +2982,10 @@ func (h *Handler) GetActiveTaskForIssue(w http.ResponseWriter, r *http.Request) 
 		tasks = nil
 	}
 
-	workspaceID := uuidToString(issue.WorkspaceID)
-	resp := make([]AgentTaskResponse, len(tasks))
-	for i, t := range tasks {
-		resp[i] = taskToResponse(t, workspaceID)
+	resp, err := h.tasksToResponse(r, tasks, uuidToString(issue.WorkspaceID))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve task access")
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": resp})
@@ -3016,7 +3020,7 @@ func (h *Handler) CancelTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("task cancelled by user", "task_id", taskID, "issue_id", uuidToString(task.IssueID))
-	writeJSON(w, http.StatusOK, taskToResponse(*task, uuidToString(issue.WorkspaceID)))
+	writeJSON(w, http.StatusOK, h.taskToCallerResponse(r, *task, uuidToString(issue.WorkspaceID)))
 }
 
 // ListTasksByIssue returns all tasks (any status) for an issue — used for execution history.
@@ -3048,13 +3052,18 @@ func (h *Handler) ListTasksByIssue(w http.ResponseWriter, r *http.Request) {
 		AgentTaskResponse
 		Usage []TaskUsageResponse `json:"usage"`
 	}
+	taskResp, err := h.tasksToResponse(r, tasks, workspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve task access")
+		return
+	}
 	resp := make([]taskRunResponse, len(tasks))
 	for i, t := range tasks {
 		usage := usageByTask[uuidToString(t.ID)]
 		if usage == nil {
 			usage = []TaskUsageResponse{}
 		}
-		resp[i] = taskRunResponse{taskToResponse(t, workspaceID), usage}
+		resp[i] = taskRunResponse{taskResp[i], usage}
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -3083,7 +3092,7 @@ func (h *Handler) ListTaskMessagesByUser(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if !h.requireChatTaskReader(w, r, task, wsID) {
+	if !h.requireTaskReader(w, r, task) {
 		return
 	}
 
