@@ -1283,7 +1283,11 @@ func (s *AutopilotService) DeliverRunToChat(ctx context.Context, ap db.Autopilot
 		}
 	}()
 	if !ap.DeliveryChatSessionID.Valid {
-		status = "not_requested"
+		// Keep "blocked" for a run that was meant for a chat which has since
+		// been removed: not_requested would mark its report as public.
+		if run.DeliveryStatus == "not_requested" {
+			status = "not_requested"
+		}
 		return
 	}
 	content := autopilotChatContent(task)

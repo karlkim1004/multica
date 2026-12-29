@@ -215,3 +215,49 @@ WHERE cs.workspace_id = $1
   AND cm.role = 'user'
   AND m.role = 'owner'
 ORDER BY cs.agent_id, cm.created_at DESC;
+
+-- name: ListTaskAudiences :many
+-- Who may receive the content of a task (transcript, result, error text).
+-- restricted=false: anyone who can already see the task. restricted=true:
+-- only reader_id, or nobody when reader_id is NULL.
+--   * chat task: the member who opened the chat.
+--   * autopilot run whose report is, or was at the time, meant for a chat
+--     (delivered or not): the autopilot creator, who is the only possible
+--     owner of that chat. delivery_status is the run's own record and survives
+--     removal of the chat or of the delivery setting.
+--   * no surviving source link (for example the chat was deleted and the FK
+--     was nulled): origin unknown, so nobody.
+-- The reader must still hold a role that can use chat in that workspace.
+SELECT src.task_id, src.restricted, m.user_id AS reader_id
+FROM (
+    SELECT q.id AS task_id,
+           a.workspace_id,
+           (CASE
+               WHEN q.chat_session_id IS NOT NULL THEN TRUE
+               WHEN q.autopilot_run_id IS NOT NULL THEN
+                   ap.delivery_chat_session_id IS NOT NULL OR r.delivery_status <> 'not_requested'
+               WHEN q.issue_id IS NOT NULL THEN FALSE
+               ELSE COALESCE(q.context->>'type', '') <> 'quick_create'
+           END)::boolean AS restricted,
+           CASE
+               WHEN q.chat_session_id IS NOT NULL THEN cs.creator_id
+               WHEN ap.created_by_type = 'member' THEN ap.created_by_id
+           END AS reader_id
+    FROM agent_task_queue q
+    JOIN agent a ON a.id = q.agent_id
+    LEFT JOIN chat_session cs ON cs.id = q.chat_session_id
+    LEFT JOIN autopilot_run r ON r.id = q.autopilot_run_id
+    LEFT JOIN autopilot ap ON ap.id = r.autopilot_id
+    WHERE q.id = ANY(sqlc.arg('task_ids')::uuid[])
+) src
+LEFT JOIN member m ON src.restricted
+    AND m.workspace_id = src.workspace_id
+    AND m.user_id = src.reader_id
+    AND m.role <> 'general_user';
+
+-- name: GetChatSessionReader :one
+-- The only user who may receive this chat's content. No row means nobody.
+SELECT cs.creator_id
+FROM chat_session cs
+JOIN member m ON m.workspace_id = cs.workspace_id AND m.user_id = cs.creator_id
+WHERE cs.id = $1 AND m.role <> 'general_user';

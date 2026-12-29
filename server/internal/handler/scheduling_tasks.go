@@ -146,6 +146,7 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	tasks := make([]schedulingTask, 0)
+	rowIDs := make([]pgtype.UUID, 0)
 	for rows.Next() {
 		var result json.RawMessage
 		var attempt *int32
@@ -160,6 +161,7 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to read scheduling tasks")
 			return
 		}
+		rowIDs = append(rowIDs, id)
 		tasks = append(tasks, schedulingTask{
 			ID: uuidToString(id), AgentID: uuidToString(agentID),
 			RuntimeID: uuidToString(runtimeID), IssueID: uuidToString(issueID),
@@ -176,6 +178,21 @@ func (h *Handler) ListSchedulingTasks(w http.ResponseWriter, r *http.Request) {
 	if rows.Err() != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read scheduling tasks")
 		return
+	}
+	rows.Close()
+	readable, err := h.readableTasks(r, rowIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve task access")
+		return
+	}
+	for i, id := range rowIDs {
+		if !readable[id] {
+			tasks[i].Error = nil
+			if tasks[i].Result != nil {
+				// Keep "requested but empty" distinct from "not requested".
+				tasks[i].Result = json.RawMessage("null")
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, struct {
 		AgentIDs []string         `json:"agent_ids"`

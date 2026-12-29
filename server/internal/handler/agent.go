@@ -1468,9 +1468,10 @@ func (h *Handler) ListAgentTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := make([]AgentTaskResponse, len(tasks))
-	for i, t := range tasks {
-		resp[i] = taskToResponse(t, workspaceID)
+	resp, err := h.tasksToResponse(r, tasks, workspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve task access")
+		return
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -1602,12 +1603,16 @@ func (h *Handler) ListWorkspaceAgentTaskSnapshot(w http.ResponseWriter, r *http.
 		return
 	}
 
-	resp := make([]AgentTaskResponse, 0, len(tasks))
+	visible := make([]db.AgentTaskQueue, 0, len(tasks))
 	for _, t := range tasks {
-		if _, ok := allowed[uuidToString(t.AgentID)]; !ok {
-			continue
+		if _, ok := allowed[uuidToString(t.AgentID)]; ok {
+			visible = append(visible, t)
 		}
-		resp = append(resp, taskToResponse(t, workspaceID))
+	}
+	resp, err := h.tasksToResponse(r, visible, workspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve task access")
+		return
 	}
 
 	writeJSON(w, http.StatusOK, resp)

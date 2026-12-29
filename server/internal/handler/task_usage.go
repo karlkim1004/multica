@@ -22,31 +22,6 @@ func taskUsageToResponse(row db.TaskUsage) TaskUsageResponse {
 	return TaskUsageResponse{row.Provider, row.Model, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens}
 }
 
-// requireChatTaskReader applies chat privacy to the execution record of a
-// chat-backed task: only the member who opened the conversation, or the agent
-// running that very task, may read it. Other tasks are unaffected.
-func (h *Handler) requireChatTaskReader(w http.ResponseWriter, r *http.Request, task db.AgentTaskQueue, workspaceID string) bool {
-	if !task.ChatSessionID.Valid {
-		return true
-	}
-	if r.Header.Get("X-Actor-Source") == "task_token" && r.Header.Get("X-Task-ID") == uuidToString(task.ID) {
-		return true
-	}
-	session, err := h.Queries.GetChatSessionInWorkspace(r.Context(), db.GetChatSessionInWorkspaceParams{
-		ID:          task.ChatSessionID,
-		WorkspaceID: parseUUID(workspaceID),
-	})
-	if err != nil {
-		writeError(w, http.StatusNotFound, "task not found")
-		return false
-	}
-	if uuidToString(session.CreatorID) != requestUserID(r) {
-		writeError(w, http.StatusForbidden, "not your task")
-		return false
-	}
-	return true
-}
-
 // GetTaskUsage returns reported usage only; an empty array means unreported.
 func (h *Handler) GetTaskUsage(w http.ResponseWriter, r *http.Request) {
 	taskID, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "taskId"), "task_id")
@@ -63,7 +38,7 @@ func (h *Handler) GetTaskUsage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "task not found")
 		return
 	}
-	if !h.requireChatTaskReader(w, r, task, wsID) {
+	if !h.requireTaskReader(w, r, task) {
 		return
 	}
 	rows, err := h.Queries.GetTaskUsage(r.Context(), task.ID)

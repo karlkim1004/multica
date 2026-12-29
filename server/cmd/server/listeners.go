@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"strings"
 
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/handler"
@@ -13,26 +12,16 @@ import (
 )
 
 // registerListeners wires up event bus listeners for WS broadcasting.
-// Personal events (inbox, invites) are sent only to the target user via
-// SendToUser. All other events are broadcast to the workspace room.
+// eventAudiences decides who receives each event type: personal events and
+// anything carrying chat content go to one user via SendToUser, the rest to
+// the workspace room.
 //
 // The broadcaster parameter is intentionally typed as the realtime.Broadcaster
 // interface (not *realtime.Hub) so that this layer can later be swapped out
 // for a Redis-backed relay or a feature-flagged dual-write implementation
 // without touching any of the event listeners below. This is Phase 0 of the
 // horizontal-scaling plan tracked in MUL-1138.
-func registerListeners(bus *events.Bus, b realtime.Broadcaster) {
-	// Personal events should NOT be broadcast to the whole workspace.
-	personalEvents := map[string]bool{
-		protocol.EventInboxNew:           true,
-		protocol.EventInboxRead:          true,
-		protocol.EventInboxArchived:      true,
-		protocol.EventInboxBatchRead:     true,
-		protocol.EventInboxBatchArchived: true,
-		protocol.EventInvitationCreated:  true,
-		protocol.EventInvitationRevoked:  true,
-	}
-
+func registerListeners(bus *events.Bus, b realtime.Broadcaster, q audienceQuerier) {
 	// Helper: marshal event and send to a specific user.
 	sendToRecipient := func(b realtime.Broadcaster, e events.Event, recipientID string) {
 		if recipientID == "" {
@@ -147,10 +136,33 @@ func registerListeners(bus *events.Bus, b realtime.Broadcaster) {
 		b.SendToUser(userID, data, e.WorkspaceID)
 	})
 
-	// SubscribeAll handles workspace-broadcast for non-personal events.
+	// SubscribeAll handles every event that is not personal.
 	bus.SubscribeAll(func(e events.Event) {
-		// Skip personal events — they are handled by type-specific listeners above.
-		if personalEvents[e.Type] {
+		audience, known := eventAudiences[e.Type]
+		if !known {
+			slog.Error("event dropped: type has no audience", "event_type", e.Type)
+			return
+		}
+		switch audience {
+		case audiencePersonal:
+			// Handled by the type-specific listeners above.
+			return
+		case audienceChat:
+			sendToRecipient(b, e, chatEventReader(q, e))
+			return
+		case audienceTask:
+			restricted, readerID := taskEventReader(q, e)
+			if !restricted {
+				break
+			}
+			sendToRecipient(b, e, readerID)
+			// Everyone else still needs to know that some agent became busy
+			// or idle, so tell the room to refetch without saying what ran.
+			// Per-message events do not change presence.
+			if e.WorkspaceID != "" && e.Type != protocol.EventTaskMessage && e.Type != protocol.EventTaskProgress {
+				realtime.M.RecordEvent(protocol.EventTaskActivity)
+				b.BroadcastToWorkspace(e.WorkspaceID, taskActivityFrame)
+			}
 			return
 		}
 		if e.RecipientUserID != "" {
@@ -170,29 +182,19 @@ func registerListeners(bus *events.Bus, b realtime.Broadcaster) {
 			return
 		}
 
-		// Phase 1 (MUL-1138): the per-resource scope routing for high-frequency
-		// task/chat events is intentionally NOT enabled yet. The server-side
-		// pieces — Hub.subscribe/unsubscribe protocol, ScopeAuthorizer, Redis
-		// Streams relay — have all landed, but the client (WSClient + the
-		// per-page chat/task hooks) does not yet send `subscribe` frames or
-		// replay subscriptions on reconnect. Routing these events through
-		// `BroadcastToScope("task"|"chat", ...)` today would silently drop
-		// every chat/task message on the floor, breaking the live chat
-		// timeline, chat unread badges, and pending-task UI.
-		//
-		// Until the client lands its scope-subscription PR, we keep
-		// task/chat events on workspace fanout (same behavior as before this
-		// PR). The `Event.TaskID` / `Event.ChatSessionID` hints are still
-		// populated by producers so that flipping the switch later is a
-		// one-line change here. See review on PR #1429 for context.
-
+		// Issue task events stay on workspace fanout: clients do not send
+		// per-task `subscribe` frames, so BroadcastToScope("task", ...) would
+		// silently drop the live timeline. See review on PR #1429.
 		if e.WorkspaceID != "" {
 			realtime.M.RecordEvent(e.Type)
 			b.BroadcastToWorkspace(e.WorkspaceID, data)
-		} else if strings.HasPrefix(e.Type, "daemon:") {
+		} else if audience == audienceDaemon {
 			realtime.M.RecordEvent(e.Type)
 			b.Broadcast(data)
 		}
 		// Otherwise drop — no global broadcast for non-daemon events without a workspace.
 	})
 }
+
+// taskActivityFrame is constant on purpose: it carries no agent, task or chat.
+var taskActivityFrame = []byte(`{"type":"` + protocol.EventTaskActivity + `","payload":{},"actor_id":"","actor_type":"system"}`)

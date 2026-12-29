@@ -46,8 +46,9 @@ func (a *dbScopeAuthorizer) AuthorizeScope(ctx context.Context, userID, workspac
 		if err != nil {
 			return false, nil
 		}
-		// Issue tasks: visible to any workspace member.
-		if task.IssueID.Valid {
+		// Issue tasks: visible to any workspace member, unless the task also
+		// belongs to a chat.
+		if task.IssueID.Valid && !task.ChatSessionID.Valid {
 			issue, err := a.q.GetIssue(ctx, task.IssueID)
 			if err != nil {
 				return false, nil
