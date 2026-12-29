@@ -1,9 +1,24 @@
 import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let snapshotDir: string | undefined;
+const ownerId = "owner-test-id";
+
+function authenticatedRequest() {
+	return new Request("http://localhost/api/dashboard/llm-limit-status", {
+		headers: { cookie: "multica_auth=valid-test-token" },
+	});
+}
+
+beforeEach(() => {
+	process.env.MULTICA_BACKEND_URL = "http://backend.test";
+	process.env.AIDO_ACCOUNT_API_URL = "https://account.test";
+	process.env.AIDO_ALLOWED_ACCOUNT_ID = ownerId;
+	process.env.AIDO_ALLOWED_MULTICA_USER_ID = ownerId;
+	vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ id: ownerId })));
+});
 
 afterEach(async () => {
 	delete process.env.NEXAI_CLAUDE_RUNTIME_SNAPSHOT_PATH;
@@ -11,6 +26,12 @@ afterEach(async () => {
 	delete process.env.NEXAI_CODEX_STATUS_SNAPSHOT_PATH;
 	delete process.env.NEXAI_GEMINI_QUOTA_SNAPSHOT_PATH;
 	delete process.env.NEXAI_GEMINI_APP_QUOTA_SNAPSHOT_PATH;
+	delete process.env.NEXAI_LLM_LIMIT_RELAY_TOKEN;
+	delete process.env.MULTICA_BACKEND_URL;
+	delete process.env.AIDO_ACCOUNT_API_URL;
+	delete process.env.AIDO_ALLOWED_ACCOUNT_ID;
+	delete process.env.AIDO_ALLOWED_MULTICA_USER_ID;
+	vi.unstubAllGlobals();
 	if (snapshotDir) {
 		await rm(snapshotDir, { recursive: true, force: true });
 		snapshotDir = undefined;
@@ -32,7 +53,7 @@ describe("Gemini app quota snapshot", () => {
 			five_hour_reset_at: "2026-12-28T04:30:00Z", seven_day_reset_at: "2026-12-30T14:30:00Z",
 		}));
 		const { GET } = await import("./route");
-		expect(await (await GET()).json()).toMatchObject({
+		expect(await (await GET(authenticatedRequest())).json()).toMatchObject({
 			gemini_app_status: "available", gemini_app_five_hour_pct: 76, gemini_app_seven_day_pct: 20,
 			gemini_app_five_resets_at: "2026-12-28T04:30:00.000Z", gemini_app_seven_resets_at: "2026-12-30T14:30:00.000Z",
 		});
@@ -51,7 +72,7 @@ describe("Gemini app quota snapshot", () => {
 		process.env.NEXAI_GEMINI_APP_QUOTA_SNAPSHOT_PATH = path.join(snapshotDir, "app.json");
 		await writeFile(process.env.NEXAI_GEMINI_APP_QUOTA_SNAPSHOT_PATH, JSON.stringify(snapshot));
 		const { GET } = await import("./route");
-		const data = await (await GET()).json();
+		const data = await (await GET(authenticatedRequest())).json();
 		expect(data.gemini_app_status).not.toBe("available");
 		expect(data.gemini_app_five_hour_pct).toBeNull();
 		expect(data.gemini_app_seven_day_pct).toBeNull();
@@ -70,13 +91,62 @@ describe("Gemini app quota snapshot", () => {
 			five_hour_used_pct: 76, seven_day_used_pct: 20,
 		}));
 		const { GET } = await import("./route");
-		expect(await (await GET()).json()).toMatchObject({
+		expect(await (await GET(authenticatedRequest())).json()).toMatchObject({
 			gemini_app_status: "available", gemini_app_five_hour_pct: 76, gemini_app_seven_day_pct: 20,
 		});
 	});
 });
 
 describe("GET /api/dashboard/llm-limit-status", () => {
+	it("validates native Bearer tokens against the AIDO account API", async () => {
+		const fetchMock = vi.fn().mockResolvedValue(Response.json({ id: ownerId }));
+		vi.stubGlobal("fetch", fetchMock);
+		const { GET } = await import("./route");
+		const response = await GET(new Request("http://localhost/api/dashboard/llm-limit-status", {
+			headers: { authorization: "Bearer app-session-token" },
+		}));
+		expect(response.status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledWith(new URL("/api/v1/auth/me", "https://account.test"), expect.objectContaining({
+			headers: { authorization: "Bearer app-session-token" }, cache: "no-store",
+		}));
+	});
+
+	it("accepts another screen server only with the shared relay token", async () => {
+		const token = "r".repeat(32);
+		const fetchMock = vi.fn();
+		vi.stubGlobal("fetch", fetchMock);
+		const { GET } = await import("./route");
+		const status = async (given: string) => (await GET(new Request("http://localhost/api/dashboard/llm-limit-status", {
+			headers: { "x-nexai-limit-relay": given },
+		}))).status;
+
+		expect(await status(token)).toBe(401);
+		process.env.NEXAI_LLM_LIMIT_RELAY_TOKEN = "short";
+		expect(await status("short")).toBe(401);
+		process.env.NEXAI_LLM_LIMIT_RELAY_TOKEN = token;
+		expect(await status(`${token}x`)).toBe(401);
+		expect(await status(token)).toBe(200);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("does not accept a user token for the relay", async () => {
+		process.env.NEXAI_LLM_LIMIT_RELAY_TOKEN = "r".repeat(32);
+		const { GET } = await import("./route");
+		const response = await GET(new Request("http://localhost/api/dashboard/llm-limit-status", {
+			headers: { "x-multica-authorization": "Bearer someone" },
+		}));
+		expect(response.status).toBe(401);
+	});
+
+	it("rejects anonymous and non-owner requests before reading snapshots", async () => {
+		const { GET } = await import("./route");
+		const anonymous = await GET(new Request("http://localhost/api/dashboard/llm-limit-status"));
+		expect(anonymous.status).toBe(401);
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ id: "another-account" })));
+		const nonOwner = await GET(authenticatedRequest());
+		expect(nonOwner.status).toBe(403);
+	});
+
 	it("returns the current runtime token snapshot instead of a build-time constant", async () => {
 		snapshotDir = await mkdtemp(path.join(tmpdir(), "llm-limit-status-"));
 		const snapshotPath = path.join(snapshotDir, "token_snapshot.json");
@@ -112,7 +182,7 @@ describe("GET /api/dashboard/llm-limit-status", () => {
 		);
 
 		const { GET } = await import("./route");
-		const response = await GET();
+		const response = await GET(authenticatedRequest());
 		const data = await response.json();
 
 		expect(data).toMatchObject({
@@ -167,7 +237,7 @@ describe("GET /api/dashboard/llm-limit-status", () => {
 		await utimes(codexStatusPath, staleMtime, staleMtime);
 
 		const { GET } = await import("./route");
-		const response = await GET();
+		const response = await GET(authenticatedRequest());
 		const data = await response.json();
 
 		expect(data).toMatchObject({
@@ -199,7 +269,7 @@ describe("NEX-1332 freshness contract", () => {
 		process.env.NEXAI_CLAUDE_RUNTIME_SNAPSHOT_PATH = path.join(snapshotDir, "runtime.json");
 		await writeFile(process.env.NEXAI_TOKEN_SNAPSHOT_PATH, JSON.stringify({five_hour_utilization: 0, seven_day_utilization: 4, gpt_five_hour_pct: 0, ...flags}));
 		const { GET } = await import("./route");
-		const data = await (await GET()).json();
+		const data = await (await GET(authenticatedRequest())).json();
 		expect(data.five_hour_pct).toBeNull();
 		expect(data.seven_day_pct).toBeNull();
 		expect(data.gpt_five_hour_pct).toBeNull();
@@ -214,7 +284,7 @@ describe("NEX-1332 freshness contract", () => {
 		await writeFile(process.env.NEXAI_CLAUDE_RUNTIME_SNAPSHOT_PATH, JSON.stringify({healthy: false, produced_at: 1790879277, five_hour_left_pct: 100, seven_day_left_pct: 96}));
 		await writeFile(process.env.NEXAI_CODEX_STATUS_SNAPSHOT_PATH, JSON.stringify({recorded_at: new Date().toISOString(), five_hour_used_pct: 0, seven_day_used_pct: 10}));
 		const { GET } = await import("./route");
-		expect(await (await GET()).json()).toMatchObject({five_hour_pct: null, seven_day_pct: null, claude_status: "unavailable", claude_last_observed_at: "2026-10-01T18:27:57.000Z", gpt_five_hour_pct: 0, gpt_seven_day_pct: 10});
+		expect(await (await GET(authenticatedRequest())).json()).toMatchObject({five_hour_pct: null, seven_day_pct: null, claude_status: "unavailable", claude_last_observed_at: "2026-10-01T18:27:57.000Z", gpt_five_hour_pct: 0, gpt_seven_day_pct: 10});
 	});
 });
 
@@ -227,7 +297,7 @@ it("keeps a known future reset from the same Claude observation when quota fresh
   const reset = new Date(Date.now()+86400000).toISOString();
   await writeFile(process.env.NEXAI_TOKEN_SNAPSHOT_PATH,JSON.stringify({timestamp:new Date(Date.now()-31*60000).toISOString(),five_hour_utilization:19,seven_day_utilization:83,seven_day_resets_at:reset}));
   const {GET}=await import("./route");
-  expect(await (await GET()).json()).toMatchObject({claude_status:"stale",seven_day_pct:null,seven_day_resets_at:reset});
+  expect(await (await GET(authenticatedRequest())).json()).toMatchObject({claude_status:"stale",seven_day_pct:null,seven_day_resets_at:reset});
 });
 
 describe("Gemini (Antigravity) quota snapshot", () => {
@@ -253,7 +323,7 @@ describe("Gemini (Antigravity) quota snapshot", () => {
 			seven_day_reset_at: "2026-12-16T12:49:15Z",
 		}));
 		const { GET } = await import("./route");
-		expect(await (await GET()).json()).toMatchObject({
+		expect(await (await GET(authenticatedRequest())).json()).toMatchObject({
 			gemini_status: "available",
 			gemini_five_hour_pct: 1.2,
 			gemini_seven_day_pct: 11,
@@ -270,7 +340,7 @@ describe("Gemini (Antigravity) quota snapshot", () => {
 		snapshotDir = await mkdtemp(path.join(tmpdir(), "llm-limit-status-"));
 		await writeFile(setPaths(snapshotDir), JSON.stringify(snap));
 		const { GET } = await import("./route");
-		const data = await (await GET()).json();
+		const data = await (await GET(authenticatedRequest())).json();
 		expect(data.gemini_status).not.toBe("available");
 		expect(data.gemini_five_hour_pct).toBeNull();
 		expect(data.gemini_seven_day_pct).toBeNull();
@@ -285,16 +355,36 @@ describe("GET /api/dashboard/llm-limit-status with an upstream", () => {
 
 	it("relays the upstream status with a plain GET", async () => {
 		process.env.NEXAI_LLM_LIMIT_UPSTREAM_URL = "https://primary.example/status";
-		const fetchMock = vi.fn().mockResolvedValue(Response.json({ five_hour_pct: 19, claude_status: "available" }));
+		const fetchMock = vi.fn((url: string | URL | Request, _init?: RequestInit) => Promise.resolve(String(url).includes("/api/me")
+			? Response.json({ id: ownerId })
+			: Response.json({ five_hour_pct: 19, claude_status: "available" })));
 		vi.stubGlobal("fetch", fetchMock);
 
 		const { GET } = await import("./route");
-		const response = await GET();
+		const response = await GET(authenticatedRequest());
 
 		expect(await response.json()).toEqual({ five_hour_pct: 19, claude_status: "available" });
 		expect(response.headers.get("Cache-Control")).toBe("no-store");
+		expect(fetchMock).toHaveBeenCalledWith(new URL("/api/me", "http://backend.test"), expect.objectContaining({
+			headers: { cookie: "multica_auth=valid-test-token" }, cache: "no-store",
+		}));
 		expect(fetchMock).toHaveBeenCalledWith("https://primary.example/status", expect.objectContaining({ cache: "no-store" }));
-		expect(fetchMock.mock.calls[0]?.[1]).not.toHaveProperty("headers");
+		expect(fetchMock.mock.calls[1]?.[1]).not.toHaveProperty("headers");
+	});
+
+	it("identifies itself to the upstream with the relay token, not the caller's cookie", async () => {
+		process.env.NEXAI_LLM_LIMIT_UPSTREAM_URL = "https://primary.example/status";
+		process.env.NEXAI_LLM_LIMIT_RELAY_TOKEN = "r".repeat(32);
+		const fetchMock = vi.fn((url: string | URL | Request, _init?: RequestInit) => Promise.resolve(String(url).includes("/api/me")
+			? Response.json({ id: ownerId })
+			: Response.json({ five_hour_pct: 19 })));
+		vi.stubGlobal("fetch", fetchMock);
+		const { GET } = await import("./route");
+		await GET(authenticatedRequest());
+		expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
+			headers: { "x-nexai-limit-relay": "r".repeat(32) }, redirect: "error",
+		});
+		expect(JSON.stringify(fetchMock.mock.calls[1]?.[1])).not.toContain("multica_auth");
 	});
 
 	it.each([
@@ -303,10 +393,12 @@ describe("GET /api/dashboard/llm-limit-status with an upstream", () => {
 		["a network failure", () => Promise.reject(new Error("down"))],
 	])("reports unavailable on %s", async (_name, reply) => {
 		process.env.NEXAI_LLM_LIMIT_UPSTREAM_URL = "https://primary.example/status";
-		vi.stubGlobal("fetch", vi.fn(reply));
+		vi.stubGlobal("fetch", vi.fn((url: string | URL | Request, _init?: RequestInit) => String(url).includes("/api/me")
+			? Promise.resolve(Response.json({ id: ownerId }))
+			: reply()));
 
 		const { GET } = await import("./route");
-		const data = await (await GET()).json();
+		const data = await (await GET(authenticatedRequest())).json();
 
 		expect(data).toMatchObject({ claude_status: "unavailable", gpt_status: "unavailable", five_hour_pct: null });
 	});

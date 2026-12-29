@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { readFile } from "node:fs/promises";
 
@@ -123,18 +124,87 @@ async function readJsonSnapshot(pathname: string): Promise<TokenSnapshot> {
 }
 
 // A secondary server has no local snapshot producers; it can relay the primary's
-// public status instead. A failed relay falls through to the local snapshots,
+// status instead, identifying itself with the shared relay token. A failed relay falls through to the local snapshots,
 // which report "unavailable" when absent.
 async function readUpstreamStatus(url: string): Promise<TokenSnapshot | null> {
 	try {
-		const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(5000) });
+		const token = process.env.NEXAI_LLM_LIMIT_RELAY_TOKEN;
+		const response = await fetch(url, {
+			cache: "no-store",
+			redirect: "error",
+			signal: AbortSignal.timeout(5000),
+			...(token ? { headers: { [RELAY_HEADER]: token } } : {}),
+		});
 		if (!response.ok) return null;
 		const parsed: unknown = await response.json();
 		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as TokenSnapshot : null;
 	} catch { return null; }
 }
 
-export async function GET() {
+const RELAY_HEADER = "x-nexai-limit-relay";
+
+// Another screen server of ours that has already checked its own caller.
+function isTrustedRelay(request: Request): boolean {
+	const expected = process.env.NEXAI_LLM_LIMIT_RELAY_TOKEN ?? "";
+	const given = request.headers.get(RELAY_HEADER) ?? "";
+	if (expected.length < 32 || !given) return false;
+	const digest = (value: string) => createHash("sha256").update(value).digest();
+	return timingSafeEqual(digest(given), digest(expected));
+}
+
+function unauthorized() {
+	return NextResponse.json({ error: "unauthorized" }, { status: 401, headers: { "Cache-Control": "no-store" } });
+}
+
+function forbidden() {
+	return NextResponse.json({ error: "forbidden" }, { status: 403, headers: { "Cache-Control": "no-store" } });
+}
+
+function unavailable() {
+	return NextResponse.json({ error: "authentication unavailable" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+}
+
+// Null when the caller may read the status, otherwise the refusal to send.
+async function refuse(request: Request): Promise<Response | null> {
+	if (isTrustedRelay(request)) return null;
+	const cookie = request.headers.get("cookie") ?? "";
+	const authorization = request.headers.get("authorization") ?? "";
+	const hasCookie = cookie.split(";").some((item) => item.trim().startsWith("multica_auth="));
+	const bearer = /^Bearer\s+(\S+)$/i.exec(authorization)?.[1];
+	if (!hasCookie && !bearer) return unauthorized();
+
+	const expectedAccountId = bearer
+		? process.env.AIDO_ALLOWED_ACCOUNT_ID
+		: process.env.AIDO_ALLOWED_MULTICA_USER_ID;
+	if (!expectedAccountId) return unavailable();
+	const validationUrl = bearer
+		? process.env.AIDO_ACCOUNT_API_URL ? new URL("/api/v1/auth/me", process.env.AIDO_ACCOUNT_API_URL) : null
+		: process.env.MULTICA_BACKEND_URL ? new URL("/api/me", process.env.MULTICA_BACKEND_URL) : null;
+	if (!validationUrl) return unavailable();
+	try {
+		const response = await fetch(validationUrl, {
+			headers: bearer ? { authorization } : { cookie },
+			cache: "no-store",
+			signal: AbortSignal.timeout(5000),
+		});
+		if (response.status === 401) return unauthorized();
+		if (!response.ok) return unavailable();
+		const identity: unknown = await response.json();
+		const id = identity && typeof identity === "object" && "id" in identity
+			? String((identity as { id: unknown }).id)
+			: "";
+		if (!id) return unavailable();
+		if (id !== expectedAccountId) return forbidden();
+	} catch {
+		return unavailable();
+	}
+	return null;
+}
+
+export async function GET(request: Request) {
+	const refusal = await refuse(request);
+	if (refusal) return refusal;
+
 	const upstreamUrl = process.env.NEXAI_LLM_LIMIT_UPSTREAM_URL;
 	if (upstreamUrl) {
 		const upstream = await readUpstreamStatus(upstreamUrl);
