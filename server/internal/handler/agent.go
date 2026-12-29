@@ -19,6 +19,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/analytics"
 	"github.com/multica-ai/multica/server/internal/logger"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/pkg/agent"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -610,14 +611,26 @@ func (h *Handler) ListAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	alwaysRedact := workspaceAlwaysRedactSecrets(ws.Settings)
 
-	// Resolve the request actor once. Agents bypass the private-agent gate
-	// to preserve A2A collaboration; members must be in allowed_principals
-	// (agent owner or workspace owner/admin) to see private agents.
+	// Resolve the actor once. Agent task tokens use the task initiator's
+	// X-User-ID, so private-agent filtering stays within that person's
+	// allowed principals instead of inheriting the runtime owner's access.
 	actorType, actorID := h.resolveActor(r, userID, workspaceID)
-	visible := make([]AgentResponse, 0, len(agents))
+	visible := make([]json.RawMessage, 0, len(agents))
+	unfiltered := taskTokenListUnfiltered(r.Context())
 	for _, a := range agents {
-		if a.Visibility == "private" && actorType == "member" {
-			if !memberAllowedForPrivateAgent(a, actorID, member.Role) {
+		if a.Visibility == "private" && !unfiltered {
+			if !h.canAccessPrivateAgent(r.Context(), a, actorType, actorID, workspaceID) {
+				if _, taskToken := middleware.TaskTokenScopeFromContext(r.Context()); !taskToken || !h.canInvokePrivateAgent(r.Context(), a, actorType, actorID, workspaceID) {
+					continue
+				}
+				// Task agents may delegate to private peers. Expose only the
+				// resolver fields needed by `multica issue assign`; never expose
+				// settings, runtime configuration, owner, or skills here.
+				summary, _ := json.Marshal(struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				}{ID: uuidToString(a.ID), Name: a.Name})
+				visible = append(visible, summary)
 				continue
 			}
 		}
@@ -633,7 +646,12 @@ func (h *Handler) ListAgents(w http.ResponseWriter, r *http.Request) {
 		if actorType == "agent" || alwaysRedact || !canViewAgentSecrets(a, userID, member.Role) {
 			redactMcpConfig(&resp)
 		}
-		visible = append(visible, resp)
+		encoded, err := json.Marshal(resp)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encode agents")
+			return
+		}
+		visible = append(visible, encoded)
 	}
 
 	writeJSON(w, http.StatusOK, visible)
@@ -1031,6 +1049,18 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	existing, ok := h.loadAgentForUser(w, r, id)
 	if !ok {
+		return
+	}
+	if existing.Visibility == "private" {
+		workspaceID := uuidToString(existing.WorkspaceID)
+		actorType, actorID := h.resolveActor(r, requestUserID(r), workspaceID)
+		if !h.canAccessPrivateAgent(r.Context(), existing, actorType, actorID, workspaceID) {
+			writeError(w, http.StatusForbidden, "you do not have access to this agent")
+			return
+		}
+	}
+	if _, isTaskToken := middleware.TaskTokenScopeFromContext(r.Context()); isTaskToken && !h.taskTokenCanManageAgent(r.Context(), existing) {
+		writeError(w, http.StatusForbidden, "task token principals cannot manage this agent")
 		return
 	}
 	if !h.canManageAgent(w, r, existing) {

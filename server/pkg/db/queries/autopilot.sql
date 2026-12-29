@@ -45,15 +45,27 @@ WHERE id = $1 AND workspace_id = $2;
 INSERT INTO autopilot (
     workspace_id, title, description, assignee_type, assignee_id,
     status, execution_mode, issue_title_template, project_id,
-    created_by_type, created_by_id, delivery_chat_session_id
+    created_by_type, created_by_id, delivery_chat_session_id, initiator_user_id
 ) VALUES (
     $1, $2, sqlc.narg('description'), $3, $4,
     $5, $6, sqlc.narg('issue_title_template'), sqlc.narg('project_id'),
-    $7, $8, sqlc.narg('delivery_chat_session_id')
+    $7, $8, sqlc.narg('delivery_chat_session_id'), sqlc.narg('initiator_user_id')
 ) RETURNING *;
 
 -- name: UpdateAutopilot :one
+-- Scheduled runs act for initiator_user_id, so it survives only while that same
+-- person writes what the run does. A change by anyone else, or by an agent whose
+-- requester is unknown, clears it. Status and delivery changes do not count.
 UPDATE autopilot SET
+    initiator_user_id = CASE
+        WHEN initiator_user_id = sqlc.narg('updated_by_user_id')::uuid THEN initiator_user_id
+        WHEN (title, description, assignee_type, assignee_id, execution_mode, issue_title_template, project_id)
+            IS NOT DISTINCT FROM (
+                COALESCE(sqlc.narg('title'), title), COALESCE(sqlc.narg('description'), description),
+                COALESCE(sqlc.narg('assignee_type'), assignee_type), COALESCE(sqlc.narg('assignee_id')::uuid, assignee_id),
+                COALESCE(sqlc.narg('execution_mode'), execution_mode), sqlc.narg('issue_title_template'), sqlc.narg('project_id')
+            ) THEN initiator_user_id
+    END,
     delivery_chat_session_id = sqlc.narg('delivery_chat_session_id'),
     title = COALESCE(sqlc.narg('title'), title),
     description = COALESCE(sqlc.narg('description'), description),
@@ -66,6 +78,13 @@ UPDATE autopilot SET
     updated_at = now()
 WHERE id = $1
 RETURNING *;
+
+-- name: ClearAutopilotInitiatorUnlessSame :exec
+-- Called when someone sets when the autopilot runs. Same rule as
+-- UpdateAutopilot: scheduled runs act for a person only while that person
+-- controls them.
+UPDATE autopilot SET initiator_user_id = NULL
+WHERE id = $1 AND initiator_user_id IS DISTINCT FROM sqlc.narg('updated_by_user_id')::uuid;
 
 -- name: DeleteAutopilot :exec
 DELETE FROM autopilot WHERE id = $1;
@@ -275,8 +294,8 @@ RETURNING t.*, a.workspace_id AS autopilot_workspace_id;
 -- =====================
 
 -- name: CreateAutopilotTask :one
-INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, autopilot_run_id, trigger_summary)
-VALUES ($1, $2, NULL, 'queued', $3, $4, sqlc.narg(trigger_summary))
+INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, autopilot_run_id, trigger_summary, initiator_user_id)
+VALUES ($1, $2, NULL, 'queued', $3, $4, sqlc.narg(trigger_summary), sqlc.narg(initiator_user_id))
 RETURNING *;
 
 -- =====================

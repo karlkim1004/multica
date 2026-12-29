@@ -145,6 +145,7 @@ type Autopilot struct {
 	AssigneeType          string             `json:"assignee_type"`
 	ProjectID             pgtype.UUID        `json:"project_id"`
 	DeliveryChatSessionID pgtype.UUID        `json:"delivery_chat_session_id"`
+	InitiatorUserID       pgtype.UUID        `json:"initiator_user_id"`
 }
 
 type AutopilotRun struct {

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/multica-ai/multica/server/internal/analytics"
@@ -30,6 +32,7 @@ var (
 	testToken       string
 	testUserID      string
 	testWorkspaceID string
+	testHub         *realtime.Hub
 )
 
 // jwtSecret is resolved at runtime via auth.JWTSecret() so it respects
@@ -68,6 +71,7 @@ func TestMain(m *testing.M) {
 	}
 
 	hub := realtime.NewHub()
+	testHub = hub
 	go hub.Run()
 
 	bus := events.New()
@@ -95,6 +99,49 @@ func TestMain(m *testing.M) {
 	testServer.Close()
 	pool.Close()
 	os.Exit(code)
+}
+
+func TestDeleteMemberClosesWorkspaceWebSocket(t *testing.T) {
+	ctx := context.Background()
+	var userID, memberID string
+	if err := testPool.QueryRow(ctx, `INSERT INTO "user" (name, email) VALUES ('ws revoke', $1) RETURNING id`, uuid.NewString()+"@blind.test").Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	defer testPool.Exec(ctx, `DELETE FROM "user" WHERE id = $1`, userID)
+	if err := testPool.QueryRow(ctx, `INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'member') RETURNING id`, testWorkspaceID, userID).Scan(&memberID); err != nil {
+		t.Fatal(err)
+	}
+	token, err := generateTestJWT(userID, "ws-revoke@blind.test", "ws revoke")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(testServer.URL, "http") + "/ws?workspace_id=" + testWorkspaceID
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+		"Cookie": {auth.AuthCookieName + "=" + token},
+	})
+	if err != nil {
+		t.Fatalf("websocket connect: %v", err)
+	}
+	defer conn.Close()
+	defer resp.Body.Close()
+
+	req, err := http.NewRequest(http.MethodDelete, testServer.URL+"/api/workspaces/"+testWorkspaceID+"/members/"+memberID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	deleteResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("delete member request: %v", err)
+	}
+	deleteResp.Body.Close()
+	if deleteResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete member status = %d, want 204", deleteResp.StatusCode)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := conn.ReadMessage(); err == nil {
+		t.Fatal("workspace websocket remained open after member removal")
+	}
 }
 
 func setupIntegrationTestFixture(ctx context.Context, pool *pgxpool.Pool) (string, string, error) {
@@ -152,6 +199,9 @@ func setupIntegrationTestFixture(ctx context.Context, pool *pgxpool.Pool) (strin
 }
 
 func cleanupIntegrationTestFixture(ctx context.Context, pool *pgxpool.Pool) error {
+	if _, err := pool.Exec(ctx, `DELETE FROM squad WHERE workspace_id = (SELECT id FROM workspace WHERE slug = $1)`, integrationTestWorkspaceSlug); err != nil {
+		return err
+	}
 	// The owner-binding delete guard requires its agent to be retired first.
 	var hasBindingTable bool
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.aido_owner_binding') IS NOT NULL`).Scan(&hasBindingTable); err != nil {
@@ -212,6 +262,505 @@ func authRequest(t *testing.T, method, path string, body any) *http.Response {
 		t.Fatalf("request failed: %v", err)
 	}
 	return resp
+}
+
+func TestTaskTokenCannotUseHumanAdministrationRoutes(t *testing.T) {
+	ctx := context.Background()
+	var initiatorID string
+	err := testPool.QueryRow(ctx, `
+		INSERT INTO "user" (name, email) VALUES ('Task token Task Initiator', 'task-token-task-initiator@multica.test')
+		RETURNING id
+	`).Scan(&initiatorID)
+	if err != nil {
+		t.Fatalf("create task initiator: %v", err)
+	}
+	t.Cleanup(func() { _, _ = testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id = $1`, initiatorID) })
+	if _, err := testPool.Exec(ctx, `INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'admin')`, testWorkspaceID, initiatorID); err != nil {
+		t.Fatalf("add task initiator member: %v", err)
+	}
+	var taskID, agentID string
+	err = testPool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, status, priority, initiator_user_id)
+		SELECT id, runtime_id, 'queued', 0, $2
+		FROM agent WHERE workspace_id = $1
+		ORDER BY created_at LIMIT 1
+		RETURNING id, agent_id
+	`, testWorkspaceID, initiatorID).Scan(&taskID, &agentID)
+	if err != nil {
+		t.Fatalf("create task fixture: %v", err)
+	}
+	var taskRuntimeID string
+	if err := testPool.QueryRow(ctx, `SELECT runtime_id FROM agent WHERE id=$1`, agentID).Scan(&taskRuntimeID); err != nil {
+		t.Fatalf("load task runtime: %v", err)
+	}
+	token, err := auth.GenerateAgentTaskToken()
+	if err != nil {
+		t.Fatalf("generate task token: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO task_token (token_hash, task_id, agent_id, workspace_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4, $5, now() + interval '1 hour')
+	`, auth.HashToken(token), taskID, agentID, testWorkspaceID, testUserID); err != nil {
+		t.Fatalf("create task token fixture: %v", err)
+	}
+	baseTaskToken := token
+	const privateAgentName = "Task token Private Fixture Agent"
+	var privateAgentID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent (workspace_id, name, description, runtime_mode, runtime_config, runtime_id, visibility, max_concurrent_tasks, owner_id)
+		SELECT $1, $2, '', 'cloud', '{}'::jsonb, runtime_id, 'private', 1, $3
+		FROM agent WHERE id = $4
+		RETURNING id
+	`, testWorkspaceID, privateAgentName, testUserID, agentID).Scan(&privateAgentID); err != nil {
+		t.Fatalf("create private agent fixture: %v", err)
+	}
+	taskRequest := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			bodyReader = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, testServer.URL+path, bodyReader)
+		if err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		return resp
+	}
+
+	// A task token may delegate to a private bot while retaining the original
+	// human initiator separately from the agent comment author.
+	var delegatedIssueID string
+	if err := testPool.QueryRow(ctx, `INSERT INTO issue(workspace_id,creator_type,creator_id,title) VALUES($1,'member',$2,'Task token bot delegation') RETURNING id`, testWorkspaceID, initiatorID).Scan(&delegatedIssueID); err != nil {
+		t.Fatalf("create delegation issue: %v", err)
+	}
+	t.Cleanup(func() { _, _ = testPool.Exec(context.Background(), `DELETE FROM issue WHERE id=$1`, delegatedIssueID) })
+	for _, path := range []string{
+		"/api/issues/" + delegatedIssueID,
+		"/api/issues/" + delegatedIssueID + "/comments",
+		"/api/issues/" + delegatedIssueID + "/metadata",
+		"/api/autopilots/",
+		"/api/agents",
+		"/api/squads",
+	} {
+		resp := taskRequest(http.MethodGet, path, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("task-token CLI read %s status=%d, want 200", path, resp.StatusCode)
+		}
+	}
+	attachmentProbe := taskRequest(http.MethodGet, "/api/attachments/"+uuid.NewString()+"/download", nil)
+	attachmentProbe.Body.Close()
+	if attachmentProbe.StatusCode != http.StatusNotFound {
+		t.Errorf("task-token attachment route status=%d, want 404 for absent fixture", attachmentProbe.StatusCode)
+	}
+	delegatedComment := taskRequest(http.MethodPost, "/api/issues/"+delegatedIssueID+"/comments", map[string]string{
+		"content": "[@" + privateAgentName + "](mention://agent/" + privateAgentID + ") please inspect",
+	})
+	delegatedCommentBody, _ := io.ReadAll(delegatedComment.Body)
+	delegatedComment.Body.Close()
+	if delegatedComment.StatusCode != http.StatusCreated {
+		t.Fatalf("bot mention of private agent status=%d body=%s, want 201", delegatedComment.StatusCode, delegatedCommentBody)
+	}
+	var authorType, authorID string
+	if err := testPool.QueryRow(ctx, `SELECT author_type,author_id FROM comment WHERE issue_id=$1 ORDER BY created_at DESC LIMIT 1`, delegatedIssueID).Scan(&authorType, &authorID); err != nil {
+		t.Fatalf("read delegated comment author: %v", err)
+	}
+	if authorType != "agent" || authorID != agentID {
+		t.Fatalf("task-token comment impersonated a human: author_type=%s author_id=%s", authorType, authorID)
+	}
+	var delegatedTasks int
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2`, delegatedIssueID, privateAgentID).Scan(&delegatedTasks); err != nil {
+		t.Fatalf("count delegated tasks: %v", err)
+	}
+	if delegatedTasks != 1 {
+		t.Fatalf("private bot mention queued %d tasks, want 1", delegatedTasks)
+	}
+	var delegatedInitiator pgtype.UUID
+	if err := testPool.QueryRow(ctx, `SELECT initiator_user_id FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2`, delegatedIssueID, privateAgentID).Scan(&delegatedInitiator); err != nil {
+		t.Fatalf("read delegated task initiator: %v", err)
+	}
+	if !delegatedInitiator.Valid || delegatedInitiator.String() != initiatorID {
+		t.Fatalf("delegated task initiator=%s valid=%v, want original requester %s", delegatedInitiator.String(), delegatedInitiator.Valid, initiatorID)
+	}
+
+	// Assignment and creation initiated by a task token must carry the stored
+	// human requester, rather than substituting the issue creator or token owner.
+	var assignmentIssueID string
+	var assignmentIssueNumber int32
+	if err := testPool.QueryRow(ctx, `UPDATE workspace SET issue_counter=GREATEST(issue_counter,(SELECT COALESCE(MAX(number),0)+1 FROM issue WHERE workspace_id=$1)) WHERE id=$1 RETURNING issue_counter`, testWorkspaceID).Scan(&assignmentIssueNumber); err != nil {
+		t.Fatalf("increment assignment issue number: %v", err)
+	}
+	if err := testPool.QueryRow(ctx, `INSERT INTO issue(workspace_id,creator_type,creator_id,title,number) VALUES($1,'member',$2,'Task token delegated assignment',$3) RETURNING id`, testWorkspaceID, testUserID, assignmentIssueNumber).Scan(&assignmentIssueID); err != nil {
+		t.Fatalf("create assignment issue: %v", err)
+	}
+	t.Cleanup(func() { _, _ = testPool.Exec(context.Background(), `DELETE FROM issue WHERE id=$1`, assignmentIssueID) })
+	assignmentResp := taskRequest(http.MethodPut, "/api/issues/"+assignmentIssueID, map[string]any{
+		"assignee_type": "agent", "assignee_id": privateAgentID, "status": "todo",
+	})
+	assignmentResp.Body.Close()
+	if assignmentResp.StatusCode != http.StatusOK {
+		t.Fatalf("task-token assignment status=%d, want 200", assignmentResp.StatusCode)
+	}
+	var assignedInitiator pgtype.UUID
+	if err := testPool.QueryRow(ctx, `SELECT initiator_user_id FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 ORDER BY created_at DESC LIMIT 1`, assignmentIssueID, privateAgentID).Scan(&assignedInitiator); err != nil {
+		t.Fatalf("read assignment initiator: %v", err)
+	}
+	if !assignedInitiator.Valid || assignedInitiator.String() != initiatorID {
+		t.Fatalf("assignment initiator=%s valid=%v, want original requester %s", assignedInitiator.String(), assignedInitiator.Valid, initiatorID)
+	}
+
+	createdIssueResp := taskRequest(http.MethodPost, "/api/issues?workspace_id="+testWorkspaceID, map[string]any{
+		"title": "Task token delegated create", "status": "todo", "priority": "medium",
+		"assignee_type": "agent", "assignee_id": privateAgentID,
+	})
+	createdIssueBody, _ := io.ReadAll(createdIssueResp.Body)
+	createdIssueResp.Body.Close()
+	if createdIssueResp.StatusCode != http.StatusCreated {
+		t.Fatalf("task-token issue create status=%d body=%s, want 201", createdIssueResp.StatusCode, createdIssueBody)
+	}
+	var createdIssue struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(createdIssueBody, &createdIssue); err != nil || createdIssue.ID == "" {
+		t.Fatalf("decode delegated issue response: id=%q err=%v", createdIssue.ID, err)
+	}
+	t.Cleanup(func() { _, _ = testPool.Exec(context.Background(), `DELETE FROM issue WHERE id=$1`, createdIssue.ID) })
+	var createdInitiator pgtype.UUID
+	if err := testPool.QueryRow(ctx, `SELECT initiator_user_id FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 ORDER BY created_at DESC LIMIT 1`, createdIssue.ID, privateAgentID).Scan(&createdInitiator); err != nil {
+		t.Fatalf("read create initiator: %v", err)
+	}
+	if !createdInitiator.Valid || createdInitiator.String() != initiatorID {
+		t.Fatalf("create initiator=%s valid=%v, want original requester %s", createdInitiator.String(), createdInitiator.Valid, initiatorID)
+	}
+
+	// Unknown requester must not disable bot-to-bot delegation. The delegated
+	// task's requester remains NULL instead of inheriting the issue creator.
+	var noRequesterTaskID string
+	if err := testPool.QueryRow(ctx, `INSERT INTO agent_task_queue(agent_id,runtime_id,status,priority) VALUES($1,$2,'queued',0) RETURNING id`, agentID, taskRuntimeID).Scan(&noRequesterTaskID); err != nil {
+		t.Fatalf("create no-requester task: %v", err)
+	}
+	noRequesterToken, err := auth.GenerateAgentTaskToken()
+	if err != nil {
+		t.Fatalf("generate no-requester token: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO task_token(token_hash,task_id,agent_id,workspace_id,user_id,expires_at) VALUES($1,$2,$3,$4,$5,now()+interval '1 hour')`, auth.HashToken(noRequesterToken), noRequesterTaskID, agentID, testWorkspaceID, testUserID); err != nil {
+		t.Fatalf("create no-requester token: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM task_token WHERE task_id=$1`, noRequesterTaskID)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id=$1`, noRequesterTaskID)
+	})
+	token = noRequesterToken
+	noRequesterCreate := taskRequest(http.MethodPost, "/api/issues?workspace_id="+testWorkspaceID, map[string]any{
+		"title": "Task token no-requester delegation", "status": "todo", "priority": "medium",
+		"assignee_type": "agent", "assignee_id": privateAgentID,
+	})
+	noRequesterBody, _ := io.ReadAll(noRequesterCreate.Body)
+	noRequesterCreate.Body.Close()
+	if noRequesterCreate.StatusCode != http.StatusCreated {
+		t.Fatalf("no-requester bot delegation status=%d body=%s, want 201", noRequesterCreate.StatusCode, noRequesterBody)
+	}
+	var noRequesterIssue struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(noRequesterBody, &noRequesterIssue); err != nil || noRequesterIssue.ID == "" {
+		t.Fatalf("decode no-requester issue response: id=%q err=%v", noRequesterIssue.ID, err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM issue WHERE id=$1`, noRequesterIssue.ID)
+	})
+	var noRequesterInitiator pgtype.UUID
+	if err := testPool.QueryRow(ctx, `SELECT initiator_user_id FROM agent_task_queue WHERE issue_id=$1 AND agent_id=$2 ORDER BY created_at DESC LIMIT 1`, noRequesterIssue.ID, privateAgentID).Scan(&noRequesterInitiator); err != nil {
+		t.Fatalf("read no-requester initiator: %v", err)
+	}
+	if noRequesterInitiator.Valid {
+		t.Fatalf("no-requester delegation inherited initiator %s", noRequesterInitiator.String())
+	}
+
+	wsPath := "/api/workspaces/" + testWorkspaceID
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPatch, wsPath + "/members/" + testUserID, map[string]string{"role": "admin"}},
+		{http.MethodPost, wsPath + "/members", map[string]string{"email": "not-sent@example.test", "role": "member"}},
+		{http.MethodPost, wsPath + "/join-codes", map[string]string{"role": "owner"}},
+		{http.MethodGet, "/api/tokens/", nil},
+		{http.MethodPost, "/api/tokens/", map[string]string{"name": "blocked-test"}},
+		{http.MethodDelete, "/api/tokens/" + uuid.NewString(), nil},
+	} {
+		resp := taskRequest(tc.method, tc.path, tc.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("task token %s %s status = %d, want 403", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// Human-only APIs and runtime-local-skill polling must reject a task
+	// capability even when the supplied workspace/runtime IDs are valid.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPatch, "/api/me", map[string]string{"name": "spoofed"}},
+		{http.MethodPost, "/api/workspaces", map[string]string{"name": "blocked"}},
+		{http.MethodPatch, "/api/runtimes/" + taskRuntimeID + "/", map[string]string{"visibility": "public"}},
+		{http.MethodPost, "/api/runtimes/" + taskRuntimeID + "/update", map[string]string{}},
+		{http.MethodPost, "/api/runtimes/" + taskRuntimeID + "/local-skills", map[string]string{}},
+		{http.MethodGet, "/api/runtimes/" + taskRuntimeID + "/local-skills/fake-request", nil},
+		{http.MethodPost, "/api/runtimes/" + taskRuntimeID + "/local-skills/import", map[string]string{}},
+		{http.MethodGet, "/api/runtimes/" + taskRuntimeID + "/local-skills/import/fake-request", nil},
+	} {
+		resp := taskRequest(tc.method, tc.path, tc.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("task token %s %s status = %d, want 403", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	token = baseTaskToken
+	privateDetail := taskRequest(http.MethodGet, "/api/agents/"+privateAgentID, nil)
+	privateDetailBody, _ := io.ReadAll(privateDetail.Body)
+	privateDetail.Body.Close()
+	if privateDetail.StatusCode != http.StatusOK {
+		t.Errorf("task token with two allowed principals could not read private agent: status=%d body=%s", privateDetail.StatusCode, privateDetailBody)
+	}
+	privateUpdate := taskRequest(http.MethodPut, "/api/agents/"+privateAgentID, map[string]string{"description": "should be denied"})
+	privateUpdateBody, _ := io.ReadAll(privateUpdate.Body)
+	privateUpdate.Body.Close()
+	if privateUpdate.StatusCode != http.StatusOK {
+		t.Errorf("task token with two allowed principals could not update private agent: status=%d body=%s", privateUpdate.StatusCode, privateUpdateBody)
+	}
+	var privateOwnerTaskID string
+	if err := testPool.QueryRow(ctx, `INSERT INTO agent_task_queue(agent_id,runtime_id,status,priority,initiator_user_id) VALUES($1,$2,'queued',0,$3) RETURNING id`, agentID, taskRuntimeID, testUserID).Scan(&privateOwnerTaskID); err != nil {
+		t.Fatalf("create owner-requested task: %v", err)
+	}
+	privateOwnerTaskToken, err := auth.GenerateAgentTaskToken()
+	if err != nil {
+		t.Fatalf("generate owner-requested task token: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO task_token(token_hash,task_id,agent_id,workspace_id,user_id,expires_at) VALUES($1,$2,$3,$4,$5,now()+interval '1 hour')`, auth.HashToken(privateOwnerTaskToken), privateOwnerTaskID, agentID, testWorkspaceID, testUserID); err != nil {
+		t.Fatalf("create owner-requested task token: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM task_token WHERE task_id=$1`, privateOwnerTaskID)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id=$1`, privateOwnerTaskID)
+	})
+	token = privateOwnerTaskToken
+	allowedPrivateRead := taskRequest(http.MethodGet, "/api/agents/"+privateAgentID, nil)
+	allowedPrivateRead.Body.Close()
+	if allowedPrivateRead.StatusCode != http.StatusOK {
+		t.Errorf("task token with two allowed principals could not read private agent: status=%d", allowedPrivateRead.StatusCode)
+	}
+	allowedPrivateUpdate := taskRequest(http.MethodPut, "/api/agents/"+privateAgentID, map[string]string{"description": "both private principals permitted"})
+	allowedPrivateUpdate.Body.Close()
+	if allowedPrivateUpdate.StatusCode != http.StatusOK {
+		t.Errorf("task token with two allowed principals could not update private agent: status=%d", allowedPrivateUpdate.StatusCode)
+	}
+	token = baseTaskToken
+	privateEnv := taskRequest(http.MethodGet, "/api/agents/"+privateAgentID+"/env", nil)
+	privateEnv.Body.Close()
+	if privateEnv.StatusCode != http.StatusForbidden {
+		t.Errorf("task token read of private agent environment status=%d, want 403", privateEnv.StatusCode)
+	}
+	var linkedChatID, requesterChatID, unrelatedChatID string
+	if err := testPool.QueryRow(ctx, `INSERT INTO chat_session(workspace_id,agent_id,creator_id,title) VALUES($1,$2,$3,'linked requester chat') RETURNING id`, testWorkspaceID, agentID, initiatorID).Scan(&linkedChatID); err != nil {
+		t.Fatalf("create linked chat: %v", err)
+	}
+	if err := testPool.QueryRow(ctx, `INSERT INTO chat_session(workspace_id,agent_id,creator_id,title) VALUES($1,$2,$3,'unlinked requester chat') RETURNING id`, testWorkspaceID, agentID, initiatorID).Scan(&requesterChatID); err != nil {
+		t.Fatalf("create unlinked requester chat: %v", err)
+	}
+	if err := testPool.QueryRow(ctx, `INSERT INTO chat_session(workspace_id,agent_id,creator_id,title) VALUES($1,$2,$3,'owner personal chat') RETURNING id`, testWorkspaceID, agentID, testUserID).Scan(&unrelatedChatID); err != nil {
+		t.Fatalf("create unrelated chat: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM chat_session WHERE id IN ($1,$2,$3)`, linkedChatID, requesterChatID, unrelatedChatID)
+	})
+	if _, err := testPool.Exec(ctx, `UPDATE agent_task_queue SET chat_session_id=$2 WHERE id=$1`, taskID, linkedChatID); err != nil {
+		t.Fatalf("link task chat: %v", err)
+	}
+	linkedChatResp := taskRequest(http.MethodGet, "/api/chat/sessions/"+linkedChatID, nil)
+	linkedChatResp.Body.Close()
+	if linkedChatResp.StatusCode != http.StatusOK {
+		t.Errorf("task token could not read its linked chat: status=%d", linkedChatResp.StatusCode)
+	}
+	requesterChatResp := taskRequest(http.MethodGet, "/api/chat/sessions/"+requesterChatID, nil)
+	requesterChatResp.Body.Close()
+	if requesterChatResp.StatusCode != http.StatusOK {
+		t.Errorf("task token could not read unlinked chat owned by requester: status=%d", requesterChatResp.StatusCode)
+	}
+	unrelatedChatResp := taskRequest(http.MethodGet, "/api/chat/sessions/"+unrelatedChatID, nil)
+	unrelatedChatResp.Body.Close()
+	if unrelatedChatResp.StatusCode != http.StatusForbidden {
+		t.Errorf("task token read of unrelated personal chat status=%d, want 403", unrelatedChatResp.StatusCode)
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/api/chat/sessions", map[string]string{"agent_id": agentID, "title": "task personal session"}},
+		{http.MethodPatch, "/api/chat/sessions/" + uuid.NewString(), map[string]string{"title": "task rename"}},
+		{http.MethodDelete, "/api/chat/sessions/" + uuid.NewString(), nil},
+	} {
+		resp := taskRequest(tc.method, tc.path, tc.body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("task token %s %s status = %d, want 403", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+	chatListResp := taskRequest(http.MethodGet, "/api/chat/sessions", nil)
+	chatListBody, _ := io.ReadAll(chatListResp.Body)
+	chatListResp.Body.Close()
+	if chatListResp.StatusCode != http.StatusOK || !strings.Contains(string(chatListBody), linkedChatID) || !strings.Contains(string(chatListBody), requesterChatID) || strings.Contains(string(chatListBody), unrelatedChatID) {
+		t.Errorf("task token chat list is not limited to linked session: status=%d body=%s", chatListResp.StatusCode, chatListBody)
+	}
+
+	// A task without a requester can resolve a private delegation target by
+	// ID and name only; it must not receive that agent's settings.
+	token = noRequesterToken
+	// Agent-facing reads used by the CLI remain available with the task token.
+	for _, path := range []string{"/api/agents", "/api/squads"} {
+		resp := taskRequest(http.MethodGet, path, nil)
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("task token GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		if path == "/api/agents" {
+			if !strings.Contains(string(body), "Integration Test Agent") {
+				t.Errorf("task token lost workspace-visible agent from list")
+			}
+			var rows []map[string]json.RawMessage
+			if err := json.Unmarshal(body, &rows); err != nil {
+				t.Errorf("decode task-token agent list: %v", err)
+			} else {
+				for _, row := range rows {
+					var listedID string
+					_ = json.Unmarshal(row["id"], &listedID)
+					if listedID == privateAgentID && (len(row) != 2 || row["name"] == nil) {
+						t.Errorf("private delegation lookup exposed fields beyond ID/name: %v", row)
+					}
+				}
+			}
+		}
+	}
+	token = baseTaskToken
+
+	// Reverse principal direction: a member-owned runtime must not gain the
+	// workspace owner's private-agent visibility just because the owner
+	// initiated its task. The effective task principal is the less privileged
+	// of the requester and runtime credential owner.
+	var memberRuntimeID, memberAgentID, memberTaskID string
+	var runtimeOwnerID string
+	if err := testPool.QueryRow(ctx, `INSERT INTO "user" (name,email) VALUES ('Task token Runtime Owner','task-token-runtime-owner-'||gen_random_uuid()||'@example.test') RETURNING id`).Scan(&runtimeOwnerID); err != nil {
+		t.Fatalf("create runtime owner: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO member (workspace_id,user_id,role) VALUES ($1,$2,'member')`, testWorkspaceID, runtimeOwnerID); err != nil {
+		t.Fatalf("add runtime owner member: %v", err)
+	}
+	memberDaemonID := uuid.NewString()
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent_runtime (workspace_id, daemon_id, name, runtime_mode, provider, status, owner_id, last_seen_at)
+		VALUES ($1, $2, 'Task token member runtime', 'local', 'opencode', 'offline', $3, now()) RETURNING id
+	`, testWorkspaceID, memberDaemonID, runtimeOwnerID).Scan(&memberRuntimeID); err != nil {
+		t.Fatalf("create member runtime: %v", err)
+	}
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent (workspace_id, name, runtime_mode, runtime_config, runtime_id, visibility, max_concurrent_tasks, owner_id)
+		VALUES ($1, 'Task token member bot', 'local', '{}'::jsonb, $2, 'private', 1, $3) RETURNING id
+	`, testWorkspaceID, memberRuntimeID, runtimeOwnerID).Scan(&memberAgentID); err != nil {
+		t.Fatalf("create member agent: %v", err)
+	}
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, status, priority, initiator_user_id)
+		VALUES ($1, $2, 'queued', 0, $3) RETURNING id
+	`, memberAgentID, memberRuntimeID, testUserID).Scan(&memberTaskID); err != nil {
+		t.Fatalf("create cross-principal task: %v", err)
+	}
+	memberTaskToken, err := auth.GenerateAgentTaskToken()
+	if err != nil {
+		t.Fatalf("generate member task token: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO task_token (token_hash, task_id, agent_id, workspace_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4, $5, now() + interval '1 hour')
+	`, auth.HashToken(memberTaskToken), memberTaskID, memberAgentID, testWorkspaceID, runtimeOwnerID); err != nil {
+		t.Fatalf("create member task token: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM task_token WHERE task_id = $1`, memberTaskID)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, memberTaskID)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM agent WHERE id = $1`, memberAgentID)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM agent_runtime WHERE id = $1`, memberRuntimeID)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id=$1`, runtimeOwnerID)
+	})
+	token = memberTaskToken
+	reverseResp := taskRequest(http.MethodGet, "/api/agents", nil)
+	reverseBody, _ := io.ReadAll(reverseResp.Body)
+	reverseResp.Body.Close()
+	var reverseRows []map[string]json.RawMessage
+	if err := json.Unmarshal(reverseBody, &reverseRows); err != nil {
+		t.Errorf("decode reverse task-token agent list: %v", err)
+	}
+	for _, row := range reverseRows {
+		var listedID string
+		_ = json.Unmarshal(row["id"], &listedID)
+		if listedID == privateAgentID && (len(row) != 2 || row["name"] == nil) {
+			t.Errorf("member task exposed private-agent settings: %v", row)
+		}
+	}
+	if reverseResp.StatusCode != http.StatusOK {
+		t.Errorf("member task agent list status=%d, want 200", reverseResp.StatusCode)
+	}
+
+	// Task credentials never mutate membership or roles, even when an owner
+	// started the task.
+	var squadID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO squad (workspace_id, name, description, leader_id, creator_id)
+		VALUES ($1, 'Task token CLI Fixture', '', $2, $3) RETURNING id
+	`, testWorkspaceID, agentID, testUserID).Scan(&squadID); err != nil {
+		t.Fatalf("create squad fixture: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO squad_member (squad_id, member_type, member_id, role) VALUES ($1, 'agent', $2, 'member')`, squadID, agentID); err != nil {
+		t.Fatalf("create squad member fixture: %v", err)
+	}
+	var ownerTaskID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, status, priority, initiator_user_id)
+		SELECT id, runtime_id, 'queued', 0, $2 FROM agent WHERE id = $1 RETURNING id
+	`, agentID, testUserID).Scan(&ownerTaskID); err != nil {
+		t.Fatalf("create owner task fixture: %v", err)
+	}
+	ownerTaskToken, err := auth.GenerateAgentTaskToken()
+	if err != nil {
+		t.Fatalf("generate owner task token: %v", err)
+	}
+	if _, err := testPool.Exec(ctx, `
+		INSERT INTO task_token (token_hash, task_id, agent_id, workspace_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4, $5, now() + interval '1 hour')
+	`, auth.HashToken(ownerTaskToken), ownerTaskID, agentID, testWorkspaceID, testUserID); err != nil {
+		t.Fatalf("create owner task token fixture: %v", err)
+	}
+	token = ownerTaskToken
+	roleResp := taskRequest(http.MethodPatch, "/api/squads/"+squadID+"/members/role", map[string]string{
+		"member_type": "agent", "member_id": agentID, "role": "leader",
+	})
+	roleResp.Body.Close()
+	if roleResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("task-token squad role update status = %d, want 403", roleResp.StatusCode)
+	}
 }
 
 func readJSON(t *testing.T, resp *http.Response, v any) {

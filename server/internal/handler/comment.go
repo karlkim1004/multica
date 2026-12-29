@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/logger"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -1233,7 +1234,13 @@ func (h *Handler) enqueueCommentAgentTriggers(ctx context.Context, issue db.Issu
 		return util.CommentCanWakeAgent(status, actorType, comment.Content)
 	}
 	for _, trigger := range triggers {
-		if err := h.TaskService.EnqueueTaskForComment(ctx, issue, trigger.Agent.ID, comment.ID, trigger.Squad != nil, canWake); err != nil {
+		// Agents pass their own requester on, even when it is unknown. Without
+		// a task token the enqueue path uses the comment's human author.
+		var initiator []pgtype.UUID
+		if scope, ok := middleware.TaskTokenScopeFromContext(ctx); ok {
+			initiator = append(initiator, taskTokenInitiator(scope))
+		}
+		if err := h.TaskService.EnqueueTaskForComment(ctx, issue, trigger.Agent.ID, comment.ID, trigger.Squad != nil, canWake, initiator...); err != nil {
 			slog.Warn("enqueue comment-triggered task failed",
 				"issue_id", uuidToString(issue.ID),
 				"agent_id", uuidToString(trigger.Agent.ID),
@@ -1305,7 +1312,7 @@ func (h *Handler) computeAssignedSquadLeaderCommentTrigger(ctx context.Context, 
 	if err != nil || !agent.RuntimeID.Valid || agent.ArchivedAt.Valid {
 		return commentAgentTrigger{}, false
 	}
-	if !h.canAccessPrivateAgent(ctx, agent, authorType, authorID, uuidToString(issue.WorkspaceID)) {
+	if !h.canInvokePrivateAgent(ctx, agent, authorType, authorID, uuidToString(issue.WorkspaceID)) {
 		return commentAgentTrigger{}, false
 	}
 	hasPending, err := h.hasPendingTaskForIssueAndAgent(ctx, issue.ID, squad.LeaderID, opts)
@@ -1510,7 +1517,7 @@ func (h *Handler) computeMentionedAgentCommentTriggers(ctx context.Context, issu
 				continue
 			}
 			// Private-agent gate: prevent triggering a private leader via squad mention.
-			if !h.canAccessPrivateAgent(ctx, agent, authorType, authorID, wsID) {
+			if !h.canInvokePrivateAgent(ctx, agent, authorType, authorID, wsID) {
 				continue
 			}
 			// Dedup: skip if leader already has a pending task for this issue.
@@ -1540,7 +1547,7 @@ func (h *Handler) computeMentionedAgentCommentTriggers(ctx context.Context, issu
 		}
 		// Private-agent gate (member→private requires allowed_principals;
 		// agent→agent always passes).
-		if !h.canAccessPrivateAgent(ctx, agent, authorType, authorID, wsID) {
+		if !h.canInvokePrivateAgent(ctx, agent, authorType, authorID, wsID) {
 			continue
 		}
 		// Dedup: skip if this agent already has a pending task for this issue.
@@ -1728,7 +1735,13 @@ func (h *Handler) DeleteComment(w http.ResponseWriter, r *http.Request) {
 	actorType, actorID := h.resolveActor(r, userID, workspaceID)
 	isAuthor := comment.AuthorType == actorType && uuidToString(comment.AuthorID) == actorID
 	isAdmin := roleAllowed(member.Role, "owner", "admin")
-	if !isAuthor && !isAdmin {
+	allowed := isAuthor || isAdmin
+	if scope, taskToken := middleware.TaskTokenScopeFromContext(r.Context()); taskToken {
+		owner := resourceOwner{CreatorType: comment.AuthorType, CreatorID: uuidToString(comment.AuthorID)}
+		strict := isAuthor || h.taskTokenPrincipalsCanMutate(r.Context(), workspaceID, scope, ResourceIssue, owner)
+		allowed = taskTokenDecision(r.Context(), strict, allowed, "comment.delete")
+	}
+	if !allowed {
 		writeError(w, http.StatusForbidden, "only comment author or admin can delete")
 		return
 	}

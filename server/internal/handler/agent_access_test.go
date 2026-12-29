@@ -12,6 +12,91 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
+func TestTaskTokenPrivateAgentReadsRequirePrincipalIntersection(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	targetID, targetOwnerID, otherMemberID := privateAgentTestFixture(t)
+	var adminID, secondAdminID string
+	if err := testPool.QueryRow(context.Background(), `INSERT INTO "user" (name,email) VALUES ('Task token role admin','task-token-role-admin-'||gen_random_uuid()||'@example.test') RETURNING id`).Scan(&adminID); err != nil {
+		t.Fatalf("create admin fixture: %v", err)
+	}
+	if err := testPool.QueryRow(context.Background(), `INSERT INTO "user" (name,email) VALUES ('Task token second role admin','task-token-second-admin-'||gen_random_uuid()||'@example.test') RETURNING id`).Scan(&secondAdminID); err != nil {
+		t.Fatalf("create second admin fixture: %v", err)
+	}
+	if _, err := testPool.Exec(context.Background(), `INSERT INTO member (workspace_id,user_id,role) VALUES ($1,$2,'admin')`, testWorkspaceID, adminID); err != nil {
+		t.Fatalf("add admin fixture: %v", err)
+	}
+	if _, err := testPool.Exec(context.Background(), `INSERT INTO member (workspace_id,user_id,role) VALUES ($1,$2,'admin')`, testWorkspaceID, secondAdminID); err != nil {
+		t.Fatalf("add second admin fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id IN ($1,$2)`, adminID, secondAdminID)
+	})
+
+	privateAgent, err := testHandler.Queries.GetAgent(context.Background(), util.MustParseUUID(targetID))
+	if err != nil {
+		t.Fatalf("load private agent: %v", err)
+	}
+	tests := []struct {
+		name       string
+		credential string
+		initiator  string
+		wantRead   bool
+	}{
+		{"member-member owner to nonowner", targetOwnerID, otherMemberID, false},
+		{"member-member nonowner to owner", otherMemberID, targetOwnerID, false},
+		{"owner-admin", testUserID, adminID, true},
+		{"admin-admin", adminID, secondAdminID, true},
+		{"owner-member", testUserID, otherMemberID, false},
+		{"member-owner", otherMemberID, testUserID, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := middleware.WithTaskTokenScope(context.Background(), middleware.TaskTokenScope{
+				TaskID: "10000000-0000-0000-0000-000000000001", AgentID: "10000000-0000-0000-0000-000000000002",
+				WorkspaceID: testWorkspaceID, CredentialUserID: tc.credential, InitiatorUserID: tc.initiator,
+			})
+			got := testHandler.canAccessPrivateAgent(ctx, privateAgent, "agent", "10000000-0000-0000-0000-000000000002", testWorkspaceID)
+			if got != tc.wantRead {
+				t.Fatalf("private read allowed=%v, want %v", got, tc.wantRead)
+			}
+			if got := testHandler.taskTokenCanManageAgent(ctx, privateAgent); got != tc.wantRead {
+				t.Fatalf("task-token manage allowed=%v, want principal intersection %v", got, tc.wantRead)
+			}
+			if !testHandler.canInvokePrivateAgent(ctx, privateAgent, "agent", "10000000-0000-0000-0000-000000000002", testWorkspaceID) {
+				t.Fatal("agent-to-agent invocation was denied")
+			}
+		})
+	}
+
+	noInitiator := middleware.WithTaskTokenScope(context.Background(), middleware.TaskTokenScope{
+		TaskID: "10000000-0000-0000-0000-000000000003", AgentID: targetID,
+		WorkspaceID: testWorkspaceID, CredentialUserID: targetOwnerID,
+	})
+	if !testHandler.canAccessPrivateAgent(noInitiator, privateAgent, "agent", targetID, testWorkspaceID) {
+		t.Fatal("bot-started task lost access to its own private agent")
+	}
+	noInitiator = middleware.WithTaskTokenScope(context.Background(), middleware.TaskTokenScope{
+		TaskID: "10000000-0000-0000-0000-000000000004", AgentID: "10000000-0000-0000-0000-000000000005",
+		WorkspaceID: testWorkspaceID, CredentialUserID: targetOwnerID,
+	})
+	if testHandler.canAccessPrivateAgent(noInitiator, privateAgent, "agent", "10000000-0000-0000-0000-000000000005", testWorkspaceID) {
+		t.Fatal("bot-started task without a human initiator gained another private agent")
+	}
+	if testHandler.taskTokenCanManageAgent(noInitiator, privateAgent) {
+		t.Fatal("bot-started task without a human initiator managed another agent")
+	}
+
+	t.Setenv("MULTICA_TASK_TOKEN_AUDIT_ONLY", "true")
+	if !testHandler.canAccessPrivateAgent(noInitiator, privateAgent, "agent", "10000000-0000-0000-0000-000000000005", testWorkspaceID) {
+		t.Fatal("audit-only mode changed the prior private-agent response")
+	}
+	if !testHandler.taskTokenCanManageAgent(noInitiator, privateAgent) {
+		t.Fatal("audit-only mode enforced a would-deny agent write")
+	}
+}
+
 // TestMemberAllowedForPrivateAgent_Pure exercises the pure predicate that
 // drives the private-agent gate. The gate must allow:
 //   - workspace owner / admin (regardless of agent ownership)
@@ -619,11 +704,11 @@ func TestShouldEnqueueOnComment_PrivateAgentGate(t *testing.T) {
 			reason:    "workspace owners/admins are in the allowed_principals set",
 		},
 		{
-			name:      "agent-to-agent — allowed",
+			name:      "agent-to-agent delegation remains allowed",
 			actorType: "agent",
 			actorID:   agentID,
 			want:      true,
-			reason:    "A2A traffic bypasses the visibility gate by design",
+			reason:    "agent delegation is allowed; private config and history remain separately gated",
 		},
 	}
 

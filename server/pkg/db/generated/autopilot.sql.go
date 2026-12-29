@@ -151,16 +151,34 @@ func (q *Queries) ClaimDueScheduleTriggers(ctx context.Context) ([]ClaimDueSched
 	return items, nil
 }
 
+const clearAutopilotInitiatorUnlessSame = `-- name: ClearAutopilotInitiatorUnlessSame :exec
+UPDATE autopilot SET initiator_user_id = NULL
+WHERE id = $1 AND initiator_user_id IS DISTINCT FROM $2::uuid
+`
+
+type ClearAutopilotInitiatorUnlessSameParams struct {
+	ID              pgtype.UUID `json:"id"`
+	UpdatedByUserID pgtype.UUID `json:"updated_by_user_id"`
+}
+
+// Called when someone sets when the autopilot runs. Same rule as
+// UpdateAutopilot: scheduled runs act for a person only while that person
+// controls them.
+func (q *Queries) ClearAutopilotInitiatorUnlessSame(ctx context.Context, arg ClearAutopilotInitiatorUnlessSameParams) error {
+	_, err := q.db.Exec(ctx, clearAutopilotInitiatorUnlessSame, arg.ID, arg.UpdatedByUserID)
+	return err
+}
+
 const createAutopilot = `-- name: CreateAutopilot :one
 INSERT INTO autopilot (
     workspace_id, title, description, assignee_type, assignee_id,
     status, execution_mode, issue_title_template, project_id,
-    created_by_type, created_by_id, delivery_chat_session_id
+    created_by_type, created_by_id, delivery_chat_session_id, initiator_user_id
 ) VALUES (
     $1, $2, $9, $3, $4,
     $5, $6, $10, $11,
-    $7, $8, $12
-) RETURNING id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id
+    $7, $8, $12, $13
+) RETURNING id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id, initiator_user_id
 `
 
 type CreateAutopilotParams struct {
@@ -176,6 +194,7 @@ type CreateAutopilotParams struct {
 	IssueTitleTemplate    pgtype.Text `json:"issue_title_template"`
 	ProjectID             pgtype.UUID `json:"project_id"`
 	DeliveryChatSessionID pgtype.UUID `json:"delivery_chat_session_id"`
+	InitiatorUserID       pgtype.UUID `json:"initiator_user_id"`
 }
 
 func (q *Queries) CreateAutopilot(ctx context.Context, arg CreateAutopilotParams) (Autopilot, error) {
@@ -192,6 +211,7 @@ func (q *Queries) CreateAutopilot(ctx context.Context, arg CreateAutopilotParams
 		arg.IssueTitleTemplate,
 		arg.ProjectID,
 		arg.DeliveryChatSessionID,
+		arg.InitiatorUserID,
 	)
 	var i Autopilot
 	err := row.Scan(
@@ -211,6 +231,7 @@ func (q *Queries) CreateAutopilot(ctx context.Context, arg CreateAutopilotParams
 		&i.AssigneeType,
 		&i.ProjectID,
 		&i.DeliveryChatSessionID,
+		&i.InitiatorUserID,
 	)
 	return i, err
 }
@@ -273,17 +294,18 @@ func (q *Queries) CreateAutopilotRun(ctx context.Context, arg CreateAutopilotRun
 
 const createAutopilotTask = `-- name: CreateAutopilotTask :one
 
-INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, autopilot_run_id, trigger_summary)
-VALUES ($1, $2, NULL, 'queued', $3, $4, $5)
+INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, autopilot_run_id, trigger_summary, initiator_user_id)
+VALUES ($1, $2, NULL, 'queued', $3, $4, $5, $6)
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, running_lease_expires_at, execution_policy
 `
 
 type CreateAutopilotTaskParams struct {
-	AgentID        pgtype.UUID `json:"agent_id"`
-	RuntimeID      pgtype.UUID `json:"runtime_id"`
-	Priority       int32       `json:"priority"`
-	AutopilotRunID pgtype.UUID `json:"autopilot_run_id"`
-	TriggerSummary pgtype.Text `json:"trigger_summary"`
+	AgentID         pgtype.UUID `json:"agent_id"`
+	RuntimeID       pgtype.UUID `json:"runtime_id"`
+	Priority        int32       `json:"priority"`
+	AutopilotRunID  pgtype.UUID `json:"autopilot_run_id"`
+	TriggerSummary  pgtype.Text `json:"trigger_summary"`
+	InitiatorUserID pgtype.UUID `json:"initiator_user_id"`
 }
 
 // =====================
@@ -296,6 +318,7 @@ func (q *Queries) CreateAutopilotTask(ctx context.Context, arg CreateAutopilotTa
 		arg.Priority,
 		arg.AutopilotRunID,
 		arg.TriggerSummary,
+		arg.InitiatorUserID,
 	)
 	var i AgentTaskQueue
 	err := row.Scan(
@@ -482,7 +505,7 @@ func (q *Queries) FailAutopilotRunsByIssue(ctx context.Context, issueID pgtype.U
 }
 
 const getAutopilot = `-- name: GetAutopilot :one
-SELECT id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id FROM autopilot
+SELECT id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id, initiator_user_id FROM autopilot
 WHERE id = $1
 `
 
@@ -506,12 +529,13 @@ func (q *Queries) GetAutopilot(ctx context.Context, id pgtype.UUID) (Autopilot, 
 		&i.AssigneeType,
 		&i.ProjectID,
 		&i.DeliveryChatSessionID,
+		&i.InitiatorUserID,
 	)
 	return i, err
 }
 
 const getAutopilotInWorkspace = `-- name: GetAutopilotInWorkspace :one
-SELECT id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id FROM autopilot
+SELECT id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id, initiator_user_id FROM autopilot
 WHERE id = $1 AND workspace_id = $2
 `
 
@@ -540,6 +564,7 @@ func (q *Queries) GetAutopilotInWorkspace(ctx context.Context, arg GetAutopilotI
 		&i.AssigneeType,
 		&i.ProjectID,
 		&i.DeliveryChatSessionID,
+		&i.InitiatorUserID,
 	)
 	return i, err
 }
@@ -823,7 +848,7 @@ func (q *Queries) ListAutopilotTriggers(ctx context.Context, autopilotID pgtype.
 const listAutopilots = `-- name: ListAutopilots :many
 
 SELECT
-  a.id, a.workspace_id, a.title, a.description, a.assignee_id, a.status, a.execution_mode, a.issue_title_template, a.created_by_type, a.created_by_id, a.last_run_at, a.created_at, a.updated_at, a.assignee_type, a.project_id, a.delivery_chat_session_id,
+  a.id, a.workspace_id, a.title, a.description, a.assignee_id, a.status, a.execution_mode, a.issue_title_template, a.created_by_type, a.created_by_id, a.last_run_at, a.created_at, a.updated_at, a.assignee_type, a.project_id, a.delivery_chat_session_id, a.initiator_user_id,
   (
     SELECT array_agg(DISTINCT t.kind ORDER BY t.kind)
     FROM autopilot_trigger t
@@ -894,6 +919,7 @@ func (q *Queries) ListAutopilots(ctx context.Context, arg ListAutopilotsParams) 
 			&i.Autopilot.AssigneeType,
 			&i.Autopilot.ProjectID,
 			&i.Autopilot.DeliveryChatSessionID,
+			&i.Autopilot.InitiatorUserID,
 			&i.TriggerKinds,
 			&i.NextRunAt,
 			&i.LastRunStatus,
@@ -1207,7 +1233,7 @@ const systemPauseAutopilot = `-- name: SystemPauseAutopilot :one
 UPDATE autopilot
 SET status = 'paused', updated_at = now()
 WHERE id = $1 AND status = 'active'
-RETURNING id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id
+RETURNING id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id, initiator_user_id
 `
 
 // Atomically pauses an autopilot only if it is currently active. Returns no
@@ -1234,6 +1260,7 @@ func (q *Queries) SystemPauseAutopilot(ctx context.Context, id pgtype.UUID) (Aut
 		&i.AssigneeType,
 		&i.ProjectID,
 		&i.DeliveryChatSessionID,
+		&i.InitiatorUserID,
 	)
 	return i, err
 }
@@ -1256,45 +1283,59 @@ func (q *Queries) TouchAutopilotTriggerFiredAt(ctx context.Context, id pgtype.UU
 
 const updateAutopilot = `-- name: UpdateAutopilot :one
 UPDATE autopilot SET
-    delivery_chat_session_id = $2,
+    initiator_user_id = CASE
+        WHEN initiator_user_id = $2::uuid THEN initiator_user_id
+        WHEN (title, description, assignee_type, assignee_id, execution_mode, issue_title_template, project_id)
+            IS NOT DISTINCT FROM (
+                COALESCE($3, title), COALESCE($4, description),
+                COALESCE($5, assignee_type), COALESCE($6::uuid, assignee_id),
+                COALESCE($7, execution_mode), $8, $9
+            ) THEN initiator_user_id
+    END,
+    delivery_chat_session_id = $10,
     title = COALESCE($3, title),
     description = COALESCE($4, description),
     assignee_type = COALESCE($5, assignee_type),
     assignee_id = COALESCE($6::uuid, assignee_id),
-    status = COALESCE($7, status),
-    execution_mode = COALESCE($8, execution_mode),
-    issue_title_template = $9,
-    project_id = $10,
+    status = COALESCE($11, status),
+    execution_mode = COALESCE($7, execution_mode),
+    issue_title_template = $8,
+    project_id = $9,
     updated_at = now()
 WHERE id = $1
-RETURNING id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id
+RETURNING id, workspace_id, title, description, assignee_id, status, execution_mode, issue_title_template, created_by_type, created_by_id, last_run_at, created_at, updated_at, assignee_type, project_id, delivery_chat_session_id, initiator_user_id
 `
 
 type UpdateAutopilotParams struct {
 	ID                    pgtype.UUID `json:"id"`
-	DeliveryChatSessionID pgtype.UUID `json:"delivery_chat_session_id"`
+	UpdatedByUserID       pgtype.UUID `json:"updated_by_user_id"`
 	Title                 pgtype.Text `json:"title"`
 	Description           pgtype.Text `json:"description"`
 	AssigneeType          pgtype.Text `json:"assignee_type"`
 	AssigneeID            pgtype.UUID `json:"assignee_id"`
-	Status                pgtype.Text `json:"status"`
 	ExecutionMode         pgtype.Text `json:"execution_mode"`
 	IssueTitleTemplate    pgtype.Text `json:"issue_title_template"`
 	ProjectID             pgtype.UUID `json:"project_id"`
+	DeliveryChatSessionID pgtype.UUID `json:"delivery_chat_session_id"`
+	Status                pgtype.Text `json:"status"`
 }
 
+// Scheduled runs act for initiator_user_id, so it survives only while that same
+// person writes what the run does. A change by anyone else, or by an agent whose
+// requester is unknown, clears it. Status and delivery changes do not count.
 func (q *Queries) UpdateAutopilot(ctx context.Context, arg UpdateAutopilotParams) (Autopilot, error) {
 	row := q.db.QueryRow(ctx, updateAutopilot,
 		arg.ID,
-		arg.DeliveryChatSessionID,
+		arg.UpdatedByUserID,
 		arg.Title,
 		arg.Description,
 		arg.AssigneeType,
 		arg.AssigneeID,
-		arg.Status,
 		arg.ExecutionMode,
 		arg.IssueTitleTemplate,
 		arg.ProjectID,
+		arg.DeliveryChatSessionID,
+		arg.Status,
 	)
 	var i Autopilot
 	err := row.Scan(
@@ -1314,6 +1355,7 @@ func (q *Queries) UpdateAutopilot(ctx context.Context, arg UpdateAutopilotParams
 		&i.AssigneeType,
 		&i.ProjectID,
 		&i.DeliveryChatSessionID,
+		&i.InitiatorUserID,
 	)
 	return i, err
 }

@@ -967,6 +967,15 @@ func TestUpdateAgent_RedactsMcpConfigForAgentActor(t *testing.T) {
 	req.Header.Set("X-Task-ID", taskID)
 	w := httptest.NewRecorder()
 	testHandler.UpdateAgent(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("UpdateAgent: expected private-agent mutation to be denied with 403, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Audit-only mode lets the write through; the response must still redact.
+	t.Setenv("MULTICA_TASK_TOKEN_AUDIT_ONLY", "true")
+	req.Body = newRequest(http.MethodPut, "/api/agents/"+target, map[string]any{"description": desc}).Body
+	w = httptest.NewRecorder()
+	testHandler.UpdateAgent(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("UpdateAgent: expected 200, got %d: %s", w.Code, w.Body.String())
 	}

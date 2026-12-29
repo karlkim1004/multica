@@ -1519,7 +1519,11 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 	// resolve their initiator from the triggering comment's author below; the
 	// two paths are mutually exclusive (a task is either chat or issue-bound).
 	// See MUL-2645.
-	if task.InitiatorUserID.Valid {
+	//
+	// Issue and autopilot tasks store a requester for authorization only. It
+	// must not be reported here: the daemon treats this field as "this person
+	// is speaking" and records the run as the owner's own words.
+	if task.InitiatorUserID.Valid && task.ChatSessionID.Valid {
 		resp.InitiatorType = "member"
 		resp.InitiatorID = uuidToString(task.InitiatorUserID)
 		resp.InitiatorIsWorkspaceOwner = runtime.OwnerID.Valid && task.InitiatorUserID == runtime.OwnerID

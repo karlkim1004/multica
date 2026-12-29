@@ -275,6 +275,12 @@ type IssueCreateOpts struct {
 	// daemon / lark / autopilot). Derived from middleware's client
 	// metadata at the handler layer.
 	Platform string
+
+	// InitiatorUserID preserves the human who caused this creation through a
+	// task-token delegation. InitiatorProvided distinguishes an explicit NULL
+	// requester from older service callers that still derive from issue creator.
+	InitiatorUserID   pgtype.UUID
+	InitiatorProvided bool
 }
 
 // ErrActiveDuplicate signals that the duplicate guard found an active
@@ -454,12 +460,16 @@ func (s *IssueService) Create(ctx context.Context, p IssueCreateParams, opts Iss
 
 	s.publishIssueCreated(issue, attachments, p.CreatorType, actorID, opts)
 	s.captureCreatedAnalytics(issue, p.CreatorType, actorID, opts)
-	s.maybeEnqueueOnAssign(ctx, issue, p.CreatorType, actorID)
+	initiator := opts.InitiatorUserID
+	if !opts.InitiatorProvided && p.CreatorType == "member" {
+		initiator = issue.CreatorID
+	}
+	s.maybeEnqueueOnAssign(ctx, issue, initiator)
 	// A todo without an explicit owner enters the worker pool. The claim is
 	// atomic, so two simultaneous creates/pool ticks cannot assign the same
 	// issue twice. Explicit assignment continues to take precedence.
 	if p.PoolDispatch {
-		s.dispatchUnassignedTodo(ctx, issue, p.CreatorType, actorID)
+		s.dispatchUnassignedTodo(ctx, issue, initiator)
 	}
 
 	return IssueCreateResult{Issue: issue, Attachments: attachments}, nil
@@ -469,7 +479,7 @@ func (s *IssueService) Create(ctx context.Context, p IssueCreateParams, opts Iss
 // already-idle worker on the same workspace and wakes its runtime through the
 // normal task queue. It intentionally never repurposes a working/offline
 // worker; overload handling belongs to the clone policy, not this fast path.
-func (s *IssueService) dispatchUnassignedTodo(ctx context.Context, issue db.Issue, creatorType, actorID string) {
+func (s *IssueService) dispatchUnassignedTodo(ctx context.Context, issue db.Issue, initiator pgtype.UUID) {
 	if issue.Status != "todo" || issue.AssigneeID.Valid || issue.AssigneeType.Valid || s.TaskService == nil {
 		return
 	}
@@ -494,7 +504,7 @@ func (s *IssueService) dispatchUnassignedTodo(ctx context.Context, issue db.Issu
 			slog.Warn("pool dispatch: claim failed", "workspace_id", util.UUIDToString(issue.WorkspaceID), "worker_id", util.UUIDToString(worker.ID), "error", err)
 			return
 		}
-		if _, err := s.TaskService.EnqueueTaskForIssue(ctx, claimed); err != nil {
+		if _, err := s.TaskService.EnqueueTaskForIssueWithInitiator(ctx, claimed, initiator); err != nil {
 			slog.Error("pool dispatch: enqueue failed", "issue_id", util.UUIDToString(claimed.ID), "worker_id", util.UUIDToString(worker.ID), "error", err)
 			return
 		}
@@ -505,10 +515,10 @@ func (s *IssueService) dispatchUnassignedTodo(ctx context.Context, issue db.Issu
 	// compatible online runtime, then use the same atomic claim and task queue
 	// path as idle dispatch. No normal todo is ever considered: this method is
 	// called only for an explicit pool_dispatch request.
-	s.dispatchOverloadClone(ctx, issue)
+	s.dispatchOverloadClone(ctx, issue, initiator)
 }
 
-func (s *IssueService) dispatchOverloadClone(ctx context.Context, issue db.Issue) {
+func (s *IssueService) dispatchOverloadClone(ctx context.Context, issue db.Issue, initiator pgtype.UUID) {
 	if s.WorkerPool == nil {
 		return
 	}
@@ -533,7 +543,7 @@ func (s *IssueService) dispatchOverloadClone(ctx context.Context, issue db.Issue
 	}
 	claimed, err := s.Queries.ClaimUnassignedTodoIssueForAgent(ctx, db.ClaimUnassignedTodoIssueForAgentParams{IssueID: issue.ID, WorkspaceID: issue.WorkspaceID, AssigneeID: clone.ID})
 	if err == nil {
-		_, err = s.TaskService.EnqueueTaskForIssue(ctx, claimed)
+		_, err = s.TaskService.EnqueueTaskForIssueWithInitiator(ctx, claimed, initiator)
 	}
 	if err == nil {
 		slog.Info("pool clone: dispatched", "issue_id", util.UUIDToString(claimed.ID), "source_agent_id", util.UUIDToString(source.ID), "clone_agent_id", util.UUIDToString(clone.ID), "runtime_id", util.UUIDToString(target.ID))
@@ -649,19 +659,19 @@ func classifyOrigin(issue db.Issue, opts IssueCreateOpts) (source, taskID, autop
 	}
 }
 
-func (s *IssueService) maybeEnqueueOnAssign(ctx context.Context, issue db.Issue, creatorType, actorID string) {
+func (s *IssueService) maybeEnqueueOnAssign(ctx context.Context, issue db.Issue, initiator pgtype.UUID) {
 	if !issue.AssigneeType.Valid || !issue.AssigneeID.Valid {
 		return
 	}
 	if s.shouldEnqueueAgentTask(ctx, issue) {
-		if _, err := s.TaskService.EnqueueTaskForIssue(ctx, issue); err != nil {
+		if _, err := s.TaskService.EnqueueTaskForIssueWithInitiator(ctx, issue, initiator); err != nil {
 			slog.Warn("enqueue agent task on create failed",
 				"issue_id", util.UUIDToString(issue.ID),
 				"error", err)
 		}
 	}
 	if s.shouldEnqueueSquadLeaderOnAssign(ctx, issue) {
-		s.enqueueSquadLeaderTask(ctx, issue, pgtype.UUID{}, creatorType, actorID)
+		s.enqueueSquadLeaderTask(ctx, issue, initiator)
 	}
 }
 
@@ -714,7 +724,7 @@ func (s *IssueService) isSquadLeaderReady(ctx context.Context, issue db.Issue) b
 	return ready
 }
 
-func (s *IssueService) enqueueSquadLeaderTask(ctx context.Context, issue db.Issue, triggerCommentID pgtype.UUID, authorType, authorID string) {
+func (s *IssueService) enqueueSquadLeaderTask(ctx context.Context, issue db.Issue, initiator pgtype.UUID) {
 	squad, err := s.Queries.GetSquadInWorkspace(ctx, db.GetSquadInWorkspaceParams{
 		ID:          issue.AssigneeID,
 		WorkspaceID: issue.WorkspaceID,
@@ -729,7 +739,7 @@ func (s *IssueService) enqueueSquadLeaderTask(ctx context.Context, issue db.Issu
 	if err != nil || hasPending {
 		return
 	}
-	if _, err := s.TaskService.EnqueueTaskForSquadLeader(ctx, issue, squad.LeaderID, triggerCommentID); err != nil {
+	if _, err := s.TaskService.EnqueueTaskForSquadLeaderWithInitiator(ctx, issue, squad.LeaderID, initiator); err != nil {
 		slog.Warn("enqueue squad leader task on create failed",
 			"issue_id", util.UUIDToString(issue.ID),
 			"squad_id", util.UUIDToString(squad.ID),

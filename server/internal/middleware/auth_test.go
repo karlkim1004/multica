@@ -13,6 +13,24 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+func TestTaskPrincipalRank(t *testing.T) {
+	for _, tc := range []struct {
+		role string
+		want int
+	}{
+		{"unknown", 0},
+		{"general_user", 1},
+		{"member", 2},
+		{"super_user", 2},
+		{"admin", 3},
+		{"owner", 4},
+	} {
+		if got := taskPrincipalRank(tc.role); got != tc.want {
+			t.Errorf("taskPrincipalRank(%q)=%d, want %d", tc.role, got, tc.want)
+		}
+	}
+}
+
 const redisTestDB = 13
 
 // newRedisTestClient connects to REDIS_TEST_URL, uses this package's logical
