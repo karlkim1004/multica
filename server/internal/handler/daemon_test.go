@@ -1050,14 +1050,28 @@ func TestHandleDaemonWSHeartbeat_AllowsAnyAuthorizedWorkspace(t *testing.T) {
 		testPool.Exec(ctx, `DELETE FROM agent_runtime WHERE id = $1`, runtimeID)
 	})
 
-	ack, err := testHandler.HandleDaemonWSHeartbeat(ctx,
-		daemonws.ClientIdentity{WorkspaceIDs: []string{testWorkspaceID, workspaceID}},
-		runtimeID, false)
+	memberID, _ := createEphemeralMember(t, workspaceID, "ws-heartbeat", "admin")
+	identity := daemonws.ClientIdentity{UserID: memberID, WorkspaceIDs: []string{testWorkspaceID, workspaceID}}
+	ack, err := testHandler.HandleDaemonWSHeartbeat(ctx, identity, runtimeID, false)
 	if err != nil {
 		t.Fatalf("HandleDaemonWSHeartbeat: unexpected error %v", err)
 	}
 	if ack == nil || ack.RuntimeID != runtimeID {
 		t.Fatalf("ack = %+v, want runtime_id %q", ack, runtimeID)
+	}
+
+	// An open connection must stop working once its user loses the role.
+	if _, err := testPool.Exec(ctx, `UPDATE member SET role = 'member' WHERE workspace_id = $1 AND user_id = $2`, workspaceID, memberID); err != nil {
+		t.Fatalf("demote member: %v", err)
+	}
+	if _, err := testHandler.HandleDaemonWSHeartbeat(ctx, identity, runtimeID, false); err == nil {
+		t.Fatal("demoted member kept daemon heartbeat access")
+	}
+
+	// Dedicated daemon tokens carry no user and keep working.
+	identity = daemonws.ClientIdentity{DaemonID: "dedicated", WorkspaceIDs: []string{workspaceID}}
+	if _, err := testHandler.HandleDaemonWSHeartbeat(ctx, identity, runtimeID, false); err != nil {
+		t.Fatalf("daemon token heartbeat: %v", err)
 	}
 }
 

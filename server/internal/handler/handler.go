@@ -422,6 +422,14 @@ func (h *Handler) resolveActor(r *http.Request, userID, workspaceID string) (act
 		slog.Debug("resolveActor: X-Task-ID rejected, task not found or agent mismatch", "agent_id", agentID, "task_id", taskID)
 		return "member", userID
 	}
+	// These headers are client-supplied. An agent actor reads more than a
+	// plain member, so only callers who already hold daemon authority may
+	// assert one; agent processes authenticate with their task token above.
+	member, err := h.getWorkspaceMember(r.Context(), userID, workspaceID)
+	if err != nil || !canOperateDaemon(member) {
+		slog.Debug("resolveActor: agent identity rejected, caller is not owner or admin", "agent_id", agentID)
+		return "member", userID
+	}
 
 	return "agent", agentID
 }
