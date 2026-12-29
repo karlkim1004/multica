@@ -66,7 +66,7 @@ class Tailnet(Base):
             try: self.rfile.read(1)
             except OSError: pass
             return
-        if path == "/api/dashboard/llm-limit-status": return self.answer(200)
+        if path == "/api/dashboard/llm-limit-status": return self.answer(401)
         if path == "/api/upload-file": return self.answer(405)
         if path.startswith("/api"): return self.answer(404)
         if path.startswith(("/_next", "/login", "/auth/callback")): return self.answer(200)

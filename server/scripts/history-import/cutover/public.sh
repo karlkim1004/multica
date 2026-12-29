@@ -95,7 +95,8 @@ echo "$A security headers 5"
 # Proves that the new screen accepts this address as its own and sends Google back to it.
 probe $A /auth/google/start 302
 header '^location: https://accounts\.google\.com/.*redirect_uri=https%3A%2F%2Faido\.nexai\.co\.kr%2Fauth%2Fgoogle%2Fcallback(&|[[:space:]]|$)' "$A sign-in does not return to $A"
-probe $A /api/dashboard/llm-limit-status 200
+# Usage details are owner-only; this anonymous cutover smoke check must not receive them.
+probe $A /api/dashboard/llm-limit-status 401
 probe $A /api/upload-file 405
 # The server upgrades only with a workspace; a bare /ws is a correct 400. curl then times out on
 # the open socket, which is expected.
