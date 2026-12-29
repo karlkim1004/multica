@@ -14,8 +14,7 @@ function authenticatedRequest() {
 
 beforeEach(() => {
 	process.env.MULTICA_BACKEND_URL = "http://backend.test";
-	process.env.AIDO_ACCOUNT_API_URL = "https://account.test";
-	process.env.AIDO_ALLOWED_ACCOUNT_ID = ownerId;
+	process.env.AIDO_API_URL = "http://aido.test";
 	process.env.AIDO_ALLOWED_MULTICA_USER_ID = ownerId;
 	vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ id: ownerId })));
 });
@@ -28,8 +27,7 @@ afterEach(async () => {
 	delete process.env.NEXAI_GEMINI_APP_QUOTA_SNAPSHOT_PATH;
 	delete process.env.NEXAI_LLM_LIMIT_RELAY_TOKEN;
 	delete process.env.MULTICA_BACKEND_URL;
-	delete process.env.AIDO_ACCOUNT_API_URL;
-	delete process.env.AIDO_ALLOWED_ACCOUNT_ID;
+	delete process.env.AIDO_API_URL;
 	delete process.env.AIDO_ALLOWED_MULTICA_USER_ID;
 	vi.unstubAllGlobals();
 	if (snapshotDir) {
@@ -98,17 +96,45 @@ describe("Gemini app quota snapshot", () => {
 });
 
 describe("GET /api/dashboard/llm-limit-status", () => {
-	it("validates native Bearer tokens against the AIDO account API", async () => {
-		const fetchMock = vi.fn().mockResolvedValue(Response.json({ id: ownerId }));
+	const appStatus = async (answer: () => Promise<Response>) => {
+		const fetchMock = vi.fn().mockImplementation(answer);
 		vi.stubGlobal("fetch", fetchMock);
 		const { GET } = await import("./route");
 		const response = await GET(new Request("http://localhost/api/dashboard/llm-limit-status", {
-			headers: { authorization: "Bearer app-session-token" },
+			// A valid sign-in cookie must not rescue a refused app credential.
+			headers: { authorization: "Bearer app-credential", cookie: "multica_auth=valid-test-token" },
 		}));
-		expect(response.status).toBe(200);
-		expect(fetchMock).toHaveBeenCalledWith(new URL("/api/v1/auth/me", "https://account.test"), expect.objectContaining({
-			headers: { authorization: "Bearer app-session-token" }, cache: "no-store",
-		}));
+		return { status: response.status, fetchMock };
+	};
+
+	it("asks the AIDO server whether the app credential is the owner's", async () => {
+		const { status, fetchMock } = await appStatus(async () => Response.json({ service: "usage-gauge", can_read: false }));
+		expect(status).toBe(200);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock).toHaveBeenCalledWith(
+			new URL("http://aido.test/api/aido/service-access?service=usage-gauge"),
+			expect.objectContaining({ headers: { authorization: "Bearer app-credential" }, cache: "no-store", redirect: "error" }),
+		);
+	});
+
+	it.each([
+		["unknown credential", async () => new Response(null, { status: 401 }), 401],
+		["another person's credential", async () => new Response(null, { status: 403 }), 403],
+		["server error", async () => new Response(null, { status: 500 }), 503],
+		["unrelated JSON", async () => Response.json({ ok: true }), 503],
+		["null JSON", async () => Response.json(null), 503],
+		["a page instead of JSON", async () => new Response("<html></html>"), 503],
+		["redirect or network failure", async () => { throw new TypeError("fetch failed"); }, 503],
+	])("refuses the app on %s", async (_name, answer, expected) => {
+		expect((await appStatus(answer)).status).toBe(expected);
+	});
+
+	it("refuses the app and users until the server is configured", async () => {
+		delete process.env.AIDO_API_URL;
+		expect((await appStatus(async () => Response.json({ service: "usage-gauge" }))).status).toBe(503);
+		delete process.env.AIDO_ALLOWED_MULTICA_USER_ID;
+		const { GET } = await import("./route");
+		expect((await GET(authenticatedRequest())).status).toBe(503);
 	});
 
 	it("accepts another screen server only with the shared relay token", async () => {
