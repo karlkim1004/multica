@@ -210,6 +210,12 @@ func (h *Hub) messageKindRecorder() MessageKindRecorder {
 }
 
 func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request, identity ClientIdentity) {
+	h.HandleAuthorizedWebSocket(w, r, identity, nil)
+}
+
+// HandleAuthorizedWebSocket checks authorization again once revocation can see
+// the registered connection, before either pump can exchange application frames.
+func (h *Hub) HandleAuthorizedWebSocket(w http.ResponseWriter, r *http.Request, identity ClientIdentity, authorize func() bool) {
 	if len(identity.RuntimeIDs) == 0 {
 		http.Error(w, `{"error":"runtime_ids required"}`, http.StatusBadRequest)
 		return
@@ -241,6 +247,11 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request, identity C
 		runtimes: runtimes,
 	}
 	h.register(c)
+	if authorize != nil && !authorize() {
+		h.unregister(c)
+		_ = conn.Close()
+		return
+	}
 
 	go c.writePump()
 	go c.readPump()

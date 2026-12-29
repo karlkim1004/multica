@@ -598,3 +598,64 @@ func (p *localFirstDaemonRelayPublisher) PublishWithID(scopeType, scopeID, exclu
 	}
 	return nil
 }
+
+func TestHandleAuthorizedWebSocket(t *testing.T) {
+	hub := NewHub()
+	identity := ClientIdentity{WorkspaceID: "ws-1", RuntimeIDs: []string{"runtime-1"}}
+	registered := make(chan int, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.HandleAuthorizedWebSocket(w, r, identity, func() bool {
+			registered <- hub.RuntimeConnectionCount("runtime-1")
+			return r.URL.Path == "/allowed"
+		})
+	}))
+	defer server.Close()
+
+	for _, path := range []string{"/denied", "/allowed", "/allowed"} {
+		func() {
+			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case count := <-registered:
+				if count != 1 {
+					t.Fatalf("runtime connection count during authorization = %d", count)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("authorization was not called")
+			}
+
+			if path == "/denied" {
+				_, _, err := conn.ReadMessage()
+				if !websocket.IsCloseError(err, websocket.CloseAbnormalClosure) {
+					t.Fatalf("expected server to close denied connection, got %v", err)
+				}
+			} else {
+				hub.NotifyTaskAvailable("runtime-1", "task-1")
+				if _, _, err := conn.ReadMessage(); err != nil {
+					t.Fatalf("read wakeup: %v", err)
+				}
+				conn.Close()
+			}
+
+			deadline := time.Now().Add(time.Second)
+			for {
+				hub.mu.RLock()
+				remaining := len(hub.clients) + len(hub.byRuntime) + len(hub.byWorkspace)
+				hub.mu.RUnlock()
+				if remaining == 0 {
+					break
+				}
+				if path == "/denied" || time.Now().After(deadline) {
+					t.Fatalf("hub retained %d entries after %s connection closed", remaining, path)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+}
