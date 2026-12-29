@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -214,6 +216,24 @@ func (h *Handler) resourceAllowed(r *http.Request, workspaceID string, member db
 		allowed = canMutate(actor, resource, owner)
 	}
 	return allowed
+}
+
+// taskTokenPrincipalsCanMutate reports whether every known human behind a task
+// token may change a resource owned by owner. It is deliberately not part of
+// resourceAllowed: agents keep updating issues their token owner or requester
+// did not create, which is how delegated work gets done.
+func (h *Handler) taskTokenPrincipalsCanMutate(ctx context.Context, workspaceID string, scope middleware.TaskTokenScope, resource ResourceType, owner resourceOwner) bool {
+	userIDs := []string{scope.CredentialUserID}
+	if scope.InitiatorUserID != "" && scope.InitiatorUserID != scope.CredentialUserID {
+		userIDs = append(userIDs, scope.InitiatorUserID)
+	}
+	for _, userID := range userIDs {
+		member, err := h.getWorkspaceMember(ctx, userID, workspaceID)
+		if err != nil || !canMutate(authorizationActor{Type: ActorMember, ID: userID, Role: member.Role}, resource, owner) {
+			return false
+		}
+	}
+	return true
 }
 
 func memberOwner(member db.Member) resourceOwner {

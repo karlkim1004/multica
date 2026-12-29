@@ -516,6 +516,7 @@ func (h *Handler) CreateAutopilot(w http.ResponseWriter, r *http.Request) {
 		ExecutionMode:         req.ExecutionMode,
 		CreatedByType:         "member",
 		CreatedByID:           parseUUID(userID),
+		InitiatorUserID:       requestInitiatorUserID(r),
 		Description:           ptrToText(req.Description),
 		IssueTitleTemplate:    ptrToText(req.IssueTitleTemplate),
 		ProjectID:             projectID,
@@ -604,7 +605,6 @@ func (h *Handler) UpdateAutopilot(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
 	userID, ok := requireUserID(w, r)
 	if !ok {
 		return
@@ -625,6 +625,7 @@ func (h *Handler) UpdateAutopilot(w http.ResponseWriter, r *http.Request) {
 
 	params := db.UpdateAutopilotParams{
 		ID:                    prev.ID,
+		UpdatedByUserID:       requestInitiatorUserID(r),
 		DeliveryChatSessionID: prev.DeliveryChatSessionID,
 		Description:           prev.Description,
 		AssigneeID:            prev.AssigneeID,
@@ -989,6 +990,15 @@ func (h *Handler) CreateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Before the insert, so a failure never leaves a new schedule running for
+	// someone who did not set it.
+	if err := h.Queries.ClearAutopilotInitiatorUnlessSame(r.Context(), db.ClearAutopilotInitiatorUnlessSameParams{
+		ID: ap.ID, UpdatedByUserID: requestInitiatorUserID(r),
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create trigger")
+		return
+	}
+
 	trigger, err := h.Queries.CreateAutopilotTrigger(r.Context(), db.CreateAutopilotTriggerParams{
 		AutopilotID:    ap.ID,
 		Kind:           req.Kind,
@@ -1122,7 +1132,7 @@ func (h *Handler) validateAutopilotAssignee(w http.ResponseWriter, r *http.Reque
 		// Private-leader gate: the member configuring the autopilot must have
 		// access to the private leader, same as validateAssigneePair.
 		actorType, actorID := h.resolveActor(r, requestUserID(r), util.UUIDToString(workspaceID))
-		if !h.canAccessPrivateAgent(r.Context(), leader, actorType, actorID, util.UUIDToString(workspaceID)) {
+		if !h.canInvokePrivateAgent(r.Context(), leader, actorType, actorID, util.UUIDToString(workspaceID)) {
 			writeError(w, http.StatusForbidden, "cannot assign autopilot to squad with private leader")
 			return false
 		}
@@ -1242,6 +1252,15 @@ func (h *Handler) UpdateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		params.NextRunAt = pgtype.Timestamptz{Time: t, Valid: true}
+	}
+
+	if params.CronExpression != prev.CronExpression || params.Timezone != prev.Timezone {
+		if err := h.Queries.ClearAutopilotInitiatorUnlessSame(r.Context(), db.ClearAutopilotInitiatorUnlessSameParams{
+			ID: ap.ID, UpdatedByUserID: requestInitiatorUserID(r),
+		}); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update trigger")
+			return
+		}
 	}
 
 	trigger, err := h.Queries.UpdateAutopilotTrigger(r.Context(), params)
@@ -1557,7 +1576,7 @@ func (h *Handler) TriggerAutopilot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	run, err := h.AutopilotService.DispatchAutopilot(r.Context(), autopilot, pgtype.UUID{}, "manual", nil)
+	run, err := h.AutopilotService.DispatchAutopilot(r.Context(), autopilot, pgtype.UUID{}, "manual", nil, requestInitiatorUserID(r))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to trigger autopilot: "+err.Error())
 		return

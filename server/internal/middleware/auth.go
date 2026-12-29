@@ -18,6 +18,31 @@ import (
 
 func uuidToString(u pgtype.UUID) string { return util.UUIDToString(u) }
 
+type taskTokenScopeKey struct{}
+
+// TaskTokenScope retains both identities behind a task capability so resource
+// checks can enforce their permission intersection instead of picking one.
+type TaskTokenScope struct {
+	TaskID           string
+	AgentID          string
+	WorkspaceID      string
+	CredentialUserID string
+	InitiatorUserID  string
+	ChatSessionID    string
+}
+
+func TaskTokenScopeFromContext(ctx context.Context) (TaskTokenScope, bool) {
+	scope, ok := ctx.Value(taskTokenScopeKey{}).(TaskTokenScope)
+	return scope, ok
+}
+
+// WithTaskTokenScope attaches a verified task capability's identities to a
+// request context. Kept small so authorization tests can exercise the same
+// intersection policy without minting a token for every table case.
+func WithTaskTokenScope(ctx context.Context, scope TaskTokenScope) context.Context {
+	return context.WithValue(ctx, taskTokenScopeKey{}, scope)
+}
+
 // Auth middleware validates JWT tokens or Personal Access Tokens.
 // Token sources (in priority order):
 //  1. Authorization: Bearer <token> header (PAT or JWT)
@@ -83,6 +108,16 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 					http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
 					return
 				}
+				auditOnly := taskTokenAuditOnly()
+				task, taskErr := queries.GetAgentTask(r.Context(), tt.TaskID)
+				if taskErr != nil || task.AgentID != tt.AgentID {
+					if !auditOnly {
+						http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+						return
+					}
+					slog.Warn("task token authorization would be denied", "operation", "task.lookup", "task_id", uuidToString(tt.TaskID))
+					task = db.AgentTaskQueue{}
+				}
 				// Current binding is authoritative even for legacy/raced tokens
 				// whose persisted scope bit was never narrowed. Fail closed on DB errors.
 				_, bindingErr := queries.GetAIDOwnerBinding(r.Context(), tt.AgentID)
@@ -94,7 +129,36 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 					http.Error(w, `{"error":"AIDO task capability denied"}`, http.StatusForbidden)
 					return
 				}
-				r.Header.Set("X-User-ID", uuidToString(tt.UserID))
+				// X-User-ID carries one identity for handlers that only know one.
+				// Enforcement uses the less privileged of the token owner and the
+				// requester. Audit-only keeps the token owner, exactly as before
+				// the policy, so no existing check changes its answer.
+				principalID := tt.UserID
+				if task.InitiatorUserID.Valid && task.InitiatorUserID != tt.UserID {
+					narrower, err := narrowerTaskPrincipal(r.Context(), queries, tt.WorkspaceID, tt.UserID, task.InitiatorUserID)
+					switch {
+					case err != nil && !auditOnly:
+						http.Error(w, `{"error":"task capability unavailable"}`, http.StatusServiceUnavailable)
+						return
+					case err != nil:
+						slog.Warn("task token authorization would be denied", "operation", "task.principal", "task_id", uuidToString(tt.TaskID))
+					case !auditOnly:
+						principalID = narrower
+					}
+				}
+				// The requester is a fact about the task, not a policy outcome:
+				// it is the same in every mode and stays empty when unknown.
+				// Substituting the token owner here would be persisted on every
+				// task this one delegates.
+				initiatorID := ""
+				if task.InitiatorUserID.Valid {
+					initiatorID = uuidToString(task.InitiatorUserID)
+				}
+				chatSessionID := ""
+				if task.ChatSessionID.Valid {
+					chatSessionID = uuidToString(task.ChatSessionID)
+				}
+				r.Header.Set("X-User-ID", uuidToString(principalID))
 				r.Header.Set("X-Agent-ID", uuidToString(tt.AgentID))
 				r.Header.Set("X-Task-ID", uuidToString(tt.TaskID))
 				r.Header.Set("X-Workspace-ID", uuidToString(tt.WorkspaceID))
@@ -104,7 +168,13 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 				// this header is allowed to carry — strip anything else a
 				// client tried to send.
 				r.Header.Set("X-Actor-Source", "task_token")
-				next.ServeHTTP(w, r)
+				scope := TaskTokenScope{
+					TaskID: uuidToString(tt.TaskID), AgentID: uuidToString(tt.AgentID),
+					WorkspaceID: uuidToString(tt.WorkspaceID), CredentialUserID: uuidToString(tt.UserID),
+					InitiatorUserID: initiatorID, ChatSessionID: chatSessionID,
+				}
+				ctx := WithTaskTokenScope(r.Context(), scope)
+				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 
@@ -256,6 +326,42 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 
 			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+// narrowerTaskPrincipal returns whichever of the token owner and requester has
+// the lower workspace role; the requester wins ties. It fails when either one
+// is not a member of the workspace.
+func narrowerTaskPrincipal(ctx context.Context, queries *db.Queries, workspaceID, ownerID, initiatorID pgtype.UUID) (pgtype.UUID, error) {
+	owner, err := queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{UserID: ownerID, WorkspaceID: workspaceID})
+	if err != nil {
+		return pgtype.UUID{}, err
+	}
+	initiator, err := queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{UserID: initiatorID, WorkspaceID: workspaceID})
+	if err != nil {
+		return pgtype.UUID{}, err
+	}
+	if taskPrincipalRank(initiator.Role) <= taskPrincipalRank(owner.Role) {
+		return initiatorID, nil
+	}
+	return ownerID, nil
+}
+
+// taskPrincipalRank orders workspace roles from least to most authority.
+// Unknown roles fail closed at the least-privileged level.
+func taskPrincipalRank(role string) int {
+	switch role {
+	case "owner", "admin":
+		if role == "owner" {
+			return 4
+		}
+		return 3
+	case "member", "super_user":
+		return 2
+	case "general_user":
+		return 1
+	default:
+		return 0
 	}
 }
 

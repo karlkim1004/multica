@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
 	agentver "github.com/multica-ai/multica/server/pkg/agent"
@@ -41,7 +42,7 @@ func (h *Handler) issueTriggerPreviewProbe(r *http.Request, actorType, actorID, 
 			if at == "system" {
 				at = "agent"
 			}
-			return h.canAccessPrivateAgent(r.Context(), agent, at, actorID, workspaceID)
+			return h.canInvokePrivateAgent(r.Context(), agent, at, actorID, workspaceID)
 		},
 		IsSelfLoop: func() bool {
 			return h.isAgentRunningOnIssue(r, actorType, issue)
@@ -53,13 +54,30 @@ func (h *Handler) issueTriggerPreviewProbe(r *http.Request, actorType, actorID, 
 // WillEnqueueRun, carrying an optional handoff note into the run's opening
 // context. The squad path still flows through enqueueSquadLeaderTask so the
 // leader access gate and pending dedup stay in one place.
-func (h *Handler) dispatchIssueRun(ctx context.Context, issue db.Issue, trigger service.IssueRunTrigger, actorType, actorID, handoffNote string) {
+func (h *Handler) dispatchIssueRun(ctx context.Context, issue db.Issue, trigger service.IssueRunTrigger, actorType, actorID, handoffNote string, initiator pgtype.UUID) {
 	switch trigger.AssigneeType {
 	case "agent":
-		_, _ = h.TaskService.EnqueueTaskForIssueWithHandoff(ctx, issue, handoffNote)
+		_, _ = h.TaskService.EnqueueTaskForIssueWithHandoff(ctx, issue, handoffNote, initiator)
 	case "squad":
-		h.enqueueSquadLeaderTask(ctx, issue, pgtype.UUID{}, actorType, actorID, handoffNote)
+		h.enqueueSquadLeaderTask(ctx, issue, pgtype.UUID{}, actorType, actorID, handoffNote, initiator)
 	}
+}
+
+// requestInitiatorUserID returns the human who initiated this write. A task
+// token's owner is only the credential principal; when the task has no known
+// requester, preserve NULL instead of attributing the work to the issue creator.
+func requestInitiatorUserID(r *http.Request) pgtype.UUID {
+	if scope, ok := middleware.TaskTokenScopeFromContext(r.Context()); ok {
+		return taskTokenInitiator(scope)
+	}
+	return parseUUID(requestUserID(r))
+}
+
+func taskTokenInitiator(scope middleware.TaskTokenScope) pgtype.UUID {
+	if scope.InitiatorUserID == "" {
+		return pgtype.UUID{}
+	}
+	return parseUUID(scope.InitiatorUserID)
 }
 
 // IssueTriggerPreviewRequest asks "if I apply this assignee and/or status to

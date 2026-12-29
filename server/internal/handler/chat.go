@@ -39,6 +39,10 @@ type CreateChatSessionRequest struct {
 }
 
 func (h *Handler) CreateChatSession(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Actor-Source") == "task_token" && !middleware.TaskTokenAuditOnly() {
+		writeError(w, http.StatusForbidden, "task tokens cannot create personal chat sessions")
+		return
+	}
 	userID, ok := requireUserID(w, r)
 	if !ok {
 		return
@@ -111,6 +115,36 @@ func (h *Handler) ListChatSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	workspaceID := ctxWorkspaceID(r.Context())
+	// Audit-only keeps listing the token owner's sessions; reads of each one are
+	// logged by loadChatSessionForUser.
+	if scope, ok := middleware.TaskTokenScopeFromContext(r.Context()); ok && !middleware.TaskTokenAuditOnly() {
+		if scope.InitiatorUserID == "" {
+			if scope.ChatSessionID == "" {
+				writeJSON(w, http.StatusOK, []ChatSessionResponse{})
+				return
+			}
+			session, err := h.Queries.GetChatSessionInWorkspace(r.Context(), db.GetChatSessionInWorkspaceParams{
+				ID: parseUUID(scope.ChatSessionID), WorkspaceID: parseUUID(scope.WorkspaceID),
+			})
+			if err != nil || uuidToString(session.ID) != scope.ChatSessionID || uuidToString(session.WorkspaceID) != workspaceID {
+				writeJSON(w, http.StatusOK, []ChatSessionResponse{})
+				return
+			}
+			agent, err := h.Queries.GetAgentInWorkspace(r.Context(), db.GetAgentInWorkspaceParams{
+				ID: session.AgentID, WorkspaceID: session.WorkspaceID,
+			})
+			if err != nil || !h.canAccessPrivateAgent(r.Context(), agent, "agent", scope.AgentID, workspaceID) {
+				writeJSON(w, http.StatusOK, []ChatSessionResponse{})
+				return
+			}
+			writeJSON(w, http.StatusOK, []ChatSessionResponse{chatSessionToResponse(session)})
+			return
+		}
+		// A known requester may read their own personal chat sessions. The
+		// effective query identity is the requester; canAccessPrivateAgent
+		// still requires both requester and token owner to be authorized.
+		userID = scope.InitiatorUserID
+	}
 
 	// Compute the accessible-agents set once and use it to drop sessions
 	// whose target agent the caller no longer has access to — without this,
@@ -217,7 +251,19 @@ func (h *Handler) loadChatSessionForUser(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusNotFound, "chat session not found")
 		return db.ChatSession{}, false
 	}
-	if uuidToString(session.CreatorID) != userID {
+	allowed := uuidToString(session.CreatorID) == userID
+	if scope, ok := middleware.TaskTokenScopeFromContext(r.Context()); ok {
+		// A task may read its requester's chats. With no known requester it may
+		// only read the chat it was started from.
+		strict := scope.WorkspaceID == workspaceID
+		if scope.InitiatorUserID != "" {
+			strict = strict && scope.InitiatorUserID == uuidToString(session.CreatorID)
+		} else {
+			strict = strict && scope.ChatSessionID == uuidToString(session.ID)
+		}
+		allowed = taskTokenDecision(r.Context(), strict, allowed, "chat.read")
+	}
+	if !allowed {
 		writeError(w, http.StatusForbidden, "not your chat session")
 		return db.ChatSession{}, false
 	}
@@ -278,6 +324,10 @@ type UpdateChatSessionRequest struct {
 // agent/creator/workspace are immutable, the resume pointers
 // (session_id / work_dir / runtime_id) are daemon-owned.
 func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Actor-Source") == "task_token" && !middleware.TaskTokenAuditOnly() {
+		writeError(w, http.StatusForbidden, "task tokens cannot update personal chat sessions")
+		return
+	}
 	userID, ok := requireUserID(w, r)
 	if !ok {
 		return
@@ -334,6 +384,10 @@ func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
 // the FK ON DELETE SET NULL on agent_task_queue.chat_session_id. Cancel
 // failure aborts the delete; events fire only after commit.
 func (h *Handler) DeleteChatSession(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Actor-Source") == "task_token" && !middleware.TaskTokenAuditOnly() {
+		writeError(w, http.StatusForbidden, "task tokens cannot delete personal chat sessions")
+		return
+	}
 	userID, ok := requireUserID(w, r)
 	if !ok {
 		return
@@ -545,8 +599,9 @@ func (h *Handler) SendChatMessage(w http.ResponseWriter, r *http.Request) {
 
 	// Enqueue a chat task after the message exists. For web chat the sender is
 	// the authenticated request user (sessions are creator-only), so they are
-	// the task initiator — surfaced to the agent under `## Task Initiator`.
-	task, err := h.TaskService.EnqueueChatMessageTask(r.Context(), session, parseUUID(userID), msg.ID)
+	// the task initiator — surfaced to the agent under `## Task Initiator`. An
+	// agent posting here passes on its own requester, not its token owner.
+	task, err := h.TaskService.EnqueueChatMessageTask(r.Context(), session, requestInitiatorUserID(r), msg.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to enqueue chat task: "+err.Error())
 		return
