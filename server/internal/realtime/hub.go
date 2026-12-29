@@ -37,6 +37,10 @@ type PATResolver interface {
 	ResolveToken(ctx context.Context, token string) (userID string, ok bool)
 }
 
+type AuthTokenRevocationChecker interface {
+	IsAuthTokenRevoked(ctx context.Context, token string) bool
+}
+
 // ScopeAuthorizer decides whether a connection (identified by userID +
 // workspaceID) is allowed to subscribe to a given scope. Implementations
 // typically perform a DB lookup on the underlying resource (task / chat
@@ -216,11 +220,12 @@ func sk(t, id string) scopeKey { return scopeKey{Type: t, ID: id} }
 // Client represents a single WebSocket connection with identity and the set
 // of scopes it is currently subscribed to.
 type Client struct {
-	hub         *Hub
-	conn        *websocket.Conn
-	send        chan []byte
-	userID      string
-	workspaceID string
+	hub            *Hub
+	conn           *websocket.Conn
+	send           chan []byte
+	userID         string
+	workspaceID    string
+	credentialHash string
 
 	// canReceiveWorkspaceEvents is intentionally evaluated when subscribing
 	// and when fanning out. The latter revokes a pre-existing connection after
@@ -289,7 +294,7 @@ type Hub struct {
 	rooms      map[scopeKey]map[*Client]bool
 	clients    map[*Client]bool // every connected client (used by global Broadcast and snapshots)
 	broadcast  chan []byte
-	register   chan *Client
+	register   chan registerRequest
 	unregister chan *Client
 	mu         sync.RWMutex
 
@@ -300,13 +305,18 @@ type Hub struct {
 	onLastSubscriber  SubscriptionCallback
 }
 
+type registerRequest struct {
+	client *Client
+	done   chan struct{}
+}
+
 // NewHub creates a new Hub instance.
 func NewHub() *Hub {
 	return &Hub{
 		rooms:      make(map[scopeKey]map[*Client]bool),
 		clients:    make(map[*Client]bool),
 		broadcast:  make(chan []byte),
-		register:   make(chan *Client),
+		register:   make(chan registerRequest),
 		unregister: make(chan *Client),
 	}
 }
@@ -332,7 +342,8 @@ func (h *Hub) SetSubscriptionCallbacks(onFirst, onLast SubscriptionCallback) {
 func (h *Hub) Run() {
 	for {
 		select {
-		case client := <-h.register:
+		case request := <-h.register:
+			client := request.client
 			h.mu.Lock()
 			h.clients[client] = true
 			total := len(h.clients)
@@ -349,6 +360,7 @@ func (h *Hub) Run() {
 				h.subscribe(client, ScopeUser, client.userID)
 			}
 			slog.Info("ws client connected", "workspace_id", client.workspaceID, "user_id", client.userID, "total_clients", total)
+			close(request.done)
 
 		case client := <-h.unregister:
 			h.removeClient(client)
@@ -595,6 +607,39 @@ func (h *Hub) SendToUser(userID string, message []byte, excludeWorkspace ...stri
 	h.fanoutUser(userID, message, exclude, "")
 }
 
+// DisconnectCredentialHash closes connections authenticated by one credential.
+func (h *Hub) DisconnectCredentialHash(hash string) {
+	if hash == "" {
+		return
+	}
+	h.mu.RLock()
+	clients := make([]*Client, 0)
+	for client := range h.clients {
+		if client.credentialHash == hash {
+			clients = append(clients, client)
+		}
+	}
+	h.mu.RUnlock()
+	for _, client := range clients {
+		_ = client.conn.Close()
+	}
+}
+
+// DisconnectUserWorkspace closes only the removed member's connections to the workspace.
+func (h *Hub) DisconnectUserWorkspace(userID, workspaceID string) {
+	h.mu.RLock()
+	clients := make([]*Client, 0)
+	for client := range h.clients {
+		if client.userID == userID && client.workspaceID == workspaceID {
+			clients = append(clients, client)
+		}
+	}
+	h.mu.RUnlock()
+	for _, client := range clients {
+		_ = client.conn.Close()
+	}
+}
+
 // Broadcast sends a message to every connected client (daemon events).
 func (h *Hub) Broadcast(message []byte) {
 	h.broadcast <- message
@@ -695,6 +740,12 @@ func (h *Hub) Snapshot() map[string]any {
 
 // authenticateToken validates a JWT or PAT string and returns the user ID.
 func authenticateToken(tokenStr string, pr PATResolver, ctx context.Context) (string, string) {
+	if auth.HasTokenWhitespace(tokenStr) {
+		return "", `{"error":"invalid token"}`
+	}
+	if checker, ok := pr.(AuthTokenRevocationChecker); ok && checker.IsAuthTokenRevoked(ctx, tokenStr) {
+		return "", `{"error":"invalid token"}`
+	}
 	if strings.HasPrefix(tokenStr, "mul_") {
 		if pr == nil {
 			return "", `{"error":"invalid token"}`
@@ -706,12 +757,15 @@ func authenticateToken(tokenStr string, pr PATResolver, ctx context.Context) (st
 		return uid, ""
 	}
 
+	if checker, ok := pr.(AuthTokenRevocationChecker); ok && checker.IsAuthTokenRevoked(ctx, tokenStr) {
+		return "", `{"error":"invalid token"}`
+	}
 	token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (any, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, jwt.ErrSignatureInvalid
 		}
 		return auth.JWTSecret(), nil
-	})
+	}, jwt.WithStrictDecoding())
 	if err != nil || !token.Valid {
 		return "", `{"error":"invalid token"}`
 	}
@@ -789,6 +843,8 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 	}
 
 	var userID string
+	var credentialHash string
+	var credentialToken string
 	if cookie, err := r.Cookie(auth.AuthCookieName); err == nil && cookie.Value != "" {
 		uid, errMsg := authenticateToken(cookie.Value, pr, r.Context())
 		if errMsg != "" {
@@ -800,6 +856,8 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 			return
 		}
 		userID = uid
+		credentialHash = auth.HashToken(cookie.Value)
+		credentialToken = cookie.Value
 	}
 
 	conn, err := upgrader.Upgrade(w, r, nil)
@@ -829,6 +887,8 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 			return
 		}
 		userID = uid
+		credentialHash = auth.HashToken(tokenStr)
+		credentialToken = tokenStr
 
 		if !writeWSAuthFrame(
 			conn,
@@ -863,9 +923,21 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 		send:                      make(chan []byte, 256),
 		userID:                    userID,
 		workspaceID:               workspaceID,
+		credentialHash:            credentialHash,
 		canReceiveWorkspaceEvents: mc.CanReceiveWorkspaceEvents,
 	}
-	hub.register <- client
+	registered := make(chan struct{})
+	hub.register <- registerRequest{client: client, done: registered}
+	<-registered
+	if credentialHash != "" {
+		uid, errMsg := authenticateToken(credentialToken, pr, r.Context())
+		if errMsg != "" || uid != userID || !mc.IsMember(r.Context(), userID, workspaceID) {
+			// The pumps have not started, so nothing else removes this client.
+			hub.unregister <- client
+			_ = conn.Close()
+			return
+		}
+	}
 
 	go client.writePump()
 	go client.readPump()

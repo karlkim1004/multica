@@ -90,6 +90,22 @@ func TestDaemonAuth_PATCacheHit(t *testing.T) {
 	}
 }
 
+func TestDaemonAuth_RejectsWhitespaceJWTVariant(t *testing.T) {
+	token := generateToken(validClaims(), auth.JWTSecret())
+	handler := DaemonAuth(nil, nil, nil, nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, variant := range []string{token + "\n", token + "\r\n", token[:len(token)-5] + "\n" + token[len(token)-5:]} {
+		req := httptest.NewRequest(http.MethodGet, "/api/daemon/runtimes", nil)
+		req.Header.Set("Authorization", "Bearer "+variant)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("whitespace JWT variant status=%d, want 401", w.Code)
+		}
+	}
+}
+
 func TestDaemonAuth_MissingAuth(t *testing.T) {
 	mw := DaemonAuth(nil, nil, nil, nil)
 	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -284,7 +300,6 @@ func TestDaemonAuth_MCN_FleetUnreachable(t *testing.T) {
 		t.Fatalf("expected 503 when fleet is unavailable, got %d", w.Code)
 	}
 }
-
 
 // TestDaemonAuth_MCN_OwnerNotInLocalDB pins the new owner-existence
 // guard end-to-end through the middleware. Cloud verifies the token

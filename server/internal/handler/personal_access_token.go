@@ -280,6 +280,12 @@ func (h *Handler) RevokePersonalAccessToken(w http.ResponseWriter, r *http.Reque
 		// Drop the cache entry immediately so the revocation takes effect
 		// before the TTL would otherwise expire the cached lookup.
 		h.PATCache.Invalidate(r.Context(), hash)
+		if h.Hub != nil {
+			h.Hub.DisconnectCredentialHash(hash)
+		}
+		if h.DaemonHub != nil {
+			h.DaemonHub.DisconnectCredentialHash(hash)
+		}
 	case errors.Is(err, pgx.ErrNoRows):
 		// Avoid revealing another user's token identifiers. This user cannot
 		// revoke the row, and no cache entry needs invalidation.

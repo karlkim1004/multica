@@ -78,6 +78,10 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 				http.Error(w, `{"error":"missing authorization"}`, http.StatusUnauthorized)
 				return
 			}
+			if auth.HasTokenWhitespace(tokenString) {
+				http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+				return
+			}
 
 			// Cookie-based auth requires CSRF validation for state-changing methods.
 			if fromCookie && !auth.ValidateCSRF(r) {
@@ -294,12 +298,24 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 			}
 
 			// JWT
+			if queries != nil {
+				revoked, revokeErr := queries.IsAuthTokenRevoked(r.Context(), auth.HashToken(tokenString))
+				if revokeErr != nil {
+					slog.Warn("auth: token revocation lookup failed", "path", r.URL.Path, "error", revokeErr)
+					http.Error(w, `{"error":"authentication unavailable"}`, http.StatusServiceUnavailable)
+					return
+				}
+				if revoked {
+					http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+					return
+				}
+			}
 			token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
 				if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 					return nil, jwt.ErrSignatureInvalid
 				}
 				return auth.JWTSecret(), nil
-			})
+			}, jwt.WithStrictDecoding())
 			if err != nil || !token.Valid {
 				slog.Warn("auth: invalid token", "path", r.URL.Path, "error", err)
 				http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)

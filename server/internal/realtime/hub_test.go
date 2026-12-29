@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -101,6 +102,82 @@ func TestHandleWebSocket_LoginCookie(t *testing.T) {
 			}
 			defer resp.Body.Close()
 		})
+	}
+}
+
+func TestHandleWebSocketRejectsWhitespaceInFirstMessageToken(t *testing.T) {
+	_, server := newTestHub(t)
+	defer server.Close()
+	token := makeTestToken(t)
+	variants := map[string]string{
+		"lf-suffix":   token + "\n",
+		"crlf-suffix": token + "\r\n",
+		"mid-lf":      token[:len(token)-5] + "\n" + token[len(token)-5:],
+	}
+	for name, variant := range variants {
+		t.Run(name, func(t *testing.T) {
+			url := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws?workspace_id=" + testWorkspaceID
+			conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.WriteJSON(map[string]any{"type": "auth", "payload": map[string]string{"token": variant}}); err != nil {
+				t.Fatal(err)
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+			_, body, err := conn.ReadMessage()
+			if err != nil {
+				t.Fatalf("expected explicit auth error frame: %v", err)
+			}
+			if strings.Contains(string(body), `"type":"auth_ack"`) {
+				t.Fatalf("whitespace JWT variant was accepted: %s", body)
+			}
+			if !strings.Contains(string(body), "invalid token") {
+				t.Fatalf("expected invalid token auth frame, got %s", body)
+			}
+		})
+	}
+}
+
+func TestDisconnectCredentialHashClosesConnection(t *testing.T) {
+	hub, server := newTestHub(t)
+	defer server.Close()
+	token := makeTestToken(t)
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/ws?workspace_id="+testWorkspaceID, http.Header{"Cookie": {auth.AuthCookieName + "=" + token}})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer conn.Close()
+	defer resp.Body.Close()
+	deadline := time.Now().Add(time.Second)
+	matched := false
+	for time.Now().Before(deadline) && !matched {
+		hub.mu.RLock()
+		for client := range hub.clients {
+			matched = matched || client.credentialHash == auth.HashToken(token)
+		}
+		hub.mu.RUnlock()
+		if !matched {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if !matched {
+		t.Fatal("authenticated credential hash was not registered")
+	}
+
+	started := time.Now()
+	hub.DisconnectCredentialHash(auth.HashToken(token))
+	_ = conn.SetReadDeadline(started.Add(time.Second))
+	_, _, err = conn.ReadMessage()
+	if err == nil {
+		t.Fatal("connection remained open")
+	}
+	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatalf("read timed out instead of observing close: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("disconnect took %s", elapsed)
 	}
 }
 
@@ -591,5 +668,49 @@ func TestCheckOrigin(t *testing.T) {
 				t.Fatalf("checkOrigin(host=%q, origin=%q, X-Forwarded-Host=%q, remoteAddr=%q) = %v, want %v", tc.host, tc.origin, tc.fwdHost, tc.remoteAddr, got, tc.want)
 			}
 		})
+	}
+}
+
+// singlePassMembership allows the first membership check and denies later ones,
+// so access changes between the handshake and the check after registration.
+type singlePassMembership struct{ calls atomic.Int32 }
+
+func (m *singlePassMembership) IsMember(context.Context, string, string) bool {
+	return m.calls.Add(1) == 1
+}
+
+func (m *singlePassMembership) CanReceiveWorkspaceEvents(context.Context, string, string) bool {
+	return true
+}
+
+func TestHandleWebSocket_ClosedAfterRegistrationIsUnregistered(t *testing.T) {
+	checker := &singlePassMembership{}
+	hub, server := newTestHubWithMembershipChecker(t, checker)
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws?workspace_id=test-workspace"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Cookie": {auth.AuthCookieName + "=" + makeTestToken(t)}})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	if _, _, err := conn.ReadMessage(); err == nil {
+		t.Fatal("connection stayed open after membership ended")
+	} else if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Fatalf("connection was not closed: %v", err)
+	}
+	if got := checker.calls.Load(); got < 2 {
+		t.Fatalf("membership checked %d times, want a check after registration", got)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for hub.Snapshot()["connections"].(int) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("closed connection is still registered: %v", hub.Snapshot())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

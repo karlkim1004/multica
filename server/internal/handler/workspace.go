@@ -589,6 +589,9 @@ func (h *Handler) UpdateMember(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.MembershipCache.Invalidate(r.Context(), uuidToString(target.UserID), workspaceID)
+	if canOperateDaemon(target) && !canOperateDaemon(updatedMember) && h.DaemonHub != nil {
+		h.DaemonHub.DisconnectUserWorkspace(uuidToString(target.UserID), workspaceID)
+	}
 
 	user, err := h.Queries.GetUser(r.Context(), updatedMember.UserID)
 	if err != nil {
@@ -648,6 +651,9 @@ func (h *Handler) DeleteMember(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.MembershipCache.Invalidate(r.Context(), uuidToString(target.UserID), workspaceID)
+	if h.Hub != nil {
+		h.Hub.DisconnectUserWorkspace(uuidToString(target.UserID), workspaceID)
+	}
 
 	wsIDStr := uuidToString(requester.WorkspaceID)
 	logRevocation(result, wsIDStr, uuidToString(target.UserID))
@@ -659,6 +665,9 @@ func (h *Handler) DeleteMember(w http.ResponseWriter, r *http.Request) {
 		"workspace_id": wsIDStr,
 		"user_id":      uuidToString(target.UserID),
 	})
+	if h.DaemonHub != nil {
+		h.DaemonHub.DisconnectUserWorkspace(uuidToString(target.UserID), wsIDStr)
+	}
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -690,6 +699,9 @@ func (h *Handler) LeaveWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.MembershipCache.Invalidate(r.Context(), uuidToString(member.UserID), workspaceID)
+	if h.Hub != nil {
+		h.Hub.DisconnectUserWorkspace(uuidToString(member.UserID), workspaceID)
+	}
 
 	userID := requestUserID(r)
 	logRevocation(result, workspaceID, uuidToString(member.UserID))
@@ -701,6 +713,9 @@ func (h *Handler) LeaveWorkspace(w http.ResponseWriter, r *http.Request) {
 		"workspace_id": workspaceID,
 		"user_id":      uuidToString(member.UserID),
 	})
+	if h.DaemonHub != nil {
+		h.DaemonHub.DisconnectUserWorkspace(uuidToString(member.UserID), workspaceID)
+	}
 
 	w.WriteHeader(http.StatusNoContent)
 }

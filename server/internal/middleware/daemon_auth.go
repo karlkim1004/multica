@@ -97,6 +97,10 @@ func DaemonAuth(queries *db.Queries, patCache *auth.PATCache, daemonCache *auth.
 			}
 
 			tokenString := strings.TrimPrefix(authHeader, "Bearer ")
+			if auth.HasTokenWhitespace(tokenString) {
+				writeError(w, http.StatusUnauthorized, "invalid token")
+				return
+			}
 			if tokenString == authHeader {
 				slog.Debug("daemon_auth: invalid format", "path", r.URL.Path)
 				writeError(w, http.StatusUnauthorized, "invalid authorization format")
@@ -231,12 +235,21 @@ func DaemonAuth(queries *db.Queries, patCache *auth.PATCache, daemonCache *auth.
 			}
 
 			// Fallback: JWT tokens.
+			if queries == nil {
+				writeError(w, http.StatusUnauthorized, "invalid token")
+				return
+			}
+			revoked, revokeErr := queries.IsAuthTokenRevoked(r.Context(), auth.HashToken(tokenString))
+			if revokeErr != nil || revoked {
+				writeError(w, http.StatusUnauthorized, "invalid token")
+				return
+			}
 			token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
 				if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 					return nil, jwt.ErrSignatureInvalid
 				}
 				return auth.JWTSecret(), nil
-			})
+			}, jwt.WithStrictDecoding())
 			if err != nil || !token.Valid {
 				slog.Warn("daemon_auth: invalid token", "path", r.URL.Path, "error", err)
 				writeError(w, http.StatusUnauthorized, "invalid token")

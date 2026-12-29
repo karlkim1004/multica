@@ -6,10 +6,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/multica-ai/multica/server/internal/daemonws"
 )
 
 func TestCreateWorkspace_RejectsReservedSlug(t *testing.T) {
@@ -527,6 +533,72 @@ VALUES ($1, $2, $3, now() + interval '1 day')
 		TaskID:       taskID,
 		DaemonID:     daemonID,
 		TokenHash:    tokenHash,
+	}
+}
+
+func TestUpdateMember_DemotingAdminClosesDaemonWebSocket(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+
+	for _, role := range []string{"member", "super_user", "general_user"} {
+		t.Run(role, func(t *testing.T) { assertDemotionClosesDaemonWebSocket(t, role) })
+	}
+}
+
+func assertDemotionClosesDaemonWebSocket(t *testing.T, role string) {
+	t.Helper()
+
+	fx := setupRevocationFixture(t, "handler-tests-demote-admin", "daemon-demote-admin")
+	if _, err := testPool.Exec(context.Background(), `UPDATE member SET role = 'admin' WHERE id = $1`, fx.MemberID); err != nil {
+		t.Fatalf("set target role to admin: %v", err)
+	}
+
+	hub := daemonws.NewHub()
+	previousHub := testHandler.DaemonHub
+	testHandler.DaemonHub = hub
+	t.Cleanup(func() { testHandler.DaemonHub = previousHub })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.HandleWebSocket(w, r, daemonws.ClientIdentity{
+			UserID:      fx.TargetUserID,
+			WorkspaceID: fx.WorkspaceID,
+			RuntimeIDs:  []string{fx.RuntimeID},
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial daemon websocket: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	deadline := time.Now().Add(time.Second)
+	for hub.RuntimeConnectionCount(fx.RuntimeID) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("daemon websocket was not registered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	w := httptest.NewRecorder()
+	req := newRequest(http.MethodPatch, "/api/workspaces/"+fx.WorkspaceID+"/members/"+fx.MemberID, map[string]string{"role": role})
+	req = withURLParams(req, "id", fx.WorkspaceID, "memberId", fx.MemberID)
+	testHandler.UpdateMember(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("UpdateMember: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("set websocket read deadline: %v", err)
+	}
+	_, _, err = conn.ReadMessage()
+	if err == nil {
+		t.Fatal("daemon websocket remained open after admin demotion")
+	}
+	if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		t.Fatalf("daemon websocket read timed out instead of being closed: %v", err)
 	}
 }
 

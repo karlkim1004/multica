@@ -118,6 +118,22 @@ func TestAuth_NoBearerPrefix(t *testing.T) {
 	}
 }
 
+func TestAuth_RejectsWhitespaceJWTVariant(t *testing.T) {
+	token := generateToken(validClaims(), auth.JWTSecret())
+	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, variant := range []string{token + "\n", token + "\r\n", token[:len(token)-5] + "\n" + token[len(token)-5:]} {
+		req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+		req.Header.Set("Authorization", "Bearer "+variant)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("whitespace JWT variant status=%d, want 401", w.Code)
+		}
+	}
+}
+
 func TestAuth_InvalidToken(t *testing.T) {
 	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatal("next handler should not be called")

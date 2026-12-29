@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -99,6 +100,289 @@ func TestMain(m *testing.M) {
 	testServer.Close()
 	pool.Close()
 	os.Exit(code)
+}
+
+func TestLogoutRevokesCookieAndBearerJWTsAndClosesWebSockets(t *testing.T) {
+	for _, useBearer := range []bool{false, true} {
+		label := "cookie"
+		if useBearer {
+			label = "bearer"
+		}
+		t.Run(label, func(t *testing.T) {
+			token, err := generateTestJWT(testUserID, integrationTestEmail, integrationTestName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherToken, err := generateTestJWT(testUserID, integrationTestEmail, integrationTestName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForNoHubConnections(t)
+			wsURL := "ws" + strings.TrimPrefix(testServer.URL, "http") + "/ws?workspace_id=" + testWorkspaceID
+			conn, resp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Cookie": {auth.AuthCookieName + "=" + token}})
+			if err != nil {
+				t.Fatalf("websocket connect: %v", err)
+			}
+			defer conn.Close()
+			defer resp.Body.Close()
+			otherConn := connectRevocationWS(t, otherToken, testWorkspaceID)
+			defer otherConn.Close()
+			waitForHubConnections(t, 2)
+
+			req, err := http.NewRequest(http.MethodPost, testServer.URL+"/auth/logout", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if useBearer {
+				req.Header.Set("Authorization", "Bearer "+token)
+			} else {
+				req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: token})
+			}
+			started := time.Now()
+			logoutResp, err := http.DefaultClient.Do(req)
+			responseElapsed := time.Since(started)
+			if err != nil {
+				t.Fatalf("logout request: %v", err)
+			}
+			logoutResp.Body.Close()
+			if logoutResp.StatusCode != http.StatusOK {
+				t.Fatalf("logout status=%d, want 200", logoutResp.StatusCode)
+			}
+
+			_ = conn.SetReadDeadline(started.Add(2 * time.Second))
+			_, _, err = conn.ReadMessage()
+			closeElapsed := time.Since(started)
+			if err == nil {
+				t.Fatal("websocket remained open after logout")
+			}
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				t.Fatalf("read timed out instead of observing close: %v", err)
+			}
+			if closeElapsed > 2*time.Second {
+				t.Fatalf("websocket close took %s", closeElapsed)
+			}
+			expectWebSocketStillOpen(t, otherConn)
+
+			apiReq, _ := http.NewRequest(http.MethodGet, testServer.URL+"/api/me", nil)
+			apiReq.Header.Set("Authorization", "Bearer "+token)
+			apiResp, err := http.DefaultClient.Do(apiReq)
+			if err != nil {
+				t.Fatalf("request with logged-out JWT: %v", err)
+			}
+			apiResp.Body.Close()
+			if apiResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("revoked bearer status=%d, want 401", apiResp.StatusCode)
+			}
+			otherReq, _ := http.NewRequest(http.MethodGet, testServer.URL+"/api/me", nil)
+			otherReq.Header.Set("Authorization", "Bearer "+otherToken)
+			otherResp, err := http.DefaultClient.Do(otherReq)
+			if err != nil {
+				t.Fatalf("request with other-device JWT: %v", err)
+			}
+			otherResp.Body.Close()
+			if otherResp.StatusCode != http.StatusOK {
+				t.Fatalf("other-device JWT status=%d, want 200", otherResp.StatusCode)
+			}
+			t.Logf("logout HTTP %d in %s; WebSocket closed in %s", logoutResp.StatusCode, responseElapsed, closeElapsed)
+		})
+	}
+}
+
+func TestLogoutRejectsInvalidTokenAndClearsCookie(t *testing.T) {
+	expired, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": testUserID,
+		"exp": time.Now().Add(-time.Minute).Unix(),
+	}).SignedString(auth.JWTSecret())
+	if err != nil {
+		t.Fatalf("sign expired JWT: %v", err)
+	}
+
+	for _, tc := range []struct{ name, token string }{
+		{name: "malformed", token: "not-a-jwt"},
+		{name: "expired", token: expired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, testServer.URL+"/auth/logout", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: tc.token})
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("logout request: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("logout status=%d, want 401", resp.StatusCode)
+			}
+			for _, cookie := range resp.Cookies() {
+				if cookie.Name == auth.AuthCookieName && cookie.MaxAge < 0 {
+					return
+				}
+			}
+			t.Fatalf("logout response did not clear %s cookie", auth.AuthCookieName)
+		})
+	}
+}
+
+func TestAnonymousPublicRoutes(t *testing.T) {
+	for _, tc := range []struct{ path, reason string }{
+		{"/health", "process liveness"},
+		{"/readyz", "database/service readiness"},
+		{"/healthz", "readiness compatibility alias"},
+		{"/api/config", "public client bootstrap configuration"},
+	} {
+		resp, err := http.Get(testServer.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("anonymous GET %s status=%d, want 200 (%s)", tc.path, resp.StatusCode, tc.reason)
+		}
+		t.Logf("anonymous GET %s -> %d; public reason: %s", tc.path, resp.StatusCode, tc.reason)
+	}
+}
+
+func TestDeleteMemberClosesOnlyThatWorkspaceConnection(t *testing.T) {
+	userID, memberID, otherWorkspaceID, token := setupRevocationMember(t)
+	baseline := testHub.Snapshot()["connections"].(int)
+	mainConn := connectRevocationWS(t, token, testWorkspaceID)
+	defer mainConn.Close()
+	otherConn := connectRevocationWS(t, token, otherWorkspaceID)
+	defer otherConn.Close()
+	waitForHubConnections(t, baseline+2)
+
+	started := time.Now()
+	resp := authRequest(t, http.MethodDelete, "/api/workspaces/"+testWorkspaceID+"/members/"+memberID, nil)
+	responseElapsed := time.Since(started)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete member status=%d, want 204", resp.StatusCode)
+	}
+	closeElapsed := expectWebSocketClosed(t, mainConn, started)
+	expectWebSocketStillOpen(t, otherConn)
+	t.Logf("member delete HTTP %d in %s; target workspace closed in %s; other workspace remained connected", resp.StatusCode, responseElapsed, closeElapsed)
+	_ = userID
+}
+
+func TestLeaveWorkspaceClosesOnlyThatWorkspaceConnection(t *testing.T) {
+	_, _, otherWorkspaceID, token := setupRevocationMember(t)
+	baseline := testHub.Snapshot()["connections"].(int)
+	mainConn := connectRevocationWS(t, token, testWorkspaceID)
+	defer mainConn.Close()
+	otherConn := connectRevocationWS(t, token, otherWorkspaceID)
+	defer otherConn.Close()
+	waitForHubConnections(t, baseline+2)
+
+	started := time.Now()
+	req, err := http.NewRequest(http.MethodPost, testServer.URL+"/api/workspaces/"+testWorkspaceID+"/leave", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	responseElapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("leave workspace: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("leave status=%d, want 204", resp.StatusCode)
+	}
+	closeElapsed := expectWebSocketClosed(t, mainConn, started)
+	expectWebSocketStillOpen(t, otherConn)
+	t.Logf("workspace leave HTTP %d in %s; target workspace closed in %s; other workspace remained connected", resp.StatusCode, responseElapsed, closeElapsed)
+}
+
+func setupRevocationMember(t *testing.T) (userID, memberID, otherWorkspaceID, token string) {
+	t.Helper()
+	ctx := context.Background()
+	email := uuid.NewString() + "@revocation-test.invalid"
+	if err := testPool.QueryRow(ctx, `INSERT INTO "user" (name, email) VALUES ('revocation test', $1) RETURNING id`, email).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	workspaceSlug := "revocation-" + uuid.NewString()
+	if err := testPool.QueryRow(ctx, `INSERT INTO workspace (name, slug, description) VALUES ('revocation test', $1, '') RETURNING id`, workspaceSlug).Scan(&otherWorkspaceID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testPool.Exec(ctx, `INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'owner'), ($1, $3, 'member')`, otherWorkspaceID, testUserID, userID); err != nil {
+		t.Fatal(err)
+	}
+	if err := testPool.QueryRow(ctx, `INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'member') RETURNING id`, testWorkspaceID, userID).Scan(&memberID); err != nil {
+		t.Fatal(err)
+	}
+	token, err := generateTestJWT(userID, email, "revocation test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(ctx, `DELETE FROM workspace WHERE id = $1`, otherWorkspaceID)
+		_, _ = testPool.Exec(ctx, `DELETE FROM "user" WHERE id = $1`, userID)
+	})
+	return
+}
+
+func connectRevocationWS(t *testing.T, token, workspaceID string) *websocket.Conn {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(testServer.URL, "http") + "/ws?workspace_id=" + workspaceID
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Cookie": {auth.AuthCookieName + "=" + token}})
+	if err != nil {
+		t.Fatalf("websocket connect workspace %s: %v", workspaceID, err)
+	}
+	resp.Body.Close()
+	return conn
+}
+
+func waitForHubConnections(t *testing.T, count int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if testHub.Snapshot()["connections"].(int) >= count {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("hub did not reach %d connections: %v", count, testHub.Snapshot())
+}
+
+func waitForNoHubConnections(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if testHub.Snapshot()["connections"].(int) == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("hub did not drain previous connections: %v", testHub.Snapshot())
+}
+
+func expectWebSocketClosed(t *testing.T, conn *websocket.Conn, started time.Time) time.Duration {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err := conn.ReadMessage()
+	if err == nil {
+		t.Fatal("websocket remained open")
+	}
+	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatalf("read timed out instead of observing close: %v", err)
+	}
+	elapsed := time.Since(started)
+	if elapsed > 2*time.Second {
+		t.Fatalf("websocket close took %s", elapsed)
+	}
+	return elapsed
+}
+
+func expectWebSocketStillOpen(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	_, _, err := conn.ReadMessage()
+	timeout, ok := err.(net.Error)
+	if !ok || !timeout.Timeout() {
+		t.Fatalf("unrelated workspace connection error=%v, want read timeout with live connection", err)
+	}
 }
 
 func TestDeleteMemberClosesWorkspaceWebSocket(t *testing.T) {
@@ -774,6 +1058,7 @@ func readJSON(t *testing.T, resp *http.Response, v any) {
 func generateTestJWT(userID, email, name string) (string, error) {
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub":   userID,
+		"jti":   uuid.NewString(),
 		"email": email,
 		"name":  name,
 		"exp":   time.Now().Add(72 * time.Hour).Unix(),

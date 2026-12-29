@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/daemonws"
 	"github.com/multica-ai/multica/server/internal/middleware"
 )
@@ -46,13 +47,23 @@ func (h *Handler) DaemonWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.DaemonHub.HandleWebSocket(w, r, daemonws.ClientIdentity{
-		DaemonID:      middleware.DaemonIDFromContext(r.Context()),
-		UserID:        requestUserID(r),
-		WorkspaceID:   primaryWorkspaceID,
-		WorkspaceIDs:  workspaceIDs,
-		RuntimeIDs:    runtimeIDs,
-		ClientVersion: r.Header.Get("X-Client-Version"),
+		DaemonID:       middleware.DaemonIDFromContext(r.Context()),
+		UserID:         requestUserID(r),
+		WorkspaceID:    primaryWorkspaceID,
+		WorkspaceIDs:   workspaceIDs,
+		RuntimeIDs:     runtimeIDs,
+		ClientVersion:  r.Header.Get("X-Client-Version"),
+		CredentialHash: daemonCredentialHash(r),
 	})
+}
+
+func daemonCredentialHash(r *http.Request) string {
+	const prefix = "Bearer "
+	value := r.Header.Get("Authorization")
+	if !strings.HasPrefix(value, prefix) {
+		return ""
+	}
+	return auth.HashToken(strings.TrimSpace(strings.TrimPrefix(value, prefix)))
 }
 
 func parseRuntimeIDs(r *http.Request) []string {
