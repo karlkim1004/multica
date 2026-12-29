@@ -169,36 +169,54 @@ async function refuse(request: Request): Promise<Response | null> {
 	if (isTrustedRelay(request)) return null;
 	const cookie = request.headers.get("cookie") ?? "";
 	const authorization = request.headers.get("authorization") ?? "";
-	const hasCookie = cookie.split(";").some((item) => item.trim().startsWith("multica_auth="));
-	const bearer = /^Bearer\s+(\S+)$/i.exec(authorization)?.[1];
-	if (!hasCookie && !bearer) return unauthorized();
+	if (/^Bearer\s+\S+$/i.test(authorization)) return refuseApp(authorization);
+	if (cookie.split(";").some((item) => item.trim().startsWith("multica_auth="))) return refuseUser(cookie);
+	return unauthorized();
+}
 
-	const expectedAccountId = bearer
-		? process.env.AIDO_ALLOWED_ACCOUNT_ID
-		: process.env.AIDO_ALLOWED_MULTICA_USER_ID;
-	if (!expectedAccountId) return unavailable();
-	const validationUrl = bearer
-		? process.env.AIDO_ACCOUNT_API_URL ? new URL("/api/v1/auth/me", process.env.AIDO_ACCOUNT_API_URL) : null
-		: process.env.MULTICA_BACKEND_URL ? new URL("/api/me", process.env.MULTICA_BACKEND_URL) : null;
-	if (!validationUrl) return unavailable();
+// The AIDO app sends its own credential; the AIDO server that issued it answers 200 to the owner's only.
+async function refuseApp(authorization: string): Promise<Response | null> {
+	const base = process.env.AIDO_API_URL;
+	if (!base) return unavailable();
 	try {
-		const response = await fetch(validationUrl, {
-			headers: bearer ? { authorization } : { cookie },
+		const response = await fetch(new URL(`/api/aido/service-access?service=${APP_SERVICE}`, base), {
+			headers: { authorization },
 			cache: "no-store",
+			redirect: "error",
+			signal: AbortSignal.timeout(5000),
+		});
+		if (response.status === 401) return unauthorized();
+		if (response.status === 403) return forbidden();
+		if (!response.ok) return unavailable();
+		// A 200 from some other page at a wrong address is not an approval.
+		const access = await response.json() as { service?: unknown } | null;
+		return access?.service === APP_SERVICE ? null : unavailable();
+	} catch {
+		return unavailable();
+	}
+}
+
+const APP_SERVICE = "usage-gauge";
+
+async function refuseUser(cookie: string): Promise<Response | null> {
+	const allowedId = process.env.AIDO_ALLOWED_MULTICA_USER_ID;
+	const base = process.env.MULTICA_BACKEND_URL;
+	if (!allowedId || !base) return unavailable();
+	try {
+		const response = await fetch(new URL("/api/me", base), {
+			headers: { cookie },
+			cache: "no-store",
+			redirect: "error",
 			signal: AbortSignal.timeout(5000),
 		});
 		if (response.status === 401) return unauthorized();
 		if (!response.ok) return unavailable();
-		const identity: unknown = await response.json();
-		const id = identity && typeof identity === "object" && "id" in identity
-			? String((identity as { id: unknown }).id)
-			: "";
-		if (!id) return unavailable();
-		if (id !== expectedAccountId) return forbidden();
+		const user = await response.json() as { id?: unknown } | null;
+		if (!user?.id) return unavailable();
+		return String(user.id) === allowedId ? null : forbidden();
 	} catch {
 		return unavailable();
 	}
-	return null;
 }
 
 export async function GET(request: Request) {
