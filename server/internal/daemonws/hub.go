@@ -457,7 +457,7 @@ func (h *Hub) DisconnectUserWorkspace(userID, workspaceID string) {
 	}
 }
 
-// DisconnectCredentialHash closes user-authenticated connections made with a credential.
+// DisconnectCredentialHash closes connections authenticated with the given credential hash.
 func (h *Hub) DisconnectCredentialHash(hash string) {
 	if h == nil || hash == "" {
 		return
