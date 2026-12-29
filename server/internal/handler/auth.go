@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/analytics"
 	"github.com/multica-ai/multica/server/internal/auth"
@@ -100,6 +101,7 @@ type LoginResponse struct {
 func (h *Handler) issueJWT(user db.User) (string, error) {
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub":   uuidToString(user.ID),
+		"jti":   uuid.NewString(),
 		"email": user.Email,
 		"name":  user.Name,
 		"exp":   time.Now().Add(auth.AuthTokenTTL()).Unix(),
@@ -441,8 +443,64 @@ func (h *Handler) IssueCliToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
+	tokenString := requestAuthToken(r)
+	unauthorized := func() {
+		auth.ClearAuthCookies(w)
+		http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+	}
+	if auth.HasTokenWhitespace(tokenString) {
+		unauthorized()
+		return
+	}
+	if tokenString != "" && !strings.HasPrefix(tokenString, "mul_") && !strings.HasPrefix(tokenString, "mcn_") && !strings.HasPrefix(tokenString, "mat_") {
+		parsed, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
+			if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+				return nil, jwt.ErrSignatureInvalid
+			}
+			return auth.JWTSecret(), nil
+		}, jwt.WithStrictDecoding())
+		if err != nil || parsed == nil || !parsed.Valid {
+			unauthorized()
+			return
+		}
+		claims, ok := parsed.Claims.(jwt.MapClaims)
+		if !ok {
+			unauthorized()
+			return
+		}
+		exp, expOK := claims["exp"].(float64)
+		if !expOK || time.Unix(int64(exp), 0).Before(time.Now()) {
+			unauthorized()
+			return
+		}
+		hash := auth.HashToken(tokenString)
+		if _, err := h.Queries.DeleteExpiredAuthTokenRevocations(r.Context()); err != nil {
+			http.Error(w, `{"error":"logout unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		if err := h.Queries.RevokeAuthToken(r.Context(), db.RevokeAuthTokenParams{TokenHash: hash, ExpiresAt: pgtype.Timestamptz{Time: time.Unix(int64(exp), 0), Valid: true}}); err != nil {
+			http.Error(w, `{"error":"logout unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		if h.Hub != nil {
+			h.Hub.DisconnectCredentialHash(hash)
+		}
+		if h.DaemonHub != nil {
+			h.DaemonHub.DisconnectCredentialHash(hash)
+		}
+	}
 	auth.ClearAuthCookies(w)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "logged out"})
+}
+
+func requestAuthToken(r *http.Request) string {
+	if value := r.Header.Get("Authorization"); strings.HasPrefix(value, "Bearer ") {
+		return strings.TrimPrefix(value, "Bearer ")
+	}
+	if c, err := r.Cookie(auth.AuthCookieName); err == nil {
+		return c.Value
+	}
+	return ""
 }
 
 func (h *Handler) UpdateMe(w http.ResponseWriter, r *http.Request) {

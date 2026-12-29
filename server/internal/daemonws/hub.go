@@ -21,8 +21,9 @@ const (
 
 // ClientIdentity captures the already-authenticated daemon connection scope.
 type ClientIdentity struct {
-	DaemonID string
-	UserID   string
+	DaemonID       string
+	UserID         string
+	CredentialHash string
 	// WorkspaceID is the legacy single-workspace scope used by older callers
 	// and daemon-token auth. New code should populate WorkspaceIDs from the
 	// runtime rows authorized for this connection.
@@ -421,6 +422,46 @@ func (h *Hub) WorkspaceConnectionCount(workspaceID string) int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return len(h.byWorkspace[workspaceID])
+}
+
+// DisconnectUserWorkspace closes user-authenticated daemon connections whose
+// authorized scope includes workspaceID. Dedicated daemon-token connections
+// have no UserID and are not affected.
+func (h *Hub) DisconnectUserWorkspace(userID, workspaceID string) {
+	if h == nil || userID == "" || workspaceID == "" {
+		return
+	}
+
+	h.mu.RLock()
+	connections := make([]*websocket.Conn, 0)
+	for c := range h.byWorkspace[workspaceID] {
+		if c.identity.UserID == userID {
+			connections = append(connections, c.conn)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, conn := range connections {
+		_ = conn.Close()
+	}
+}
+
+// DisconnectCredentialHash closes user-authenticated connections made with a credential.
+func (h *Hub) DisconnectCredentialHash(hash string) {
+	if h == nil || hash == "" {
+		return
+	}
+	h.mu.RLock()
+	connections := make([]*websocket.Conn, 0)
+	for c := range h.clients {
+		if c.identity.CredentialHash == hash {
+			connections = append(connections, c.conn)
+		}
+	}
+	h.mu.RUnlock()
+	for _, conn := range connections {
+		_ = conn.Close()
+	}
 }
 
 func (h *Hub) register(c *client) {

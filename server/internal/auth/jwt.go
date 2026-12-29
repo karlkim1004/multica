@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"unicode"
 )
 
 const defaultJWTSecret = "multica-dev-secret-change-in-production"
@@ -63,4 +64,15 @@ func GenerateAgentTaskToken() (string, error) {
 func HashToken(token string) string {
 	h := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(h[:])
+}
+
+// HasTokenWhitespace rejects alternate JWT spellings accepted by permissive
+// base64 decoders (for example CR/LF inserted into the signature).
+func HasTokenWhitespace(token string) bool {
+	for _, r := range token {
+		if unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
 }

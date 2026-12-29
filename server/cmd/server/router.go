@@ -1165,6 +1165,11 @@ func (pr *patResolver) ResolveToken(ctx context.Context, token string) (string, 
 	return userID, true
 }
 
+func (pr *patResolver) IsAuthTokenRevoked(ctx context.Context, token string) bool {
+	revoked, err := pr.queries.IsAuthTokenRevoked(ctx, auth.HashToken(token))
+	return err != nil || revoked
+}
+
 // parseUUID is a thin alias for util.MustParseUUID. Call sites here are all
 // internal round-trips of DB-sourced UUIDs (e.g. issue.ID, e.ActorID), so an
 // invalid value indicates a programming error and should panic loudly.
