@@ -37,9 +37,16 @@ import (
 // Daemon workspace ownership helpers
 // ---------------------------------------------------------------------------
 
+// canOperateDaemon reports whether a human credential may act as a daemon.
+// Daemon routes can move runtimes, claim work and read the context of any
+// task in the workspace, so they are reserved for workspace owners and admins.
+func canOperateDaemon(member db.Member) bool {
+	return roleAllowed(member.Role, RoleOwner, RoleAdmin)
+}
+
 // requireDaemonWorkspaceAccess verifies the caller has access to the given workspace.
 // For daemon tokens (mdt_), compares the token's workspace ID directly.
-// For PAT/JWT fallback, verifies user membership in the workspace.
+// For PAT/JWT fallback, requires the owner or admin role in the workspace.
 func (h *Handler) requireDaemonWorkspaceAccess(w http.ResponseWriter, r *http.Request, workspaceID string) bool {
 	if workspaceID == "" {
 		writeError(w, http.StatusNotFound, "not found")
@@ -56,13 +63,10 @@ func (h *Handler) requireDaemonWorkspaceAccess(w http.ResponseWriter, r *http.Re
 	}
 
 	// PAT/JWT fallback: resolve the member row even on a membership-cache hit.
-	// Daemon authority is a privileged capability (it can create runtimes and
-	// claim work), and the cache records membership but not role. A
-	// general_user must therefore not inherit daemon access from an earlier
-	// cache entry or from a role downgrade.
+	// The cache records membership but not role.
 	userID := requestUserID(r)
 	member, ok := h.requireWorkspaceMember(w, r, workspaceID, "not found")
-	if ok && effectiveMemberRole(member.Role) == RoleGeneralUser {
+	if ok && !canOperateDaemon(member) {
 		writeError(w, http.StatusForbidden, "insufficient permissions")
 		return false
 	}
@@ -156,15 +160,9 @@ func (h *Handler) verifyDaemonWorkspaceAccess(r *http.Request, workspaceID strin
 	if userID == "" {
 		return false
 	}
-	if h.MembershipCache.Get(r.Context(), userID, workspaceID) {
-		return true
-	}
-	_, err := h.getWorkspaceMember(r.Context(), userID, workspaceID)
-	if err != nil {
-		return false
-	}
-	h.MembershipCache.Set(r.Context(), userID, workspaceID)
-	return true
+	// Never answer from MembershipCache here: it does not record the role.
+	member, err := h.getWorkspaceMember(r.Context(), userID, workspaceID)
+	return err == nil && canOperateDaemon(member)
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +316,7 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		if effectiveMemberRole(member.Role) == RoleGeneralUser {
+		if !canOperateDaemon(member) {
 			writeError(w, http.StatusForbidden, "insufficient permissions")
 			return
 		}
@@ -1079,6 +1077,17 @@ func (h *Handler) HandleDaemonWSHeartbeat(ctx context.Context, identity daemonws
 	}
 	if !identity.AllowsWorkspace(uuidToString(rt.WorkspaceID)) {
 		return nil, fmt.Errorf("runtime not in connection workspace")
+	}
+	// A connection outlives role changes, so re-check the human behind it.
+	// mdt_ connections carry a daemon ID and are authorized by the token.
+	if identity.DaemonID == "" {
+		member, err := h.getWorkspaceMember(ctx, identity.UserID, uuidToString(rt.WorkspaceID))
+		if err != nil && !isNotFound(err) {
+			return nil, fmt.Errorf("get workspace member: %w", err)
+		}
+		if err != nil || !canOperateDaemon(member) {
+			return nil, fmt.Errorf("daemon access revoked")
+		}
 	}
 	ack, _, err := h.processHeartbeat(ctx, rt, supportsBatchImport)
 	return ack, err
@@ -3071,6 +3080,10 @@ func (h *Handler) ListTaskMessagesByUser(w http.ResponseWriter, r *http.Request)
 	wsID := h.TaskService.ResolveTaskWorkspaceID(r.Context(), task)
 	if wsID == "" || wsID != middleware.WorkspaceIDFromContext(r.Context()) {
 		writeError(w, http.StatusNotFound, "task not found")
+		return
+	}
+
+	if !h.requireChatTaskReader(w, r, task, wsID) {
 		return
 	}
 
