@@ -46,7 +46,7 @@ func (h *Handler) DaemonWebSocket(w http.ResponseWriter, r *http.Request) {
 		primaryWorkspaceID = workspaceIDs[0]
 	}
 
-	h.DaemonHub.HandleWebSocket(w, r, daemonws.ClientIdentity{
+	identity := daemonws.ClientIdentity{
 		DaemonID:       middleware.DaemonIDFromContext(r.Context()),
 		UserID:         requestUserID(r),
 		WorkspaceID:    primaryWorkspaceID,
@@ -54,7 +54,47 @@ func (h *Handler) DaemonWebSocket(w http.ResponseWriter, r *http.Request) {
 		RuntimeIDs:     runtimeIDs,
 		ClientVersion:  r.Header.Get("X-Client-Version"),
 		CredentialHash: daemonCredentialHash(r),
+	}
+	h.DaemonHub.HandleAuthorizedWebSocket(w, r, identity, func() bool {
+		return h.daemonWebSocketAuthorized(r, identity)
 	})
+}
+
+func (h *Handler) daemonWebSocketAuthorized(r *http.Request, identity daemonws.ClientIdentity) bool {
+	ctx := r.Context()
+	if identity.CredentialHash == "" {
+		return false
+	}
+
+	switch middleware.DaemonAuthPathFromContext(ctx) {
+	case middleware.DaemonAuthPathJWT:
+		revoked, err := h.Queries.IsAuthTokenRevoked(ctx, identity.CredentialHash)
+		if err != nil || revoked {
+			return false
+		}
+	case middleware.DaemonAuthPathPAT:
+		pat, err := h.Queries.GetPersonalAccessTokenByHash(ctx, identity.CredentialHash)
+		if err != nil || pat.IsExternalRelay || uuidToString(pat.UserID) != identity.UserID {
+			return false
+		}
+	case middleware.DaemonAuthPathDaemonToken:
+		token, err := h.Queries.GetDaemonTokenByHash(ctx, identity.CredentialHash)
+		if err != nil || token.DaemonID != identity.DaemonID ||
+			uuidToString(token.WorkspaceID) != middleware.DaemonWorkspaceIDFromContext(ctx) {
+			return false
+		}
+	case middleware.DaemonAuthPathCloudPAT:
+		// Fleet owns cloud credential validation. Recheck local membership below.
+	default:
+		return false
+	}
+
+	for _, workspaceID := range identity.WorkspaceIDs {
+		if !h.verifyDaemonWorkspaceAccess(r, workspaceID) {
+			return false
+		}
+	}
+	return true
 }
 
 func daemonCredentialHash(r *http.Request) string {
