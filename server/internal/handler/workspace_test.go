@@ -647,6 +647,81 @@ func assertRevoked(t *testing.T, fx revocationFixture) {
 	}
 }
 
+// connectRevocationDaemons represents two token-authenticated daemons in the
+// same workspace. Daemon-token identities carry a hash and no user ID.
+func connectRevocationDaemons(t *testing.T, fx revocationFixture) func() {
+	t.Helper()
+
+	hub := daemonws.NewHub()
+	previousHub := testHandler.DaemonHub
+	testHandler.DaemonHub = hub
+	t.Cleanup(func() { testHandler.DaemonHub = previousHub })
+
+	otherRuntimeID := fx.RuntimeID + "-other"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		runtimeID, hash := fx.RuntimeID, fx.TokenHash
+		if r.URL.Path == "/other" {
+			runtimeID, hash = otherRuntimeID, "other-member-token-hash"
+		}
+		hub.HandleWebSocket(w, r, daemonws.ClientIdentity{
+			WorkspaceID:    fx.WorkspaceID,
+			RuntimeIDs:     []string{runtimeID},
+			CredentialHash: hash,
+		})
+	}))
+	t.Cleanup(server.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	dial := func(path string) *websocket.Conn {
+		t.Helper()
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL+path, nil)
+		if err != nil {
+			t.Fatalf("dial daemon websocket: %v", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	target := dial("/target")
+	dial("/other")
+
+	waitForCount := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for {
+			got := hub.WorkspaceConnectionCount(fx.WorkspaceID)
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("workspace daemon connection count = %d, want %d", got, want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitForCount(2)
+
+	return func() {
+		t.Helper()
+		if err := target.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatalf("set target websocket read deadline: %v", err)
+		}
+		_, _, err := target.ReadMessage()
+		if err == nil {
+			t.Fatal("target daemon websocket remained open")
+		}
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			t.Fatalf("target daemon websocket was not closed: %v", err)
+		}
+		waitForCount(1)
+		if got := hub.RuntimeConnectionCount(fx.RuntimeID); got != 0 {
+			t.Fatalf("target daemon runtime connection count = %d, want 0", got)
+		}
+		if got := hub.RuntimeConnectionCount(otherRuntimeID); got != 1 {
+			t.Fatalf("other member's daemon runtime connection count = %d, want 1", got)
+		}
+	}
+}
+
 // TestDeleteMember_RevokesTargetRuntimes verifies that when an admin removes
 // another member from a workspace, every runtime owned by the removed member
 // has its agents archived, its in-flight tasks cancelled, its row flipped
@@ -654,6 +729,7 @@ func assertRevoked(t *testing.T, fx revocationFixture) {
 // row deletion.
 func TestDeleteMember_RevokesTargetRuntimes(t *testing.T) {
 	fx := setupRevocationFixture(t, "handler-tests-revoke-kick", "daemon-revoke-kick")
+	assertConnections := connectRevocationDaemons(t, fx)
 
 	w := httptest.NewRecorder()
 	req := newRequest("DELETE", "/api/workspaces/"+fx.WorkspaceID+"/members/"+fx.MemberID, nil)
@@ -665,6 +741,7 @@ func TestDeleteMember_RevokesTargetRuntimes(t *testing.T) {
 		t.Fatalf("DeleteMember: expected 204, got %d: %s", w.Code, w.Body.String())
 	}
 
+	assertConnections()
 	assertRevoked(t, fx)
 }
 
@@ -673,6 +750,7 @@ func TestDeleteMember_RevokesTargetRuntimes(t *testing.T) {
 // with the same atomic write set as DeleteMember.
 func TestLeaveWorkspace_RevokesOwnRuntimes(t *testing.T) {
 	fx := setupRevocationFixture(t, "handler-tests-revoke-leave", "daemon-revoke-leave")
+	assertConnections := connectRevocationDaemons(t, fx)
 
 	// Re-target the request from the leaving member's perspective: the
 	// leaver is the request actor, not the workspace owner.
@@ -687,6 +765,7 @@ func TestLeaveWorkspace_RevokesOwnRuntimes(t *testing.T) {
 		t.Fatalf("LeaveWorkspace: expected 204, got %d: %s", w.Code, w.Body.String())
 	}
 
+	assertConnections()
 	assertRevoked(t, fx)
 }
 

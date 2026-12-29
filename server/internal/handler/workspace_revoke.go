@@ -144,9 +144,9 @@ func (r revocationResult) isEmpty() bool {
 }
 
 // publishRevocation runs all post-commit side effects: invalidate daemon token
-// cache, broadcast task:cancelled with per-agent reconciliation, broadcast
-// agent:archived, and signal a runtime-list refresh. Safe to call on an empty
-// result — it returns immediately.
+// cache, disconnect revoked daemons, broadcast task:cancelled with per-agent
+// reconciliation, broadcast agent:archived, and signal a runtime-list refresh.
+// Safe to call on an empty result — it returns immediately.
 func (h *Handler) publishRevocation(ctx context.Context, result revocationResult, workspaceIDStr, actorType, actorIDStr string) {
 	if result.isEmpty() {
 		return
@@ -154,6 +154,7 @@ func (h *Handler) publishRevocation(ctx context.Context, result revocationResult
 
 	for _, hash := range result.RevokedTokenHashes {
 		h.DaemonTokenCache.Invalidate(ctx, hash)
+		h.DaemonHub.DisconnectCredentialHash(hash)
 	}
 
 	// Per-task cancellation: TaskService handles status reconciliation and
