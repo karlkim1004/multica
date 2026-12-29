@@ -2236,7 +2236,7 @@ func (s *TaskService) publishAgentStatus(agent db.Agent) {
 		WorkspaceID: util.UUIDToString(agent.WorkspaceID),
 		ActorType:   "system",
 		ActorID:     "",
-		Payload:     map[string]any{"agent": agentToMap(agent)},
+		Payload:     map[string]any{"agent_id": util.UUIDToString(agent.ID), "status": agent.Status},
 	})
 }
 
