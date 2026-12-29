@@ -39,6 +39,10 @@ const (
 	EventTaskFailed                = "task:failed"    // running → failed
 	EventTaskMessage               = "task:message"
 	EventTaskCancelled             = "task:cancelled" // * → cancelled
+	// EventTaskActivity tells the workspace that some task changed state
+	// without saying which. Sent in place of the events above when their
+	// content belongs to one member's chat, so agent presence stays live.
+	EventTaskActivity = "task:activity"
 
 	// Inbox events
 	EventInboxNew           = "inbox:new"

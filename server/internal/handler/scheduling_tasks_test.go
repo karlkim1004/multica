@@ -208,7 +208,7 @@ func TestListSchedulingTasksOmitsPrivateAgentForPlainMember(t *testing.T) {
 	agentID, ownerID, memberID := privateAgentTestFixture(t)
 	taskID := createHandlerTestTaskForAgent(t, agentID)
 	if _, err := testPool.Exec(context.Background(),
-		`UPDATE agent_task_queue SET status = 'completed', started_at = now(), result = '"private-result"' WHERE id = $1`, taskID); err != nil {
+		`UPDATE agent_task_queue SET status = 'completed', started_at = now(), result = '"private-result"', context = '{"type":"quick_create"}' WHERE id = $1`, taskID); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

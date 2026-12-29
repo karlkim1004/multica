@@ -351,16 +351,18 @@ func (h *Handler) publishTask(eventType, workspaceID, actorType, actorID, taskID
 	})
 }
 
-// publishChat is publish() plus a ChatSessionID hint so the realtime layer
-// can route the event to the per-chat-session scope.
-func (h *Handler) publishChat(eventType, workspaceID, actorType, actorID, chatSessionID string, payload any) {
+// publishChat publishes a chat event to the member who opened the chat. The
+// recipient is explicit because the session row may already be deleted.
+func (h *Handler) publishChat(eventType, workspaceID string, session db.ChatSession, payload any) {
+	creatorID := uuidToString(session.CreatorID)
 	h.Bus.Publish(events.Event{
-		Type:          eventType,
-		WorkspaceID:   workspaceID,
-		ActorType:     actorType,
-		ActorID:       actorID,
-		ChatSessionID: chatSessionID,
-		Payload:       payload,
+		Type:            eventType,
+		WorkspaceID:     workspaceID,
+		ActorType:       "member",
+		ActorID:         creatorID,
+		RecipientUserID: creatorID,
+		ChatSessionID:   uuidToString(session.ID),
+		Payload:         payload,
 	})
 }
 

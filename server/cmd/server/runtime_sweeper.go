@@ -365,6 +365,7 @@ func broadcastFailedTasks(ctx context.Context, queries *db.Queries, taskSvc *ser
 			Type:        protocol.EventTaskFailed,
 			WorkspaceID: workspaceID,
 			ActorType:   "system",
+			TaskID:      util.UUIDToString(t.ID),
 			Payload: map[string]any{
 				"task_id":        util.UUIDToString(t.ID),
 				"agent_id":       util.UUIDToString(t.AgentID),
