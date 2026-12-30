@@ -38,11 +38,7 @@ func (h *Handler) issueTriggerWriteProbe(r *http.Request, actorType string, issu
 func (h *Handler) issueTriggerPreviewProbe(r *http.Request, actorType, actorID, workspaceID string, issue db.Issue) service.IssueTriggerProbe {
 	return service.IssueTriggerProbe{
 		CanAccessAgent: func(agent db.Agent) bool {
-			at := actorType
-			if at == "system" {
-				at = "agent"
-			}
-			return h.canInvokePrivateAgent(r.Context(), agent, at, actorID, workspaceID)
+			return h.canInvokePrivateAgent(r.Context(), agent, actorType, actorID, workspaceID)
 		},
 		IsSelfLoop: func() bool {
 			return h.isAgentRunningOnIssue(r, actorType, issue)

@@ -245,6 +245,11 @@ func (h *Handler) ReplayAutopilotDelivery(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if !h.canDriveAutopilotAssignee(r, autopilot.AssigneeType, autopilot.AssigneeID, autopilot.WorkspaceID) {
+		writeError(w, http.StatusForbidden, errAutopilotPrivateAgent)
+		return
+	}
+
 	trigRow, err := h.Queries.GetAutopilotTrigger(r.Context(), original.TriggerID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "trigger not found")

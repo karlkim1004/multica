@@ -270,7 +270,7 @@ func TestTaskTokenCommentDelete(t *testing.T) {
 		}{
 			{"member bot, other member's comment", "M", "", "member", "N", false, false},
 			{"member bot, its requester's comment", "M", "N", "member", "N", false, false},
-			{"owner token, member requester, owner's comment", "O", "N", "member", "O", false, true},
+			{"owner token, member requester, owner's comment", "O", "N", "member", "O", false, false},
 			{"owner token, no requester", "O", "", "member", "N", true, true},
 			{"own comment", "M", "N", "agent", "M", true, true},
 		} {
@@ -296,37 +296,41 @@ func TestTaskTokenChatIdentityByMode(t *testing.T) {
 	forEachTaskTokenMode(t, func(t *testing.T, audit bool) {
 		w := newTaskTokenWorld(t)
 		chats := map[string]string{"M": w.chat("M"), "N": w.chat("N"), "O": w.chat("O")}
-		token := w.botToken("M", "M", "N")
-		readable, creates := "N", http.StatusForbidden
-		if audit { // the token owner's view, as before the policy
-			readable, creates = "M", http.StatusCreated
-		}
-		for name, id := range chats {
-			want := http.StatusForbidden
-			if name == readable {
-				want = http.StatusOK
+		// Someone else's request is enforced in both modes. Audit-only keeps the
+		// token owner's own work as it was before the policy.
+		for _, readable := range []string{"N", "M"} {
+			token := w.botToken("M", "M", readable)
+			creates := http.StatusForbidden
+			if audit && readable == "M" {
+				creates = http.StatusCreated
 			}
-			if code, _ := w.call(token, "GET", "/api/chat/sessions/"+id+"/messages", nil); code != want {
-				t.Errorf("read %s's chat status=%d want=%d", name, code, want)
+			for name, id := range chats {
+				want := http.StatusForbidden
+				if name == readable {
+					want = http.StatusOK
+				}
+				if code, _ := w.call(token, "GET", "/api/chat/sessions/"+id+"/messages", nil); code != want {
+					t.Errorf("read %s's chat status=%d want=%d", name, code, want)
+				}
 			}
-		}
-		code, body := w.call(token, "GET", "/api/chat/sessions", nil)
-		var listed []struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal([]byte(body), &listed); err != nil || code != 200 || len(listed) != 1 || listed[0].ID != chats[readable] {
-			t.Errorf("chat list status=%d body=%s, want only %s's chat", code, body, readable)
-		}
-		if code, _ := w.call(token, "POST", "/api/chat/sessions", map[string]any{"agent_id": w.bot["M"], "title": "x"}); code != creates {
-			t.Errorf("create chat status=%d want=%d", code, creates)
-		}
-		_, body = w.call(token, "GET", "/api/me", nil)
-		var me struct {
-			ID string `json:"id"`
-		}
-		_ = json.Unmarshal([]byte(body), &me)
-		if got := w.who(me.ID); got != readable {
-			t.Errorf("identity=%s want=%s", got, readable)
+			code, body := w.call(token, "GET", "/api/chat/sessions", nil)
+			var listed []struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal([]byte(body), &listed); err != nil || code != 200 || len(listed) != 1 || listed[0].ID != chats[readable] {
+				t.Errorf("chat list status=%d body=%s, want only %s's chat", code, body, readable)
+			}
+			if code, _ := w.call(token, "POST", "/api/chat/sessions", map[string]any{"agent_id": w.bot["M"], "title": "x"}); code != creates {
+				t.Errorf("create chat status=%d want=%d", code, creates)
+			}
+			_, body = w.call(token, "GET", "/api/me", nil)
+			var me struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal([]byte(body), &me)
+			if got := w.who(me.ID); got != readable {
+				t.Errorf("identity=%s want=%s", got, readable)
+			}
 		}
 	})
 }
@@ -420,6 +424,14 @@ func TestAutopilotWebhookRunHasNoRequester(t *testing.T) {
 				ownerChat := w.chat("O")
 				id := w.ownerAutopilot(mode)
 				code, body := w.call(token, "POST", "/api/autopilots/"+id+"/triggers", map[string]any{"kind": "webhook"})
+				// A webhook address outlives membership, so a plain member cannot
+				// mint one on someone else's autopilot.
+				if name == "member" || name == "bot for a member" {
+					if code != http.StatusForbidden {
+						t.Errorf("%s/%s: add trigger status=%d, want 403", name, mode, code)
+					}
+					continue
+				}
 				var trigger struct {
 					WebhookToken string `json:"webhook_token"`
 				}
@@ -494,7 +506,7 @@ func TestAutopilotScheduleChangeRequester(t *testing.T) {
 func TestTaskTokenChatSendStoresRealRequester(t *testing.T) {
 	t.Setenv(taskTokenAuditEnv, "true")
 	w := newTaskTokenWorld(t)
-	for _, requester := range []string{"", "N"} {
+	for _, requester := range []string{"", "O"} {
 		chatID := w.chat("O")
 		if code, body := w.call(w.botToken("M", "O", requester), "POST", "/api/chat/sessions/"+chatID+"/messages", map[string]any{"content": "hi"}); code != http.StatusCreated {
 			t.Fatalf("send status=%d body=%s", code, body)

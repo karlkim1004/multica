@@ -395,6 +395,17 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 
 		uploaderType, uploaderID := h.resolveActor(r, userID, workspaceID)
 
+		// general_user is write-only: it may upload for a new issue of its own,
+		// not attach files to content it cannot read.
+		restricted := false
+		if member, err := h.getWorkspaceMember(r.Context(), userID, workspaceID); err == nil {
+			restricted = uploaderType != ActorAgent && effectiveMemberRole(member.Role) == RoleGeneralUser
+		}
+		if restricted && (r.FormValue("comment_id") != "" || r.FormValue("chat_session_id") != "") {
+			writeError(w, http.StatusForbidden, "insufficient permissions")
+			return
+		}
+
 		params := db.CreateAttachmentParams{
 			ID:           pgtype.UUID{Bytes: id, Valid: true},
 			WorkspaceID:  parseUUID(workspaceID),
@@ -416,6 +427,10 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 			})
 			if err != nil {
 				writeError(w, http.StatusForbidden, "invalid issue_id")
+				return
+			}
+			if restricted && (issue.CreatorType != "member" || uuidToString(issue.CreatorID) != userID) {
+				writeError(w, http.StatusForbidden, "insufficient permissions")
 				return
 			}
 			params.IssueID = issue.ID

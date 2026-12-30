@@ -2472,12 +2472,20 @@ func (h *Handler) updateIssue(w http.ResponseWriter, r *http.Request, requireVer
 			return
 		}
 		if string(value) == "null" {
+			if !h.waitingMetadataAllowed(r, prevIssue, key, nil) {
+				writeError(w, http.StatusForbidden, errStartPrivateAgent)
+				return
+			}
 			delete(existingWaitingMeta, key)
 			params.MetadataDelete = append(params.MetadataDelete, key)
 			continue
 		}
 		if err := validateIssueMetadataValue(value); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !h.waitingMetadataAllowed(r, prevIssue, key, value) {
+			writeError(w, http.StatusForbidden, errStartPrivateAgent)
 			return
 		}
 		var decoded any
@@ -2699,6 +2707,16 @@ func (h *Handler) updateIssue(w http.ResponseWriter, r *http.Request, requireVer
 		return
 	}
 
+	if params.Status.Valid && statusChangeStartsAssignee(prevIssue.Status, params.Status.String) {
+		next := prevIssue
+		next.AssigneeType, next.AssigneeID = params.AssigneeType, params.AssigneeID
+		actorType, actorID := h.resolveActor(r, userID, workspaceID)
+		if !h.canInvokeAssignee(r.Context(), next, actorType, actorID) {
+			writeError(w, http.StatusForbidden, errStartPrivateAgent)
+			return
+		}
+	}
+
 	if waitingWarningNote != "" {
 		metadataSet[waitingMetadataWarningKey], _ = json.Marshal(waitingWarningNote)
 	} else if clearWaitingWarning {
@@ -2817,10 +2835,10 @@ func (h *Handler) updateIssue(w http.ResponseWriter, r *http.Request, requireVer
 
 // validateAssigneePair verifies the (assignee_type, assignee_id) pair refers
 // to an existing entity in the workspace. For agent assignees it also rejects
-// archived agents and runs the private-agent gate via canAccessPrivateAgent
+// archived agents and runs the private-agent gate via canInvokePrivateAgent
 // — assigning an issue is a task-producing surface, so it must use the same
-// predicate as chat / @-mention / history. Agent callers (X-Agent-ID) bypass
-// the gate so A2A flows can still hand work off to private agents.
+// predicate as @-mention and comments. Agent callers are judged by the people
+// they act for, so A2A flows can hand work to agents those people can use.
 //
 // Returns (statusCode, errorMessage). statusCode == 0 means the pair is valid;
 // callers should treat any non-zero status as a rejection and surface it back
@@ -3271,6 +3289,15 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 		_, batchTouchedID := rawUpdates["assignee_id"]
 		if batchTouchedType || batchTouchedID {
 			if status, _ := h.validateAssigneePair(r.Context(), r, workspaceID, params.AssigneeType, params.AssigneeID); status != 0 {
+				continue
+			}
+		}
+
+		if params.Status.Valid && statusChangeStartsAssignee(prevIssue.Status, params.Status.String) {
+			next := prevIssue
+			next.AssigneeType, next.AssigneeID = params.AssigneeType, params.AssigneeID
+			actorType, actorID := h.resolveActor(r, userID, workspaceID)
+			if !h.canInvokeAssignee(r.Context(), next, actorType, actorID) {
 				continue
 			}
 		}

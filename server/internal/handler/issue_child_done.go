@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 )
@@ -425,7 +426,7 @@ func (h *Handler) dispatchParentAssigneeTrigger(ctx context.Context, parent, chi
 
 	switch parent.AssigneeType.String {
 	case "agent":
-		h.triggerChildDoneAgent(ctx, parent, systemComment.ID)
+		h.triggerChildDoneAgent(ctx, parent, systemComment.ID, actorType, actorID)
 	case "squad":
 		h.triggerChildDoneSquad(ctx, parent, child, systemComment.ID, actorType, actorID)
 	}
@@ -444,12 +445,18 @@ func (h *Handler) dispatchParentAssigneeTrigger(ctx context.Context, parent, chi
 // stranded those parents (MUL-2808). Runaway re-triggering is prevented by
 // the HasPendingTaskForIssueAndAgent dedup below, exactly as the @mention
 // self-trigger path relies on it (see computeMentionedAgentCommentTriggers).
-func (h *Handler) triggerChildDoneAgent(ctx context.Context, parent db.Issue, triggerCommentID pgtype.UUID) {
+func (h *Handler) triggerChildDoneAgent(ctx context.Context, parent db.Issue, triggerCommentID pgtype.UUID, actorType, actorID string) {
 	agent, err := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{
 		ID:          parent.AssigneeID,
 		WorkspaceID: parent.WorkspaceID,
 	})
 	if err != nil || !agent.RuntimeID.Valid || agent.ArchivedAt.Valid {
+		return
+	}
+
+	// Finishing a child must not start a private agent the person behind it
+	// could not start directly.
+	if !h.canInvokePrivateAgent(ctx, agent, actorType, actorID, uuidToString(parent.WorkspaceID)) {
 		return
 	}
 
@@ -461,7 +468,7 @@ func (h *Handler) triggerChildDoneAgent(ctx context.Context, parent db.Issue, tr
 		return
 	}
 
-	if _, err := h.TaskService.EnqueueTaskForMention(ctx, parent, parent.AssigneeID, triggerCommentID); err != nil {
+	if _, err := h.TaskService.EnqueueTaskForMention(ctx, parent, parent.AssigneeID, triggerCommentID, actionInitiator(ctx, actorType, actorID)); err != nil {
 		slog.Warn("child done: enqueue parent agent task failed",
 			"error", err,
 			"parent_id", uuidToString(parent.ID),
@@ -516,7 +523,7 @@ func (h *Handler) triggerChildDoneSquad(ctx context.Context, parent, child db.Is
 		return
 	}
 
-	if _, err := h.TaskService.EnqueueTaskForSquadLeader(ctx, parent, squad.LeaderID, triggerCommentID); err != nil {
+	if _, err := h.TaskService.EnqueueTaskForSquadLeader(ctx, parent, squad.LeaderID, triggerCommentID, actionInitiator(ctx, actorType, actorID)); err != nil {
 		slog.Warn("child done: enqueue parent squad leader task failed",
 			"error", err,
 			"parent_id", uuidToString(parent.ID),
@@ -564,4 +571,16 @@ func childAssigneeIsSquad(child db.Issue, squadID pgtype.UUID) bool {
 		return false
 	}
 	return uuidToString(child.AssigneeID) == uuidToString(squadID)
+}
+
+// actionInitiator returns the person whose action is starting another agent, or
+// NULL when unknown.
+func actionInitiator(ctx context.Context, actorType, actorID string) pgtype.UUID {
+	if scope, ok := middleware.TaskTokenScopeFromContext(ctx); ok {
+		return taskTokenInitiator(scope)
+	}
+	if actorType == "member" {
+		return parseUUID(actorID)
+	}
+	return pgtype.UUID{}
 }

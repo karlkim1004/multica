@@ -2,12 +2,14 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -152,6 +154,10 @@ func (h *Handler) RerunIssue(w http.ResponseWriter, r *http.Request) {
 
 	task, err := h.TaskService.RerunIssue(r.Context(), issue.ID, sourceTaskID, pgtype.UUID{}, requestInitiatorUserID(r))
 	if err != nil {
+		if errors.Is(err, service.ErrPrivateAgentInitiator) {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		slog.Warn("issue rerun failed", "issue_id", id, "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

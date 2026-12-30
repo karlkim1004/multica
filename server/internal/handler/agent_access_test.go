@@ -64,8 +64,8 @@ func TestTaskTokenPrivateAgentReadsRequirePrincipalIntersection(t *testing.T) {
 			if got := testHandler.taskTokenCanManageAgent(ctx, privateAgent); got != tc.wantRead {
 				t.Fatalf("task-token manage allowed=%v, want principal intersection %v", got, tc.wantRead)
 			}
-			if !testHandler.canInvokePrivateAgent(ctx, privateAgent, "agent", "10000000-0000-0000-0000-000000000002", testWorkspaceID) {
-				t.Fatal("agent-to-agent invocation was denied")
+			if got := testHandler.canInvokePrivateAgent(ctx, privateAgent, "agent", "10000000-0000-0000-0000-000000000002", testWorkspaceID); got != tc.wantRead {
+				t.Fatalf("agent-to-agent invocation allowed=%v, want principal intersection %v", got, tc.wantRead)
 			}
 		})
 	}
@@ -83,6 +83,9 @@ func TestTaskTokenPrivateAgentReadsRequirePrincipalIntersection(t *testing.T) {
 	})
 	if testHandler.canAccessPrivateAgent(noInitiator, privateAgent, "agent", "10000000-0000-0000-0000-000000000005", testWorkspaceID) {
 		t.Fatal("bot-started task without a human initiator gained another private agent")
+	}
+	if !testHandler.canInvokePrivateAgent(noInitiator, privateAgent, "agent", "10000000-0000-0000-0000-000000000005", testWorkspaceID) {
+		t.Fatal("bot-started task lost delegation to its token owner's private agent")
 	}
 	if testHandler.taskTokenCanManageAgent(noInitiator, privateAgent) {
 		t.Fatal("bot-started task without a human initiator managed another agent")

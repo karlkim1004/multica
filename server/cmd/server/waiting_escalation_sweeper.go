@@ -58,11 +58,20 @@ func sweepWaitingRecalls(ctx context.Context, queries *db.Queries, taskSvc *serv
 	}
 }
 
+// recallPrivateAgentText and reassignAfterRecallText are the audit comments for
+// the two ways a wait reaches the routing queue.
+const (
+	recallPrivateAgentText  = "🔁 NEX-1043 자동 재배정: 대기가 48시간을 초과해 `waiting_on=router`로 전환했습니다 (기존: `%s`). 비공개 에이전트는 자동으로 다시 시작하지 않습니다."
+	reassignAfterRecallText = "🔁 NEX-1043 자동 재배정: 48시간 재호출 후 24시간 동안 변화가 없어 `waiting_on=router`로 전환했습니다 (기존: `%s`)."
+)
+
 // recallWaitingIssue posts a system comment mentioning the agent holding the
 // wait, enqueues a task so the recall actually triggers a new run (posting
 // alone would not — this bypasses the HTTP comment endpoint's
 // triggerTasksForComment path), and stamps escalation_recalled_at so the
-// next tick doesn't resend.
+// next tick doesn't resend. A private agent is never started here: metadata,
+// status and age can all be changed by people who may not use it, and the row
+// does not record who did. Those waits go to the routing queue instead.
 func recallWaitingIssue(ctx context.Context, queries *db.Queries, taskSvc *service.TaskService, issue db.Issue) {
 	issueIDStr := util.UUIDToString(issue.ID)
 	meta := parseWaitingMetadata(issue.Metadata)
@@ -71,6 +80,20 @@ func recallWaitingIssue(ctx context.Context, queries *db.Queries, taskSvc *servi
 	agentID, err := util.ParseUUID(agentIDStr)
 	if err != nil {
 		slog.Warn("waiting escalation: invalid waiting_on agent id, skipping recall", "issue_id", issueIDStr, "waiting_on", waitingOn)
+		return
+	}
+
+	agent, err := queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: agentID, WorkspaceID: issue.WorkspaceID})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		slog.Warn("waiting escalation: failed to load agent, skipping recall", "issue_id", issueIDStr, "agent_id", agentIDStr, "error", err)
+		return
+	}
+	if err != nil || agent.Visibility == "private" {
+		reassignWaitingIssue(ctx, queries, issue, recallPrivateAgentText)
+		return
+	}
+	initiator, ok := taskSvc.RecoveryInitiator(ctx, issue.CreatorType, issue.CreatorID, agent)
+	if !ok {
 		return
 	}
 
@@ -91,7 +114,7 @@ func recallWaitingIssue(ctx context.Context, queries *db.Queries, taskSvc *servi
 		return
 	}
 
-	if _, err := taskSvc.EnqueueTaskForMention(ctx, issue, agentID, comment.ID); err != nil {
+	if _, err := taskSvc.EnqueueTaskForMention(ctx, issue, agentID, comment.ID, initiator); err != nil {
 		// Non-fatal: the comment above still records the recall attempt for
 		// audit purposes, and stamping escalation_recalled_at below still
 		// prevents a resend loop every tick regardless of enqueue outcome
@@ -120,13 +143,13 @@ func sweepWaitingReassignments(ctx context.Context, queries *db.Queries) {
 		return
 	}
 	for _, issue := range candidates {
-		reassignWaitingIssue(ctx, queries, issue)
+		reassignWaitingIssue(ctx, queries, issue, reassignAfterRecallText)
 	}
 }
 
 // reassignWaitingIssue preserves the unblock condition and queues routing
 // through the chain controller. The system comment is only an audit.
-func reassignWaitingIssue(ctx context.Context, queries *db.Queries, issue db.Issue) {
+func reassignWaitingIssue(ctx context.Context, queries *db.Queries, issue db.Issue, text string) {
 	issueIDStr := util.UUIDToString(issue.ID)
 	meta := parseWaitingMetadata(issue.Metadata)
 	previousWaitingOn := meta["waiting_on"]
@@ -147,10 +170,7 @@ func reassignWaitingIssue(ctx context.Context, queries *db.Queries, issue db.Iss
 		return
 	}
 
-	content := fmt.Sprintf(
-		"🔁 NEX-1043 자동 재배정: 48시간 재호출 후 24시간 동안 변화가 없어 `waiting_on=router`로 전환했습니다 (기존: `%s`).",
-		previousWaitingOn,
-	)
+	content := fmt.Sprintf(text, previousWaitingOn)
 	if _, err := queries.CreateComment(ctx, db.CreateCommentParams{
 		IssueID:     updated.ID,
 		WorkspaceID: updated.WorkspaceID,

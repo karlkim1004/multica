@@ -31,6 +31,12 @@ type TaskTokenScope struct {
 	ChatSessionID    string
 }
 
+// ActsForAnother reports whether the task was requested by a known person
+// other than the token owner.
+func (s TaskTokenScope) ActsForAnother() bool {
+	return s.InitiatorUserID != "" && s.InitiatorUserID != s.CredentialUserID
+}
+
 func TaskTokenScopeFromContext(ctx context.Context) (TaskTokenScope, bool) {
 	scope, ok := ctx.Value(taskTokenScopeKey{}).(TaskTokenScope)
 	return scope, ok
@@ -112,8 +118,9 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 					http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
 					return
 				}
-				auditOnly := taskTokenAuditOnly()
 				task, taskErr := queries.GetAgentTask(r.Context(), tt.TaskID)
+				actsForAnother := taskErr == nil && task.InitiatorUserID.Valid && task.InitiatorUserID != tt.UserID
+				auditOnly := taskTokenAuditOnly() && !actsForAnother
 				if taskErr != nil || task.AgentID != tt.AgentID {
 					if !auditOnly {
 						http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
