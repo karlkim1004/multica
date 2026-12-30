@@ -227,7 +227,7 @@ func TestSweepWaitingReassignDoesNotFireIfIssueChangedSinceRecall(t *testing.T) 
 	}
 
 	before := issueMetadataJSON(t, issueID)
-	reassignWaitingIssue(ctx, queries, selected)
+	reassignWaitingIssue(ctx, queries, selected, reassignAfterRecallText)
 	sweepWaitingReassignments(ctx, queries)
 
 	meta := issueMetadataJSON(t, issueID)

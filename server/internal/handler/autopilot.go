@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,9 +11,11 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/analytics"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -221,9 +224,80 @@ func signingSecretHint(secret string) string {
 	return secret[len(secret)-4:]
 }
 
+// withoutWebhookCredential drops the bearer token (and the URLs that embed it)
+// from a trigger response.
+func withoutWebhookCredential(resp AutopilotTriggerResponse) AutopilotTriggerResponse {
+	resp.WebhookToken, resp.WebhookPath, resp.WebhookURL = nil, nil, nil
+	return resp
+}
+
+// canManageWebhookCredential reports whether the caller may hold or change the
+// secret that fires an autopilot from outside: its creator, or a workspace
+// owner/admin. Such a secret keeps working after membership ends, so plain
+// membership is not enough.
+func (h *Handler) canManageWebhookCredential(r *http.Request, ap db.Autopilot) bool {
+	// A bot is judged by the person it acts for, not by which bot made the
+	// autopilot: the same bot serves several people.
+	userID := requestUserID(r)
+	member, err := h.getWorkspaceMember(r.Context(), userID, uuidToString(ap.WorkspaceID))
+	if err != nil {
+		return false
+	}
+	return roleAllowed(member.Role, "owner", "admin") ||
+		(ap.CreatedByType == "member" && uuidToString(ap.CreatedByID) == userID)
+}
+
 // webhookPathForToken composes the path used by the public ingress route.
 // Kept as a free function (no Handler receiver) so test code that builds
 // expected URLs without instantiating a Handler can call it.
+// canDriveAutopilotAssignee reports whether everyone behind the request may run
+// the agent an autopilot dispatches to. Whoever can edit or start an autopilot
+// decides what that agent is told, so for a private agent it takes the same
+// standing as handing it work directly. For a bot token that is both the token
+// owner and the person who asked, never the bot's own standing.
+func (h *Handler) canDriveAutopilotAssignee(r *http.Request, assigneeType string, assigneeID, workspaceID pgtype.UUID) bool {
+	ctx := r.Context()
+	agentID := assigneeID
+	if assigneeType == "squad" {
+		squad, err := h.Queries.GetSquadInWorkspace(ctx, db.GetSquadInWorkspaceParams{ID: assigneeID, WorkspaceID: workspaceID})
+		if err != nil {
+			// Nothing can be dispatched to a missing assignee.
+			return errors.Is(err, pgx.ErrNoRows)
+		}
+		agentID = squad.LeaderID
+	}
+	agent, err := h.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: agentID, WorkspaceID: workspaceID})
+	if err != nil {
+		return errors.Is(err, pgx.ErrNoRows)
+	}
+	if agent.Visibility != "private" {
+		return true
+	}
+
+	users := []string{requestUserID(r)}
+	scope, isTask := middleware.TaskTokenScopeFromContext(ctx)
+	if isTask {
+		users = []string{scope.CredentialUserID}
+		if scope.InitiatorUserID != "" {
+			users = append(users, scope.InitiatorUserID)
+		}
+	}
+	allowed := true
+	for _, userID := range users {
+		member, err := h.getWorkspaceMember(ctx, userID, uuidToString(workspaceID))
+		if err != nil || !memberAllowedForPrivateAgent(agent, userID, member.Role) {
+			allowed = false
+			break
+		}
+	}
+	if isTask {
+		return taskTokenDecision(ctx, allowed, true, "autopilot.private_agent")
+	}
+	return allowed
+}
+
+const errAutopilotPrivateAgent = "this autopilot runs a private agent that you cannot use"
+
 func webhookPathForToken(token string) string {
 	return "/api/webhooks/autopilots/" + token
 }
@@ -398,6 +472,9 @@ func (h *Handler) GetAutopilot(w http.ResponseWriter, r *http.Request) {
 	triggerResp := make([]AutopilotTriggerResponse, len(triggers))
 	for i, t := range triggers {
 		triggerResp[i] = h.triggerToResponse(t)
+		if !h.canManageWebhookCredential(r, autopilot) {
+			triggerResp[i] = withoutWebhookCredential(triggerResp[i])
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -480,6 +557,10 @@ func (h *Handler) CreateAutopilot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.validateAutopilotAssignee(w, r, assigneeType, assigneeUUID, wsUUID) {
+		return
+	}
+	if !h.canDriveAutopilotAssignee(r, assigneeType, assigneeUUID, wsUUID) {
+		writeError(w, http.StatusForbidden, errAutopilotPrivateAgent)
 		return
 	}
 	projectID, ok := h.parseAutopilotProjectID(w, r, req.ProjectID, wsUUID)
@@ -610,6 +691,11 @@ func (h *Handler) UpdateAutopilot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.canDriveAutopilotAssignee(r, prev.AssigneeType, prev.AssigneeID, prev.WorkspaceID) {
+		writeError(w, http.StatusForbidden, errAutopilotPrivateAgent)
+		return
+	}
+
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "failed to read request body")
@@ -696,6 +782,10 @@ func (h *Handler) UpdateAutopilot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !h.validateAutopilotAssignee(w, r, nextType, nextID, prev.WorkspaceID) {
+			return
+		}
+		if !h.canDriveAutopilotAssignee(r, nextType, nextID, prev.WorkspaceID) {
+			writeError(w, http.StatusForbidden, errAutopilotPrivateAgent)
 			return
 		}
 		if typeSent {
@@ -878,6 +968,11 @@ func (h *Handler) CreateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if !h.canDriveAutopilotAssignee(r, ap.AssigneeType, ap.AssigneeID, ap.WorkspaceID) {
+		writeError(w, http.StatusForbidden, errAutopilotPrivateAgent)
+		return
+	}
+
 	var req CreateAutopilotTriggerRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -964,6 +1059,10 @@ func (h *Handler) CreateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 		}
 		nextRunAt = pgtype.Timestamptz{Time: t, Valid: true}
 	case "webhook":
+		if !h.canManageWebhookCredential(r, ap) {
+			writeError(w, http.StatusForbidden, "only the autopilot creator or a workspace admin can manage webhook credentials")
+			return
+		}
 		// Mint the token BEFORE the INSERT so the row never exists in a
 		// half-written kind=webhook + webhook_token=NULL state. If the
 		// random token happens to collide with an existing unique-index
@@ -984,7 +1083,7 @@ func (h *Handler) CreateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 		userID, _ := requireUserID(w, r)
 		h.publish(protocol.EventAutopilotUpdated, workspaceID, "member", userID, map[string]any{
 			"autopilot_id": uuidToString(ap.ID),
-			"trigger":      resp,
+			"trigger":      withoutWebhookCredential(resp),
 		})
 		writeJSON(w, http.StatusCreated, resp)
 		return
@@ -1018,7 +1117,7 @@ func (h *Handler) CreateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 	userID, _ := requireUserID(w, r)
 	h.publish(protocol.EventAutopilotUpdated, workspaceID, "member", userID, map[string]any{
 		"autopilot_id": uuidToString(ap.ID),
-		"trigger":      resp,
+		"trigger":      withoutWebhookCredential(resp),
 	})
 	writeJSON(w, http.StatusCreated, resp)
 }
@@ -1164,6 +1263,11 @@ func (h *Handler) UpdateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if !h.canDriveAutopilotAssignee(r, ap.AssigneeType, ap.AssigneeID, ap.WorkspaceID) {
+		writeError(w, http.StatusForbidden, errAutopilotPrivateAgent)
+		return
+	}
+
 	var req UpdateAutopilotTriggerRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -1273,8 +1377,11 @@ func (h *Handler) UpdateAutopilotTrigger(w http.ResponseWriter, r *http.Request)
 	userID, _ := requireUserID(w, r)
 	h.publish(protocol.EventAutopilotUpdated, workspaceID, "member", userID, map[string]any{
 		"autopilot_id": uuidToString(ap.ID),
-		"trigger":      resp,
+		"trigger":      withoutWebhookCredential(resp),
 	})
+	if !h.canManageWebhookCredential(r, ap) {
+		resp = withoutWebhookCredential(resp)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1354,6 +1461,10 @@ func (h *Handler) RotateAutopilotTriggerWebhookToken(w http.ResponseWriter, r *h
 		writeError(w, http.StatusBadRequest, "trigger is not a webhook trigger")
 		return
 	}
+	if !h.canManageWebhookCredential(r, ap) {
+		writeError(w, http.StatusForbidden, "only the autopilot creator or a workspace admin can manage webhook credentials")
+		return
+	}
 
 	var rotated db.AutopilotTrigger
 	for attempt := 0; attempt < 3; attempt++ {
@@ -1383,7 +1494,7 @@ func (h *Handler) RotateAutopilotTriggerWebhookToken(w http.ResponseWriter, r *h
 	userID, _ := requireUserID(w, r)
 	h.publish(protocol.EventAutopilotUpdated, workspaceID, "member", userID, map[string]any{
 		"autopilot_id": uuidToString(ap.ID),
-		"trigger":      resp,
+		"trigger":      withoutWebhookCredential(resp),
 	})
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -1419,6 +1530,10 @@ func (h *Handler) SetAutopilotTriggerSigningSecret(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusBadRequest, "trigger is not a webhook trigger")
 		return
 	}
+	if !h.canManageWebhookCredential(r, ap) {
+		writeError(w, http.StatusForbidden, "only the autopilot creator or a workspace admin can manage webhook credentials")
+		return
+	}
 
 	var req SetSigningSecretRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1451,7 +1566,7 @@ func (h *Handler) SetAutopilotTriggerSigningSecret(w http.ResponseWriter, r *htt
 	// which excludes the secret.
 	h.publish(protocol.EventAutopilotUpdated, workspaceID, "member", userID, map[string]any{
 		"autopilot_id": uuidToString(ap.ID),
-		"trigger":      resp,
+		"trigger":      withoutWebhookCredential(resp),
 	})
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -1573,6 +1688,11 @@ func (h *Handler) TriggerAutopilot(w http.ResponseWriter, r *http.Request) {
 	}
 	if autopilot.Status != "active" {
 		writeError(w, http.StatusBadRequest, "autopilot is not active")
+		return
+	}
+
+	if !h.canDriveAutopilotAssignee(r, autopilot.AssigneeType, autopilot.AssigneeID, autopilot.WorkspaceID) {
+		writeError(w, http.StatusForbidden, errAutopilotPrivateAgent)
 		return
 	}
 

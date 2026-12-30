@@ -297,7 +297,13 @@ func (h *Handler) InitiateListModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "runtime not found")
 		return
 	}
-	if _, ok := h.requireWorkspaceMember(w, r, uuidToString(rt.WorkspaceID), "runtime not found"); !ok {
+	member, ok := h.requireWorkspaceMember(w, r, uuidToString(rt.WorkspaceID), "runtime not found")
+	if !ok {
+		return
+	}
+	// The request is executed on the runtime owner's machine.
+	if !canUseRuntimeForAgent(member, rt) {
+		writeError(w, http.StatusForbidden, "you cannot use this runtime")
 		return
 	}
 	if rt.Status != "online" {

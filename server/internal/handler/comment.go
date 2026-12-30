@@ -1546,7 +1546,7 @@ func (h *Handler) computeMentionedAgentCommentTriggers(ctx context.Context, issu
 			continue
 		}
 		// Private-agent gate (member→private requires allowed_principals;
-		// agent→agent always passes).
+		// an agent is judged by the people it acts for).
 		if !h.canInvokePrivateAgent(ctx, agent, authorType, authorID, wsID) {
 			continue
 		}

@@ -39,7 +39,7 @@ type CreateChatSessionRequest struct {
 }
 
 func (h *Handler) CreateChatSession(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Actor-Source") == "task_token" && !middleware.TaskTokenAuditOnly() {
+	if r.Header.Get("X-Actor-Source") == "task_token" && !middleware.TaskTokenAuditOnly(r.Context()) {
 		writeError(w, http.StatusForbidden, "task tokens cannot create personal chat sessions")
 		return
 	}
@@ -117,7 +117,7 @@ func (h *Handler) ListChatSessions(w http.ResponseWriter, r *http.Request) {
 	workspaceID := ctxWorkspaceID(r.Context())
 	// Audit-only keeps listing the token owner's sessions; reads of each one are
 	// logged by loadChatSessionForUser.
-	if scope, ok := middleware.TaskTokenScopeFromContext(r.Context()); ok && !middleware.TaskTokenAuditOnly() {
+	if scope, ok := middleware.TaskTokenScopeFromContext(r.Context()); ok && !middleware.TaskTokenAuditOnly(r.Context()) {
 		if scope.InitiatorUserID == "" {
 			if scope.ChatSessionID == "" {
 				writeJSON(w, http.StatusOK, []ChatSessionResponse{})
@@ -324,7 +324,7 @@ type UpdateChatSessionRequest struct {
 // agent/creator/workspace are immutable, the resume pointers
 // (session_id / work_dir / runtime_id) are daemon-owned.
 func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Actor-Source") == "task_token" && !middleware.TaskTokenAuditOnly() {
+	if r.Header.Get("X-Actor-Source") == "task_token" && !middleware.TaskTokenAuditOnly(r.Context()) {
 		writeError(w, http.StatusForbidden, "task tokens cannot update personal chat sessions")
 		return
 	}
@@ -384,7 +384,7 @@ func (h *Handler) UpdateChatSession(w http.ResponseWriter, r *http.Request) {
 // the FK ON DELETE SET NULL on agent_task_queue.chat_session_id. Cancel
 // failure aborts the delete; events fire only after commit.
 func (h *Handler) DeleteChatSession(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Actor-Source") == "task_token" && !middleware.TaskTokenAuditOnly() {
+	if r.Header.Get("X-Actor-Source") == "task_token" && !middleware.TaskTokenAuditOnly(r.Context()) {
 		writeError(w, http.StatusForbidden, "task tokens cannot delete personal chat sessions")
 		return
 	}

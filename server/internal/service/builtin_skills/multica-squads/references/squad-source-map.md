@@ -192,21 +192,21 @@ Contracts:
 Source:
 
 ```text
-server/internal/handler/agent_access.go           # canAccessPrivateAgent ~25-40, canEnqueueSquadLeader ~82-91
+server/internal/handler/agent_access.go           # canInvokePrivateAgent ~25-40, canEnqueueSquadLeader ~82-91
 server/internal/handler/squad.go                   # enqueueSquadLeaderTask gate ~1037
 ```
 
 Contracts:
 
-- public leaders pass — `canAccessPrivateAgent` returns true when
+- public leaders pass — `canInvokePrivateAgent` returns true when
   `agent.Visibility != "private"` (agent_access.go:26-28);
-- agent-to-agent traffic is allowed — `actorType == "agent"` short-circuits
-  (agent_access.go:29-31);
+- an agent actor is allowed only when its token owner and, when known, its
+  requester could use the leader themselves; an unknown requester does not
+  block delegation;
 - private leader access for members is limited to owner/admin or agent owner
   (agent_access.go:32-39);
-- system triggers are treated like agent triggers for squad leader enqueue:
-  `canEnqueueSquadLeader` remaps `actorType == "system"` to `"agent"` before
-  delegating to `canAccessPrivateAgent` (agent_access.go:87-90). This is wired
+- system triggers are judged by whoever sent the request and pass when nobody
+  did (e.g. github webhooks). This is wired
   into `enqueueSquadLeaderTask`, which denies the enqueue when the actor cannot
   access the leader (squad.go:1037).
 

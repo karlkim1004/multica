@@ -159,6 +159,10 @@ func (s *IssueService) SweepStaleAssigned(ctx context.Context, workspaceID pgtyp
 			if err != nil || agent.Status != "idle" || !agent.RuntimeID.Valid || agent.ArchivedAt.Valid {
 				continue
 			}
+			initiator, ok := s.TaskService.RecoveryInitiator(ctx, candidate.CreatorType, candidate.CreatorID, agent)
+			if !ok {
+				continue
+			}
 			active, err := s.Queries.HasActiveTaskForIssue(ctx, candidate.ID)
 			if err != nil || active {
 				continue
@@ -191,7 +195,7 @@ func (s *IssueService) SweepStaleAssigned(ctx context.Context, workspaceID pgtyp
 				}
 				active, activeErr := s.Queries.HasActiveTaskForIssue(ctx, issue.ID)
 				if activeErr == nil && !active {
-					if _, enqueueErr := s.TaskService.EnqueueTaskForIssue(ctx, issue); enqueueErr == nil {
+					if _, enqueueErr := s.TaskService.EnqueueTaskForIssueWithInitiator(ctx, issue, initiator); enqueueErr == nil {
 						dispatched++
 						slog.Info("pool dispatch: stale assigned issue requeued", "issue_id", util.UUIDToString(issue.ID), "worker_id", util.UUIDToString(agent.ID), "runtime_id", util.UUIDToString(agent.RuntimeID), "status", status, "stale_after", poolStaleAfter().String())
 					}
@@ -492,6 +496,9 @@ func (s *IssueService) dispatchUnassignedTodo(ctx context.Context, issue db.Issu
 		if worker.Status != "idle" || !worker.RuntimeID.Valid {
 			continue
 		}
+		if s.TaskService.checkInitiatorMayRun(ctx, worker, initiator) != nil {
+			continue
+		}
 		claimed, err := s.Queries.ClaimUnassignedTodoIssueForAgent(ctx, db.ClaimUnassignedTodoIssueForAgentParams{
 			IssueID:     issue.ID,
 			WorkspaceID: issue.WorkspaceID,
@@ -527,6 +534,9 @@ func (s *IssueService) dispatchOverloadClone(ctx context.Context, issue db.Issue
 		if !errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("pool clone: find overload failed", "error", err)
 		}
+		return
+	}
+	if s.TaskService.checkInitiatorMayRun(ctx, source, initiator) != nil {
 		return
 	}
 	target, err := s.Queries.FindCloneTargetRuntimeForAgent(ctx, source.ID)

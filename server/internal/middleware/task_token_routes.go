@@ -1,12 +1,11 @@
 package middleware
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"os"
 	"strings"
-
-	"github.com/go-chi/chi/v5"
 )
 
 // TaskTokenRouteAllowed is the single method/route allowlist for agent task
@@ -103,6 +102,14 @@ var taskTokenAllowedRoutes = []taskTokenRouteRule{
 	{"GET", "/api/projects/{id}"}, {"GET", "/api/projects/{id}/"}, {"GET", "/api/projects/{id}/resources"}, {"POST", "/api/projects"}, {"POST", "/api/projects/"},
 }
 
+// routedPath is the path chi routes on.
+func routedPath(r *http.Request) string {
+	if r.URL.RawPath != "" {
+		return r.URL.RawPath
+	}
+	return r.URL.Path
+}
+
 // TaskTokenRouteGate enforces the allowlist for mat_ credentials after Auth
 // has stamped the actor. Audit-only mode observes newly denied requests while
 // preserving their pre-gate response. It never logs credentials or bodies.
@@ -112,20 +119,19 @@ func TaskTokenRouteGate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		route := ""
-		if rc := chi.RouteContext(r.Context()); rc != nil {
-			route = rc.RoutePattern()
-		}
-		if TaskTokenRouteAllowed(r.Method, route) || TaskTokenRouteAllowed(r.Method, r.URL.Path) {
+		// Match the concrete path only. This middleware runs before routing
+		// finishes, so chi's route pattern still ends in a wildcard that would
+		// satisfy any "{param}" rule.
+		if TaskTokenRouteAllowed(r.Method, routedPath(r)) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if taskTokenAuditOnly() {
-			slog.Warn("task token route would be denied", "method", r.Method, "route", route, "task_id", r.Header.Get("X-Task-ID"))
+		if TaskTokenAuditOnly(r.Context()) {
+			slog.Warn("task token route would be denied", "method", r.Method, "route", routedPath(r), "task_id", r.Header.Get("X-Task-ID"))
 			next.ServeHTTP(w, r)
 			return
 		}
-		slog.Warn("task token route denied", "method", r.Method, "route", route, "task_id", r.Header.Get("X-Task-ID"))
+		slog.Warn("task token route denied", "method", r.Method, "route", routedPath(r), "task_id", r.Header.Get("X-Task-ID"))
 		http.Error(w, `{"error":"task token route is not allowed"}`, http.StatusForbidden)
 	})
 }
@@ -135,6 +141,11 @@ func taskTokenAuditOnly() bool {
 	return value == "1" || value == "true" || value == "yes"
 }
 
-// TaskTokenAuditOnly reports whether authorization would-deny checks should
-// preserve their pre-policy response while recording only non-content facts.
-func TaskTokenAuditOnly() bool { return taskTokenAuditOnly() }
+// TaskTokenAuditOnly reports whether authorization would-deny checks for this
+// request should preserve their pre-policy response while recording only
+// non-content facts. The grace period covers automation running for the token
+// owner: a task known to act for someone else is always enforced.
+func TaskTokenAuditOnly(ctx context.Context) bool {
+	scope, _ := TaskTokenScopeFromContext(ctx)
+	return taskTokenAuditOnly() && !scope.ActsForAnother()
+}

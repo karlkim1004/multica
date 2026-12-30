@@ -244,6 +244,11 @@ func (h *Handler) SetIssueMetadataKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.waitingMetadataAllowed(r, issue, key, req.Value) {
+		writeError(w, http.StatusForbidden, errStartPrivateAgent)
+		return
+	}
+
 	// Enforce the key-count cap in the handler. The DB only guards size,
 	// and a clear 4xx for "too many keys" beats a CHECK violation that
 	// happens to fire on the size cap once enough keys accumulate.
@@ -296,6 +301,11 @@ func (h *Handler) DeleteIssueMetadataKey(w http.ResponseWriter, r *http.Request)
 	}
 	userID, ok := requireUserID(w, r)
 	if !ok {
+		return
+	}
+
+	if !h.waitingMetadataAllowed(r, issue, key, nil) {
+		writeError(w, http.StatusForbidden, errStartPrivateAgent)
 		return
 	}
 

@@ -509,6 +509,41 @@ func taskErrorType(reason string) string {
 	}
 }
 
+// ErrPrivateAgentInitiator is returned instead of queueing a private agent for
+// a known person who may not use it.
+var ErrPrivateAgentInitiator = errors.New("you cannot run this private agent")
+
+// checkInitiatorMayRun is the last line behind the handler checks: whichever
+// path queues an issue task, a known initiator must be the private agent's
+// owner or a workspace owner/admin. An unknown initiator passes.
+func (s *TaskService) checkInitiatorMayRun(ctx context.Context, agent db.Agent, initiator pgtype.UUID) error {
+	if agent.Visibility != "private" || !initiator.Valid || agent.OwnerID == initiator {
+		return nil
+	}
+	member, err := s.Queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{UserID: initiator, WorkspaceID: agent.WorkspaceID})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("check initiator: %w", err)
+	}
+	if err != nil || (member.Role != "owner" && member.Role != "admin") {
+		return ErrPrivateAgentInitiator
+	}
+	return nil
+}
+
+// RecoveryInitiator names the person a sweep restarts agent for: the member who
+// created the issue, or nobody when an agent created it. ok is false when that
+// member may not use the agent. They can shape the issue the sweep acts on, so
+// the restart is skipped rather than run without a requester.
+func (s *TaskService) RecoveryInitiator(ctx context.Context, creatorType string, creatorID pgtype.UUID, agent db.Agent) (initiator pgtype.UUID, ok bool) {
+	if creatorType != "member" {
+		return pgtype.UUID{}, true
+	}
+	if err := s.checkInitiatorMayRun(ctx, agent, creatorID); err != nil {
+		return pgtype.UUID{}, false
+	}
+	return creatorID, true
+}
+
 // EnqueueTaskForIssue creates a queued task for an agent-assigned issue.
 // No context snapshot is stored — the agent fetches all data it needs at
 // runtime via the multica CLI.
@@ -565,6 +600,9 @@ func (s *TaskService) enqueueIssueTask(ctx context.Context, issue db.Issue, trig
 	if len(initiator) > 0 {
 		initiatorID = initiator[0]
 	}
+	if err := s.checkInitiatorMayRun(ctx, agent, initiatorID); err != nil {
+		return db.AgentTaskQueue{}, err
+	}
 	task, err := s.Queries.CreateAgentTask(ctx, db.CreateAgentTaskParams{
 		AgentID:           issue.AssigneeID,
 		RuntimeID:         agent.RuntimeID,
@@ -608,8 +646,8 @@ func (s *TaskService) EnqueueTaskForComment(ctx context.Context, issue db.Issue,
 // EnqueueTaskForMention creates a queued task for a mentioned agent on an issue.
 // Unlike EnqueueTaskForIssue, this takes an explicit agent ID rather than
 // deriving it from the issue assignee.
-func (s *TaskService) EnqueueTaskForMention(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID) (db.AgentTaskQueue, error) {
-	return s.enqueueMentionTask(ctx, issue, agentID, triggerCommentID, false, false, "", nil)
+func (s *TaskService) EnqueueTaskForMention(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, initiator ...pgtype.UUID) (db.AgentTaskQueue, error) {
+	return s.enqueueMentionTask(ctx, issue, agentID, triggerCommentID, false, false, "", nil, initiator...)
 }
 
 // EnqueueTaskForSquadLeader is the leader-role variant of EnqueueTaskForMention.
@@ -618,8 +656,8 @@ func (s *TaskService) EnqueueTaskForMention(ctx context.Context, issue db.Issue,
 // acting as the squad's leader (skip) from one posted while it was acting
 // as a worker (do not skip). This matters for agents that are simultaneously
 // the leader and a worker of the same squad — see migration 090.
-func (s *TaskService) EnqueueTaskForSquadLeader(ctx context.Context, issue db.Issue, leaderID pgtype.UUID, triggerCommentID pgtype.UUID) (db.AgentTaskQueue, error) {
-	return s.enqueueMentionTask(ctx, issue, leaderID, triggerCommentID, true, false, "", nil)
+func (s *TaskService) EnqueueTaskForSquadLeader(ctx context.Context, issue db.Issue, leaderID pgtype.UUID, triggerCommentID pgtype.UUID, initiator ...pgtype.UUID) (db.AgentTaskQueue, error) {
+	return s.enqueueMentionTask(ctx, issue, leaderID, triggerCommentID, true, false, "", nil, initiator...)
 }
 
 // EnqueueTaskForSquadLeaderWithHandoff is the assign/promote variant carrying a
@@ -666,6 +704,9 @@ func (s *TaskService) enqueueMentionTask(ctx context.Context, issue db.Issue, ag
 	}
 	if len(initiator) > 0 {
 		params.InitiatorUserID = initiator[0]
+	}
+	if err := s.checkInitiatorMayRun(ctx, agent, params.InitiatorUserID); err != nil {
+		return db.AgentTaskQueue{}, err
 	}
 	task, err := s.createMentionTask(ctx, params, canWake)
 	if err != nil {
@@ -2069,6 +2110,17 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 			isLeader = true
 		default:
 			return nil, fmt.Errorf("issue is not assigned to an agent or squad")
+		}
+	}
+
+	// Refuse before cancelling, so a denied rerun leaves current work alone.
+	if len(initiator) > 0 {
+		agent, err := s.Queries.GetAgent(ctx, agentID)
+		if err != nil {
+			return nil, fmt.Errorf("load agent: %w", err)
+		}
+		if err := s.checkInitiatorMayRun(ctx, agent, initiator[0]); err != nil {
+			return nil, err
 		}
 	}
 
