@@ -408,3 +408,72 @@ func createCascadeFixtureAgent(t *testing.T, ctx context.Context, runtimeID, nam
 	})
 	return agentID
 }
+
+func TestArchiveAgentsAndDeleteRuntime_SquadLeaderConflictRollsBack(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	runtimeID := createCascadeFixtureRuntime(t, ctx, "Squad Leader Runtime")
+	leaderID := createCascadeFixtureAgent(t, ctx, runtimeID, "Squad Leader")
+	otherID := createCascadeFixtureAgent(t, ctx, runtimeID, "Other Runtime Agent")
+
+	var squadID, taskID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO squad (workspace_id, name, leader_id, creator_id)
+		VALUES ($1, 'Cascade Test Squad', $2, $3) RETURNING id
+	`, testWorkspaceID, leaderID, testUserID).Scan(&squadID); err != nil {
+		t.Fatalf("insert squad: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(ctx, `DELETE FROM squad WHERE id = $1`, squadID)
+	})
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, status)
+		VALUES ($1, $2, 'queued') RETURNING id
+	`, otherID, runtimeID).Scan(&taskID); err != nil {
+		t.Fatalf("insert task: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(ctx, `DELETE FROM agent_task_queue WHERE id = $1`, taskID)
+	})
+
+	snapshot := func() string {
+		t.Helper()
+		var state string
+		if err := testPool.QueryRow(ctx, `
+			SELECT jsonb_build_object(
+				'runtime', (SELECT to_jsonb(r) FROM agent_runtime r WHERE id = $1),
+				'leader', (SELECT to_jsonb(a) FROM agent a WHERE id = $2),
+				'other_agent', (SELECT to_jsonb(a) FROM agent a WHERE id = $3),
+				'task', (SELECT to_jsonb(t) FROM agent_task_queue t WHERE id = $4),
+				'squad', (SELECT to_jsonb(s) FROM squad s WHERE id = $5)
+			)::text
+		`, runtimeID, leaderID, otherID, taskID, squadID).Scan(&state); err != nil {
+			t.Fatalf("snapshot cascade state: %v", err)
+		}
+		return state
+	}
+
+	before := snapshot()
+	w := httptest.NewRecorder()
+	req := newRequest("POST", "/api/runtimes/"+runtimeID+"/archive-agents-and-delete",
+		map[string]any{"expected_active_agent_ids": []string{leaderID, otherID}})
+	testHandler.ArchiveAgentsAndDeleteRuntime(w, withURLParam(req, "runtimeId", runtimeID))
+	if after := snapshot(); after != before {
+		t.Error("rejected deletion changed runtime, agents, task, or squad")
+	}
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body.Code != "runtime_has_squad_leaders" || body.Error != "Cannot delete this runtime while its agents lead squads. Assign those squads a new leader on a different runtime, then try again." {
+		t.Fatalf("expected actionable squad-leader conflict, got %+v", body)
+	}
+}
