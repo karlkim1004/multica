@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/pkg/agent"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -208,6 +209,9 @@ func (h *Handler) ListRuntimeProfiles(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.requireWorkspaceMember(w, r, wsID, "workspace not found"); !ok {
 		return
 	}
+	if !h.requireTaskTokenPeople(w, r, wsID, "runtime_profile.list", nil) {
+		return
+	}
 	wsUUID, ok := parseUUIDOrBadRequest(w, wsID, "workspace id")
 	if !ok {
 		return
@@ -221,6 +225,12 @@ func (h *Handler) ListRuntimeProfiles(w http.ResponseWriter, r *http.Request) {
 	resp := make([]RuntimeProfileResponse, len(profiles))
 	for i, p := range profiles {
 		resp[i] = runtimeProfileToResponse(p)
+	}
+	// Launch arguments are free text and may hold credentials.
+	if _, isTask := middleware.TaskTokenScopeFromContext(r.Context()); isTask && !middleware.TaskTokenAuditOnly(r.Context()) {
+		for i := range resp {
+			resp[i].FixedArgs = []string{}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"runtime_profiles": resp})
 }

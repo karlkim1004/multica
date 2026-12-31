@@ -463,6 +463,11 @@ type IssueReaction struct {
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
 
+type IssueRequester struct {
+	IssueID pgtype.UUID `json:"issue_id"`
+	UserID  pgtype.UUID `json:"user_id"`
+}
+
 type IssueSubscriber struct {
 	IssueID   pgtype.UUID        `json:"issue_id"`
 	UserType  string             `json:"user_type"`

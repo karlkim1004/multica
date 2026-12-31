@@ -204,7 +204,7 @@ func TestRecoveryInitiator(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, ok := svc.RecoveryInitiator(context.Background(), c.creatorType, util.MustParseUUID(c.creator), agent)
+		got, ok := svc.RecoveryInitiator(context.Background(), util.MustParseUUID(w.issue("O")), c.creatorType, util.MustParseUUID(c.creator), agent)
 		if name := w.who(util.UUIDToString(got)); name != c.want || ok != c.ok {
 			t.Errorf("%s creator: requester %q ok %v, want %q %v", c.creatorType, name, ok, c.want, c.ok)
 		}

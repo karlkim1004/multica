@@ -768,6 +768,17 @@ func (h *Handler) CreateAgent(w http.ResponseWriter, r *http.Request) {
 	if !h.authorizeResource(w, r, workspaceID, ResourceAgent, "create", resourceOwner{}) {
 		return
 	}
+	// A bot creates agents only for a workspace owner or admin, and the new
+	// agent belongs to that person rather than to the token owner. Environment
+	// values stay with the dedicated endpoint, which bots cannot use.
+	if !h.requireTaskTokenPeople(w, r, workspaceID, "agent.create", func(requester, _ db.Member) bool {
+		return roleAllowed(requester.Role, "owner", "admin") && len(req.CustomEnv) == 0
+	}) {
+		return
+	}
+	if scope, ok := middleware.TaskTokenScopeFromContext(r.Context()); ok && scope.InitiatorUserID != "" {
+		ownerID = scope.InitiatorUserID
+	}
 
 	if req.Name == "" {
 		writeError(w, http.StatusBadRequest, "name is required")
