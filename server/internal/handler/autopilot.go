@@ -1673,7 +1673,14 @@ func canReadAutopilotReport(r *http.Request, ap db.Autopilot, run db.AutopilotRu
 	if !ap.DeliveryChatSessionID.Valid && run.DeliveryStatus == "not_requested" {
 		return true
 	}
-	return ap.CreatedByType == "member" && uuidToString(ap.CreatedByID) == requestUserID(r)
+	if ap.CreatedByType != "member" || uuidToString(ap.CreatedByID) != requestUserID(r) {
+		return false
+	}
+	scope, ok := middleware.TaskTokenScopeFromContext(r.Context())
+	if !ok || taskTokenIsReader(scope, uuidToString(ap.CreatedByID), uuidToString(ap.DeliveryChatSessionID)) {
+		return true
+	}
+	return taskTokenDecision(r.Context(), false, true, "autopilot.report")
 }
 
 // ── Manual trigger ──────────────────────────────────────────────────────────
