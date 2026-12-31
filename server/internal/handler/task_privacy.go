@@ -23,6 +23,8 @@ func (h *Handler) readableTasks(r *http.Request, taskIDs []pgtype.UUID) (map[pgt
 		return nil, err
 	}
 	userID := requestUserID(r)
+	scope, isTask := middleware.TaskTokenScopeFromContext(r.Context())
+	var notForRequester []pgtype.UUID
 	ownTask := ""
 	if r.Header.Get("X-Actor-Source") == "task_token" {
 		ownTask = r.Header.Get("X-Task-ID")
@@ -31,8 +33,40 @@ func (h *Handler) readableTasks(r *http.Request, taskIDs []pgtype.UUID) (map[pgt
 		readable[row.TaskID] = !row.Restricted ||
 			(row.ReaderID.Valid && uuidToString(row.ReaderID) == userID) ||
 			(ownTask != "" && uuidToString(row.TaskID) == ownTask)
+		if !isTask || !row.Restricted || !readable[row.TaskID] || uuidToString(row.TaskID) == ownTask {
+			continue
+		}
+		// X-User-ID is the less privileged of the token owner and the
+		// requester, so it can name an owner who did not ask.
+		chatSessionID := ""
+		if scope.InitiatorUserID == "" && scope.ChatSessionID != "" {
+			task, err := h.Queries.GetAgentTask(r.Context(), row.TaskID)
+			if err != nil {
+				return nil, err
+			}
+			chatSessionID = uuidToString(task.ChatSessionID)
+		}
+		if !taskTokenIsReader(scope, uuidToString(row.ReaderID), chatSessionID) {
+			notForRequester = append(notForRequester, row.TaskID)
+		}
+	}
+	// One decision per call, so audit-only logs a list once.
+	if len(notForRequester) > 0 && !taskTokenDecision(r.Context(), false, true, "task.content") {
+		for _, id := range notForRequester {
+			readable[id] = false
+		}
 	}
 	return readable, nil
+}
+
+// taskTokenIsReader reports whether a task token may receive content that
+// belongs to readerID alone: the requester must be that person or, with no
+// known requester, the run must have started from the chat holding it.
+func taskTokenIsReader(scope middleware.TaskTokenScope, readerID, chatSessionID string) bool {
+	if scope.InitiatorUserID != "" {
+		return readerID == scope.InitiatorUserID
+	}
+	return chatSessionID != "" && chatSessionID == scope.ChatSessionID
 }
 
 // tasksToResponse maps tasks for a member-facing list. Tasks whose content the
@@ -91,10 +125,9 @@ func (h *Handler) requireTaskReader(w http.ResponseWriter, r *http.Request, task
 	return true
 }
 
-// taskTokenCanReadTranscript narrows readableTasks for a task token reading
-// another task's messages: a private agent's history needs access to that
-// agent, and restricted content (chats and reports sent to a chat) needs the
-// requester to be its reader, or else the chat this task was started from.
+// taskTokenCanReadTranscript adds to readableTasks, for a task token reading
+// another task's messages, that a private agent's history needs access to that
+// agent.
 func (h *Handler) taskTokenCanReadTranscript(r *http.Request, task db.AgentTaskQueue, workspaceID string) (bool, error) {
 	ctx := r.Context()
 	scope, ok := middleware.TaskTokenScopeFromContext(ctx)
@@ -105,20 +138,5 @@ func (h *Handler) taskTokenCanReadTranscript(r *http.Request, task db.AgentTaskQ
 	if err != nil {
 		return false, err
 	}
-	if !h.canAccessPrivateAgent(ctx, agent, "agent", scope.AgentID, workspaceID) {
-		return false, nil
-	}
-	rows, err := h.Queries.ListTaskAudiences(ctx, []pgtype.UUID{task.ID})
-	if err != nil {
-		return false, err
-	}
-	strict := len(rows) == 1
-	if strict && rows[0].Restricted {
-		if scope.InitiatorUserID != "" {
-			strict = rows[0].ReaderID.Valid && uuidToString(rows[0].ReaderID) == scope.InitiatorUserID
-		} else {
-			strict = task.ChatSessionID.Valid && uuidToString(task.ChatSessionID) == scope.ChatSessionID
-		}
-	}
-	return taskTokenDecision(ctx, strict, true, "task.transcript"), nil
+	return h.canAccessPrivateAgent(ctx, agent, "agent", scope.AgentID, workspaceID), nil
 }

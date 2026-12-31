@@ -1007,6 +1007,14 @@ func (h *Handler) CancelTaskByUser(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "not your task")
 			return
 		}
+		// Cancelling hands back the message text, so a task token needs the
+		// same standing as for reading it.
+		if scope, ok := middleware.TaskTokenScopeFromContext(r.Context()); ok && uuidToString(task.ID) != scope.TaskID &&
+			!taskTokenIsReader(scope, uuidToString(cs.CreatorID), uuidToString(task.ChatSessionID)) &&
+			!taskTokenDecision(r.Context(), false, true, "chat.task_cancel") {
+			writeError(w, http.StatusForbidden, "not your task")
+			return
+		}
 	} else {
 		// Issue / autopilot / quick_create tasks are all visible on the
 		// agent Activity tab + workspace snapshot, which gate private
