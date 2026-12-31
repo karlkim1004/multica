@@ -24,7 +24,7 @@ func setupWaitingEscalationFixture(t *testing.T, status string, ageHours int) (i
 		SELECT a.id FROM agent a
 		JOIN member m ON m.workspace_id = a.workspace_id
 		JOIN "user" u ON u.id = m.user_id
-		WHERE u.email = $1 AND a.archived_at IS NULL AND a.runtime_id IS NOT NULL
+		WHERE u.email = $1 AND a.archived_at IS NULL AND a.runtime_id IS NOT NULL AND a.visibility <> 'private'
 		LIMIT 1
 	`, integrationTestEmail).Scan(&agentID)
 	if err != nil {
