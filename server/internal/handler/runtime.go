@@ -107,6 +107,9 @@ func (h *Handler) GetRuntimeUsage(w http.ResponseWriter, r *http.Request) {
 	if _, ok := h.requireWorkspaceMember(w, r, uuidToString(rt.WorkspaceID), "runtime not found"); !ok {
 		return
 	}
+	if !h.requireTaskTokenRuntimeReport(w, r, rt, "runtime.usage") {
+		return
+	}
 
 	// All runtime reports render in the viewer's tz.
 	viewTZ := h.resolveViewingTZ(r)
@@ -164,6 +167,9 @@ func (h *Handler) GetRuntimeTaskActivity(w http.ResponseWriter, r *http.Request)
 	}
 
 	if _, ok := h.requireWorkspaceMember(w, r, uuidToString(rt.WorkspaceID), "runtime not found"); !ok {
+		return
+	}
+	if !h.requireTaskTokenRuntimeReport(w, r, rt, "runtime.activity") {
 		return
 	}
 
@@ -502,6 +508,14 @@ func canUseRuntimeForAgent(member db.Member, rt db.AgentRuntime) bool {
 		return true
 	}
 	return rt.OwnerID.Valid && uuidToString(rt.OwnerID) == uuidToString(member.UserID)
+}
+
+// requireTaskTokenRuntimeReport limits a bot to runtimes that both people
+// behind it own or administer.
+func (h *Handler) requireTaskTokenRuntimeReport(w http.ResponseWriter, r *http.Request, rt db.AgentRuntime, operation string) bool {
+	return h.requireTaskTokenPeople(w, r, uuidToString(rt.WorkspaceID), operation, func(requester, owner db.Member) bool {
+		return canEditRuntime(requester, rt) && canEditRuntime(owner, rt)
+	})
 }
 
 func (h *Handler) ListAgentRuntimes(w http.ResponseWriter, r *http.Request) {

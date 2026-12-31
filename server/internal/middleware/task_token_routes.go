@@ -109,6 +109,12 @@ var taskTokenAllowedRoutes = []taskTokenRouteRule{
 	{"POST", "/api/issues/{id}/squad-evaluated"}, {"GET", "/api/issues/{id}/subscribers"},
 	{"POST", "/api/issues/{id}/labels"}, {"DELETE", "/api/issues/{id}/labels/{labelId}"},
 	{"GET", "/api/labels/{id}"}, {"GET", "/api/labels/{id}/"},
+	// Judged by the person who asked for the task; see requireTaskTokenPeople.
+	{"GET", "/api/tasks/{taskId}/usage"},
+	{"GET", "/api/runtimes/{runtimeId}/usage"}, {"GET", "/api/runtimes/{runtimeId}/activity"},
+	{"GET", "/api/workspaces/{id}/runtime-profiles"},
+	{"POST", "/api/agents"}, {"POST", "/api/agents/"},
+	{"PUT", "/api/projects/{id}"}, {"PUT", "/api/projects/{id}/"},
 }
 
 // routedPath is the path chi routes on.
