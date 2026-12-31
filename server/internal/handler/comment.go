@@ -1595,6 +1595,11 @@ func (h *Handler) UpdateComment(w http.ResponseWriter, r *http.Request) {
 	actorType, actorID := h.resolveActor(r, userID, workspaceID)
 	isAuthor := existing.AuthorType == actorType && uuidToString(existing.AuthorID) == actorID
 	isAdmin := roleAllowed(member.Role, "owner", "admin")
+	// A task token does not inherit its owner's right to rewrite what others
+	// wrote.
+	if _, isTask := middleware.TaskTokenScopeFromContext(r.Context()); isTask && isAdmin && !isAuthor {
+		isAdmin = taskTokenDecision(r.Context(), false, true, "comment.edit_other")
+	}
 	if !isAuthor && !isAdmin {
 		writeError(w, http.StatusForbidden, "only comment author or admin can edit")
 		return

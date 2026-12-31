@@ -97,6 +97,44 @@ func TestInitiateListModels_PrivateRuntimeForbidsPlainMember(t *testing.T) {
 	}
 }
 
+// Reading a model list result needs the same access as requesting it, and the
+// request must belong to the runtime in the URL.
+func TestGetModelListRequest_RequiresRuntimeAccess(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	_, _, memberID := privateAgentTestFixture(t)
+	runtimeID := handlerTestRuntimeID(t)
+	otherRuntimeID := createRuntimeLocalSkillTestRuntime(t, memberID)
+	req, err := testHandler.ModelListStore.Create(context.Background(), runtimeID)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	var outsiderID string
+	if err := testPool.QueryRow(context.Background(),
+		`INSERT INTO "user" (name, email) VALUES ('Model List Outsider', 'model-list-outsider@multica.ai') RETURNING id`).Scan(&outsiderID); err != nil {
+		t.Fatalf("create outsider: %v", err)
+	}
+	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id = $1`, outsiderID) })
+
+	for _, tc := range []struct {
+		name, userID, runtimeID string
+		want                    int
+	}{
+		{"workspace owner", testUserID, runtimeID, http.StatusOK},
+		{"plain member", memberID, runtimeID, http.StatusForbidden},
+		{"plain member through own runtime", memberID, otherRuntimeID, http.StatusNotFound},
+		{"non-member", outsiderID, runtimeID, http.StatusNotFound},
+	} {
+		w := httptest.NewRecorder()
+		r := newRequestAs(tc.userID, "GET", "/api/runtimes/"+tc.runtimeID+"/models/"+req.ID, nil)
+		testHandler.GetModelListRequest(w, withURLParams(r, "runtimeId", tc.runtimeID, "requestId", req.ID))
+		if w.Code != tc.want {
+			t.Errorf("%s: got %d, want %d: %s", tc.name, w.Code, tc.want, w.Body.String())
+		}
+	}
+}
+
 // Editing or starting an autopilot decides what its agent is told, so for a
 // private agent it needs the same standing as handing that agent work.
 func TestAutopilotPrivateAgentNeedsAgentAccess(t *testing.T) {

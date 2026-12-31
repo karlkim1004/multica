@@ -90,6 +90,8 @@ func RegionOrDefault(s string) Region {
 type DropReason string
 
 const (
+	DropReasonAgentAccessDenied DropReason = "agent_access_denied"
+
 	// DropReasonUnboundUser — the sender's open_id has no row in
 	// lark_user_binding for this installation. The Bot replies with the
 	// binding card; the message itself is not stored.

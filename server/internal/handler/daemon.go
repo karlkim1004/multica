@@ -3099,6 +3099,15 @@ func (h *Handler) ListTaskMessagesByUser(w http.ResponseWriter, r *http.Request)
 	if !h.requireTaskReader(w, r, task) {
 		return
 	}
+	allowed, err := h.taskTokenCanReadTranscript(r, task, wsID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve task access")
+		return
+	}
+	if !allowed {
+		writeError(w, http.StatusForbidden, "not your task")
+		return
+	}
 
 	var (
 		messages []db.TaskMessage
