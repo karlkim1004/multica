@@ -159,7 +159,7 @@ func (s *IssueService) SweepStaleAssigned(ctx context.Context, workspaceID pgtyp
 			if err != nil || agent.Status != "idle" || !agent.RuntimeID.Valid || agent.ArchivedAt.Valid {
 				continue
 			}
-			initiator, ok := s.TaskService.RecoveryInitiator(ctx, candidate.CreatorType, candidate.CreatorID, agent)
+			initiator, ok := s.TaskService.RecoveryInitiator(ctx, candidate.ID, candidate.CreatorType, candidate.CreatorID, agent)
 			if !ok {
 				continue
 			}
@@ -449,6 +449,9 @@ func (s *IssueService) Create(ctx context.Context, p IssueCreateParams, opts Iss
 	}
 	if err != nil {
 		return IssueCreateResult{}, fmt.Errorf("create issue: %w", err)
+	}
+	if err := recordIssueRequester(ctx, qtx, issue, opts.InitiatorUserID); err != nil {
+		return IssueCreateResult{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {

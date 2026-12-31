@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -16,7 +17,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/multica-ai/multica/server/internal/analytics"
 	"github.com/multica-ai/multica/server/internal/auth"
+	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/middleware"
+	"github.com/multica-ai/multica/server/internal/service"
+	"github.com/multica-ai/multica/server/internal/util"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 // issueToken starts a task on bot about issue and returns its token and id.
@@ -455,4 +460,72 @@ func TestTaskTokenTaskUsageRefusesOthersChat(t *testing.T) {
 	task := w.scan(`INSERT INTO agent_task_queue(agent_id,runtime_id,chat_session_id,status) SELECT id,runtime_id,$2,'completed' FROM agent WHERE id=$1 RETURNING id`, w.bot["N"], w.chat("O"))
 	w.expect(t, "GET", "/api/tasks/"+task+"/usage", nil,
 		requesterCase{"O", "O", 200}, requesterCase{"O", "M", 403}, requesterCase{"M", "O", 403}, requesterCase{"O", "", 403})
+}
+
+// restartIssue has a bot create an issue for requester, assigned to bot N, and
+// ages it so that nothing but a sweep will start it again.
+func (w *taskTokenWorld) restartIssue(requester string) string {
+	w.t.Helper()
+	token := w.botToken("M", "O", requester)
+	id := w.create(token, map[string]any{"title": "restart for " + requester, "status": "todo", "assignee_type": "agent", "assignee_id": w.bot["N"]})
+	w.exec(`DELETE FROM agent_task_queue WHERE issue_id=$1`, id)
+	w.exec(`UPDATE agent SET status='idle' WHERE id=$1`, w.bot["N"])
+	return id
+}
+
+// A run that starts by itself on an issue a bot created acts for the person the
+// bot created it for, with no more access than they have.
+func TestAutomaticRestartKeepsRequester(t *testing.T) {
+	t.Setenv(taskTokenAuditEnv, "")
+	restarts := map[string]func(w *taskTokenWorld, id string){
+		"stale todo": func(w *taskTokenWorld, id string) {
+			w.exec(`UPDATE issue SET updated_at=now()-interval '30 days' WHERE id=$1`, id)
+			q, bus := db.New(testPool), events.New()
+			service.NewIssueService(q, testPool, bus, nil, service.NewTaskService(q, testPool, nil, bus)).
+				SweepStaleAssigned(context.Background(), util.MustParseUUID(w.ws))
+		},
+		"waiting recall": func(w *taskTokenWorld, id string) {
+			w.exec(`UPDATE issue SET status='blocked', metadata=jsonb_build_object('waiting_on','agent:'||$2::text,'waiting_since',$3::text,'unblock_condition','x') WHERE id=$1`,
+				id, w.bot["N"], nowMinusHoursRFC3339(100))
+			q := db.New(testPool)
+			sweepWaitingRecalls(context.Background(), q, service.NewTaskService(q, testPool, nil, events.New()))
+		},
+	}
+	for name, restart := range restarts {
+		for requester, want := range map[string]int{"G": denied, "M": okay, "O": okay, "": okay} {
+			t.Run(name+"/requester="+requester, func(t *testing.T) {
+				w := newTaskTokenWorld(t)
+				w.general()
+				other, id := w.issue("O"), w.restartIssue(requester)
+				restart(w, id)
+				if got := w.scan(`SELECT count(*)::text FROM agent_task_queue WHERE issue_id=$1`, id); got != "1" {
+					t.Fatalf("started %s runs, want 1", got)
+				}
+				if got := w.who(w.scan(`SELECT initiator_user_id FROM agent_task_queue WHERE issue_id=$1`, id)); got != requester {
+					t.Errorf("run acts for %q, want %q", got, requester)
+				}
+				token := w.token(w.scan(`SELECT id FROM agent_task_queue WHERE issue_id=$1`, id), "O")
+				if code, body := w.call(token, "GET", "/api/issues/"+id, nil); code != okay {
+					t.Errorf("own issue: %d: %s", code, body)
+				}
+				if code, body := w.call(token, "GET", "/api/issues/"+other, nil); code != want {
+					t.Errorf("other issue: %d, want %d: %s", code, want, body)
+				}
+			})
+		}
+	}
+}
+
+// Issues an autopilot opens keep the person its runs act for.
+func TestAutopilotIssueKeepsRequester(t *testing.T) {
+	t.Setenv(taskTokenAuditEnv, "")
+	w := newTaskTokenWorld(t)
+	id := w.autopilot("member", w.user["M"])
+	w.exec(`UPDATE autopilot SET execution_mode='create_issue' WHERE id=$1`, id)
+	if code, body := w.call(w.pat["O"], "POST", "/api/autopilots/"+id+"/trigger", map[string]any{}); code != okay {
+		t.Fatalf("trigger: %d: %s", code, body)
+	}
+	if got := w.who(w.scan(`SELECT user_id FROM issue_requester WHERE issue_id IN (SELECT id FROM issue WHERE workspace_id=$1)`, w.ws)); got != "O" {
+		t.Errorf("requester %q, want O", got)
+	}
 }
