@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 // ---------------------------------------------------------------------------
@@ -283,27 +284,35 @@ func modelListRequestTerminal(status ModelListStatus) bool {
 // Handlers
 // ---------------------------------------------------------------------------
 
-// InitiateListModels creates a pending model list request for a runtime.
-// Called by the frontend; the daemon picks it up on its next heartbeat.
-func (h *Handler) InitiateListModels(w http.ResponseWriter, r *http.Request) {
-	runtimeID := chi.URLParam(r, "runtimeId")
-	runtimeUUID, ok := parseUUIDOrBadRequest(w, runtimeID, "runtime_id")
+// requireModelListRuntime loads the runtime in the URL and checks that the
+// caller may list its models. Creating a request and reading its result share
+// this check: the request runs on the runtime owner's machine.
+func (h *Handler) requireModelListRuntime(w http.ResponseWriter, r *http.Request) (db.AgentRuntime, bool) {
+	runtimeUUID, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "runtimeId"), "runtime_id")
 	if !ok {
-		return
+		return db.AgentRuntime{}, false
 	}
-
 	rt, err := h.Queries.GetAgentRuntime(r.Context(), runtimeUUID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "runtime not found")
-		return
+		return db.AgentRuntime{}, false
 	}
 	member, ok := h.requireWorkspaceMember(w, r, uuidToString(rt.WorkspaceID), "runtime not found")
 	if !ok {
-		return
+		return db.AgentRuntime{}, false
 	}
-	// The request is executed on the runtime owner's machine.
 	if !canUseRuntimeForAgent(member, rt) {
 		writeError(w, http.StatusForbidden, "you cannot use this runtime")
+		return db.AgentRuntime{}, false
+	}
+	return rt, true
+}
+
+// InitiateListModels creates a pending model list request for a runtime.
+// Called by the frontend; the daemon picks it up on its next heartbeat.
+func (h *Handler) InitiateListModels(w http.ResponseWriter, r *http.Request) {
+	rt, ok := h.requireModelListRuntime(w, r)
+	if !ok {
 		return
 	}
 	if rt.Status != "online" {
@@ -321,6 +330,10 @@ func (h *Handler) InitiateListModels(w http.ResponseWriter, r *http.Request) {
 
 // GetModelListRequest returns the status of a model list request.
 func (h *Handler) GetModelListRequest(w http.ResponseWriter, r *http.Request) {
+	rt, ok := h.requireModelListRuntime(w, r)
+	if !ok {
+		return
+	}
 	requestID := chi.URLParam(r, "requestId")
 
 	req, err := h.ModelListStore.Get(r.Context(), requestID)
@@ -328,7 +341,7 @@ func (h *Handler) GetModelListRequest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load request: "+err.Error())
 		return
 	}
-	if req == nil {
+	if req == nil || req.RuntimeID != uuidToString(rt.ID) {
 		writeError(w, http.StatusNotFound, "request not found")
 		return
 	}

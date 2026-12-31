@@ -37,6 +37,10 @@ type fakeDedupRow struct {
 // processed=false. The default empty map means "first delivery for
 // every message_id".
 type fakeQueries struct {
+	agent             db.Agent
+	agentErr          error
+	member            db.Member
+	memberErr         error
 	installationByApp db.LarkInstallation
 	installationErr   error
 	userBinding       db.LarkUserBinding
@@ -81,6 +85,14 @@ func (f *fakeQueries) GetLarkUserBindingByOpenID(ctx context.Context, arg db.Get
 		}
 	}
 	return f.userBinding, f.userBindingErr
+}
+
+func (f *fakeQueries) GetAgentInWorkspace(ctx context.Context, arg db.GetAgentInWorkspaceParams) (db.Agent, error) {
+	return f.agent, f.agentErr
+}
+
+func (f *fakeQueries) GetMemberByUserAndWorkspace(ctx context.Context, arg db.GetMemberByUserAndWorkspaceParams) (db.Member, error) {
+	return f.member, f.memberErr
 }
 
 func (f *fakeQueries) GetChatSession(ctx context.Context, id pgtype.UUID) (db.ChatSession, error) {
@@ -1746,5 +1758,37 @@ func TestDispatcher_InTxMarkSucceedsAndSkipsPostFinalize(t *testing.T) {
 	if queries.calledRelease != 0 {
 		t.Fatalf("dispatcher must not release after successful in-tx Mark; calledRelease=%d",
 			queries.calledRelease)
+	}
+}
+
+func TestLarkSenderAgentAccess(t *testing.T) {
+	sender := validUUID(0x11)
+	other := validUUID(0x22)
+	for _, tc := range []struct {
+		name       string
+		visibility string
+		owner      pgtype.UUID
+		role       string
+		memberErr  error
+		want       bool
+	}{
+		{name: "private agent allows agent owner", visibility: "private", owner: sender, role: "member", want: true},
+		{name: "private agent allows workspace owner", visibility: "private", owner: other, role: "owner", want: true},
+		{name: "private agent allows workspace admin", visibility: "private", owner: other, role: "admin", want: true},
+		{name: "private agent denies ordinary member", visibility: "private", owner: other, role: "member"},
+		{name: "private agent denies revoked member", visibility: "private", owner: sender, memberErr: pgx.ErrNoRows},
+		{name: "workspace agent allows member", visibility: "workspace", owner: other, role: "member", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := Dispatcher{Queries: &fakeQueries{
+				agent:     db.Agent{Visibility: tc.visibility, OwnerID: tc.owner},
+				member:    db.Member{Role: tc.role},
+				memberErr: tc.memberErr,
+			}}
+			got, err := d.senderCanUseAgent(context.Background(), validUUID(0x33), validUUID(0x44), sender)
+			if err != nil || got != tc.want {
+				t.Fatalf("senderCanUseAgent() = (%t, %v), want (%t, nil)", got, err, tc.want)
+			}
+		})
 	}
 }

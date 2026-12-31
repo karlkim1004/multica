@@ -191,6 +191,8 @@ type ChatTaskEnqueuer interface {
 type DispatcherQueries interface {
 	GetLarkInstallationByAppID(ctx context.Context, appID string) (db.LarkInstallation, error)
 	GetLarkUserBindingByOpenID(ctx context.Context, arg db.GetLarkUserBindingByOpenIDParams) (db.LarkUserBinding, error)
+	GetAgentInWorkspace(ctx context.Context, arg db.GetAgentInWorkspaceParams) (db.Agent, error)
+	GetMemberByUserAndWorkspace(ctx context.Context, arg db.GetMemberByUserAndWorkspaceParams) (db.Member, error)
 	GetChatSession(ctx context.Context, id pgtype.UUID) (db.ChatSession, error)
 	ClaimLarkInboundDedup(ctx context.Context, arg db.ClaimLarkInboundDedupParams) (db.LarkInboundMessageDedup, error)
 	MarkLarkInboundDedupProcessed(ctx context.Context, arg db.MarkLarkInboundDedupProcessedParams) (int64, error)
@@ -451,6 +453,14 @@ func (d *Dispatcher) processClaimed(ctx context.Context, msg InboundMessage, ins
 		return DispatchResult{}, finalizeRelease, fmt.Errorf("load user binding: %w", err)
 	}
 
+	allowed, err := d.senderCanUseAgent(ctx, inst.WorkspaceID, inst.AgentID, binding.MulticaUserID)
+	if err != nil {
+		return DispatchResult{}, finalizeRelease, fmt.Errorf("check Lark sender agent access: %w", err)
+	}
+	if !allowed {
+		return d.drop(ctx, msg, inst.ID, DropReasonAgentAccessDenied), finalizeMark, nil
+	}
+
 	// 5. Resolve the chat_session. For group chats, the session
 	//    creator is the INSTALLER (stable workspace identity that
 	//    won't cascade-delete when individual group members churn);
@@ -608,6 +618,17 @@ func (d *Dispatcher) flushChatRun(inst db.LarkInstallation, msg InboundMessage, 
 		)
 		return
 	}
+	// The sender's access may have changed since the message was accepted.
+	allowed, err := d.senderCanUseAgent(ctx, inst.WorkspaceID, session.AgentID, initiatorUserID)
+	if err != nil {
+		d.logger().Error("lark dispatcher: flush agent access check failed",
+			"chat_session_id", uuidString(sessionID), "err", err.Error())
+		return
+	}
+	if !allowed {
+		d.drop(ctx, msg, inst.ID, DropReasonAgentAccessDenied)
+		return
+	}
 	if _, err := d.TaskService.EnqueueChatTask(ctx, session, initiatorUserID); err != nil {
 		switch {
 		case errors.Is(err, service.ErrChatTaskAgentNoRuntime):
@@ -625,6 +646,31 @@ func (d *Dispatcher) flushChatRun(inst db.LarkInstallation, msg InboundMessage, 
 			)
 		}
 	}
+}
+
+func (d *Dispatcher) senderCanUseAgent(ctx context.Context, workspaceID, agentID, userID pgtype.UUID) (bool, error) {
+	agent, err := d.Queries.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{
+		ID: agentID, WorkspaceID: workspaceID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if agent.Visibility != "private" {
+		return true, nil
+	}
+	member, err := d.Queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{
+		UserID: userID, WorkspaceID: workspaceID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return agent.OwnerID == userID || member.Role == "owner" || member.Role == "admin", nil
 }
 
 // emitFlushReply delivers an offline/archived notice for a flushed run.

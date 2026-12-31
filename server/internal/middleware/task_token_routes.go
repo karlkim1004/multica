@@ -100,6 +100,15 @@ var taskTokenAllowedRoutes = []taskTokenRouteRule{
 	{"GET", "/api/skills"}, {"GET", "/api/skills/"}, {"GET", "/api/skills/search"}, {"GET", "/api/skills/{id}"}, {"GET", "/api/skills/{id}/"},
 	{"GET", "/api/skills/{id}/files"}, {"GET", "/api/projects"}, {"GET", "/api/projects/"},
 	{"GET", "/api/projects/{id}"}, {"GET", "/api/projects/{id}/"}, {"GET", "/api/projects/{id}/resources"}, {"POST", "/api/projects"}, {"POST", "/api/projects/"},
+	// Everyday agent work. Each handler applies its own membership, private
+	// agent and ownership checks on top of this list.
+	{"GET", "/api/tasks/{taskId}/messages"}, {"POST", "/api/scheduling-tasks"},
+	{"PATCH", "/api/autopilots/{id}/triggers/{triggerId}"},
+	{"PUT", "/api/comments/{commentId}"}, {"PUT", "/api/comments/{commentId}/"},
+	{"POST", "/api/comments/{commentId}/resolve"}, {"DELETE", "/api/comments/{commentId}/resolve"},
+	{"POST", "/api/issues/{id}/squad-evaluated"}, {"GET", "/api/issues/{id}/subscribers"},
+	{"POST", "/api/issues/{id}/labels"}, {"DELETE", "/api/issues/{id}/labels/{labelId}"},
+	{"GET", "/api/labels/{id}"}, {"GET", "/api/labels/{id}/"},
 }
 
 // routedPath is the path chi routes on.

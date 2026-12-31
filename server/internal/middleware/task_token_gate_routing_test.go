@@ -43,7 +43,7 @@ func TestTaskTokenRouteGateInsideRouter(t *testing.T) {
 		{"GET", "/api/issues/i1/comments", 200},
 		{"GET", "/api/workspaces/w1/", 200},
 		{"PUT", "/api/agents/a1/skills", 403},
-		{"GET", "/api/issues/i1/subscribers", 403},
+		{"GET", "/api/issues/i1/subscribers", 200},
 		{"DELETE", "/api/issues/i1", 403},
 		{"DELETE", "/api/issues/i1%2Fmetadata%2Fk", 403},
 		{"GET", "/api/workspaces/w1/invitations", 403},
