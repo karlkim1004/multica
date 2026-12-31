@@ -405,6 +405,15 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "insufficient permissions")
 			return
 		}
+		// A task working for a general_user attaches only to its own issue.
+		limitedTask := uploaderType == ActorAgent && h.actsForGeneralUser(r, workspaceID)
+		mayAttachTo := func(issueID pgtype.UUID) bool {
+			return !limitedTask || taskTokenDecision(r.Context(), h.isTaskTokenIssue(r.Context(), issueID), true, "general_user.upload")
+		}
+		if r.FormValue("chat_session_id") != "" && !mayAttachTo(pgtype.UUID{}) {
+			writeError(w, http.StatusForbidden, errGeneralUserTask)
+			return
+		}
 
 		params := db.CreateAttachmentParams{
 			ID:           pgtype.UUID{Bytes: id, Valid: true},
@@ -433,6 +442,10 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusForbidden, "insufficient permissions")
 				return
 			}
+			if !mayAttachTo(issue.ID) {
+				writeError(w, http.StatusForbidden, errGeneralUserTask)
+				return
+			}
 			params.IssueID = issue.ID
 		}
 		if commentID := r.FormValue("comment_id"); commentID != "" {
@@ -443,6 +456,10 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 			comment, err := h.Queries.GetComment(r.Context(), commentUUID)
 			if err != nil || uuidToString(comment.WorkspaceID) != workspaceID {
 				writeError(w, http.StatusForbidden, "invalid comment_id")
+				return
+			}
+			if !mayAttachTo(comment.IssueID) {
+				writeError(w, http.StatusForbidden, errGeneralUserTask)
 				return
 			}
 			params.CommentID = comment.ID
@@ -668,6 +685,9 @@ func (h *Handler) loadAttachmentForDownload(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusForbidden, "insufficient permissions")
 		return db.Attachment{}, false
 	}
+	if !h.requireGeneralUserTaskAttachment(w, r, workspaceID, att) {
+		return db.Attachment{}, false
+	}
 	h.MembershipCache.Set(r.Context(), userID, workspaceID)
 	if !h.authorizeChatAttachment(w, r, att) {
 		return db.Attachment{}, false
@@ -790,6 +810,9 @@ func (h *Handler) ServeLocalUpload(w http.ResponseWriter, r *http.Request) {
 	actorType, _ := h.resolveActor(r, userID, workspaceID)
 	if actorType != ActorAgent && effectiveMemberRole(member.Role) == RoleGeneralUser {
 		writeError(w, http.StatusForbidden, "insufficient permissions")
+		return
+	}
+	if !h.requireGeneralUserTaskAttachment(w, r, workspaceID, att) {
 		return
 	}
 	if !h.authorizeChatAttachment(w, r, att) {

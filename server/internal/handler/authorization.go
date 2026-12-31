@@ -116,9 +116,9 @@ func (h *Handler) authorizeResource(w http.ResponseWriter, r *http.Request, work
 // workspace resource (including issue-derived endpoints such as comments,
 // metadata, labels, subscriptions, reactions, and task actions).
 //
-// This middleware is installed inside the workspace-membership group. Agent
-// task tokens retain their existing daemon-scoped authorization and must not
-// be reclassified as their backing human member here.
+// This middleware is installed inside the workspace-membership group. A task
+// token working for a general_user is limited to the issue its task is about;
+// see generalUserTaskMayUse. Other task tokens keep their own authorization.
 func (h *Handler) RestrictGeneralUserWorkspaceRoutes(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := h.resolveWorkspaceID(r)
@@ -127,8 +127,16 @@ func (h *Handler) RestrictGeneralUserWorkspaceRoutes(next http.Handler) http.Han
 			return
 		}
 		actorType, _ := h.resolveActor(r, requestUserID(r), workspaceID)
-		if actorType == ActorAgent || effectiveMemberRole(member.Role) != RoleGeneralUser {
+		if effectiveMemberRole(member.Role) != RoleGeneralUser {
 			next.ServeHTTP(w, r)
+			return
+		}
+		if actorType == ActorAgent {
+			if taskTokenDecision(r.Context(), h.generalUserTaskMayUse(r, workspaceID), true, "general_user.route") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			writeError(w, http.StatusForbidden, errGeneralUserTask)
 			return
 		}
 
@@ -158,8 +166,13 @@ func (h *Handler) RestrictGeneralUserWorkspaceList(next http.Handler) http.Handl
 			return
 		}
 
-		actorType, _ := h.resolveActor(r, userID, h.resolveWorkspaceID(r))
+		workspaceID := h.resolveWorkspaceID(r)
+		actorType, _ := h.resolveActor(r, userID, workspaceID)
 		if actorType == ActorAgent {
+			if h.actsForGeneralUser(r, workspaceID) && !taskTokenDecision(r.Context(), false, true, "general_user.workspaces") {
+				writeError(w, http.StatusForbidden, errGeneralUserTask)
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}

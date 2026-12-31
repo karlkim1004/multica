@@ -2178,6 +2178,10 @@ func (h *Handler) CreateIssue(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		if !h.generalUserMayNestUnder(r, workspaceID, id) {
+			writeError(w, http.StatusForbidden, "insufficient permissions")
+			return
+		}
 		parentIssueID = id
 	}
 	// Cross-workspace parent / project existence is enforced inside
@@ -2300,6 +2304,13 @@ func (h *Handler) CreateIssue(w http.ResponseWriter, r *http.Request) {
 
 	if errors.Is(err, service.ErrActiveDuplicate) {
 		dup := *res.DuplicateIssue
+		if !h.generalUserMaySeeDuplicate(r, workspaceID, dup) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"code":  "active_duplicate_issue",
+				"error": "an active issue with this title already exists",
+			})
+			return
+		}
 		existing := issueToResponse(dup, h.getIssuePrefix(r.Context(), dup.WorkspaceID))
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"code":  "active_duplicate_issue",
@@ -2405,6 +2416,11 @@ func (h *Handler) updateIssue(w http.ResponseWriter, r *http.Request, requireVer
 	// Track which fields were explicitly present in JSON (even if null)
 	var rawFields map[string]json.RawMessage
 	json.Unmarshal(bodyBytes, &rawFields)
+
+	if !h.generalUserTaskFieldsAllowed(r, workspaceID, rawFields) {
+		writeError(w, http.StatusForbidden, errGeneralUserTask)
+		return
+	}
 
 	// Auto-close configuration grants authority to a later agent comment. A
 	// task token carries its host user's identity for ordinary issue work, so
