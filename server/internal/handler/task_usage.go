@@ -41,6 +41,21 @@ func (h *Handler) GetTaskUsage(w http.ResponseWriter, r *http.Request) {
 	if !h.requireTaskReader(w, r, task) {
 		return
 	}
+	// Another task's usage follows the same rule as its messages.
+	allowed, err := h.taskTokenCanReadTranscript(r, task, wsID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve task access")
+		return
+	}
+	if !allowed {
+		writeError(w, http.StatusForbidden, "not your task")
+		return
+	}
+	// A known requester must be allowed to read workspace data at all.
+	if scope, ok := middleware.TaskTokenScopeFromContext(r.Context()); ok && uuidToString(task.ID) != scope.TaskID &&
+		scope.InitiatorUserID != "" && !h.requireTaskTokenPeople(w, r, wsID, "task.usage", nil) {
+		return
+	}
 	rows, err := h.Queries.GetTaskUsage(r.Context(), task.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to get task usage")
