@@ -531,17 +531,39 @@ func (s *TaskService) checkInitiatorMayRun(ctx context.Context, agent db.Agent, 
 }
 
 // RecoveryInitiator names the person a sweep restarts agent for: the member who
-// created the issue, or nobody when an agent created it. ok is false when that
-// member may not use the agent. They can shape the issue the sweep acts on, so
-// the restart is skipped rather than run without a requester.
-func (s *TaskService) RecoveryInitiator(ctx context.Context, creatorType string, creatorID pgtype.UUID, agent db.Agent) (initiator pgtype.UUID, ok bool) {
+// created the issue, the person an agent created it for, or nobody when that is
+// unknown. ok is false when that person may not use the agent or cannot be
+// looked up. They can shape the issue the sweep acts on, so the restart is
+// skipped rather than run without a requester.
+func (s *TaskService) RecoveryInitiator(ctx context.Context, issueID pgtype.UUID, creatorType string, creatorID pgtype.UUID, agent db.Agent) (initiator pgtype.UUID, ok bool) {
+	initiator = creatorID
 	if creatorType != "member" {
-		return pgtype.UUID{}, true
+		requester, err := s.Queries.GetIssueRequester(ctx, issueID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return pgtype.UUID{}, true
+		}
+		if err != nil {
+			slog.Warn("recovery skipped: issue requester lookup failed", "issue_id", util.UUIDToString(issueID), "error", err)
+			return pgtype.UUID{}, false
+		}
+		initiator = requester
 	}
-	if err := s.checkInitiatorMayRun(ctx, agent, creatorID); err != nil {
+	if err := s.checkInitiatorMayRun(ctx, agent, initiator); err != nil {
 		return pgtype.UUID{}, false
 	}
-	return creatorID, true
+	return initiator, true
+}
+
+// recordIssueRequester keeps who an agent created issue for, inside the
+// transaction that creates it.
+func recordIssueRequester(ctx context.Context, q *db.Queries, issue db.Issue, requester pgtype.UUID) error {
+	if issue.CreatorType == "member" || !requester.Valid {
+		return nil
+	}
+	if err := q.RecordIssueRequester(ctx, db.RecordIssueRequesterParams{IssueID: issue.ID, UserID: requester}); err != nil {
+		return fmt.Errorf("record issue requester: %w", err)
+	}
+	return nil
 }
 
 // EnqueueTaskForIssue creates a queued task for an agent-assigned issue.

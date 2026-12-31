@@ -92,7 +92,7 @@ func recallWaitingIssue(ctx context.Context, queries *db.Queries, taskSvc *servi
 		reassignWaitingIssue(ctx, queries, issue, recallPrivateAgentText)
 		return
 	}
-	initiator, ok := taskSvc.RecoveryInitiator(ctx, issue.CreatorType, issue.CreatorID, agent)
+	initiator, ok := taskSvc.RecoveryInitiator(ctx, issue.ID, issue.CreatorType, issue.CreatorID, agent)
 	if !ok {
 		return
 	}

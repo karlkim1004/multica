@@ -841,6 +841,17 @@ func (q *Queries) GetIssueInWorkspace(ctx context.Context, arg GetIssueInWorkspa
 	return i, err
 }
 
+const getIssueRequester = `-- name: GetIssueRequester :one
+SELECT user_id FROM issue_requester WHERE issue_id = $1
+`
+
+func (q *Queries) GetIssueRequester(ctx context.Context, issueID pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getIssueRequester, issueID)
+	var user_id pgtype.UUID
+	err := row.Scan(&user_id)
+	return user_id, err
+}
+
 const listChildIssues = `-- name: ListChildIssues :many
 SELECT id, workspace_id, title, description, status, priority, assignee_type, assignee_id, creator_type, creator_id, parent_issue_id, acceptance_criteria, context_refs, position, due_date, created_at, updated_at, number, project_id, origin_type, origin_id, first_executed_at, start_date, metadata, stage, auto_close_allowed, implementation_agent_id, current_ref, external_validation_required, auto_close_criteria_version FROM issue
 WHERE parent_issue_id = $1
@@ -1306,6 +1317,21 @@ func (q *Queries) MarkIssueFirstExecuted(ctx context.Context, id pgtype.UUID) (M
 		&i.FirstExecutedAt,
 	)
 	return i, err
+}
+
+const recordIssueRequester = `-- name: RecordIssueRequester :exec
+INSERT INTO issue_requester (issue_id, user_id) VALUES ($1, $2)
+ON CONFLICT (issue_id) DO NOTHING
+`
+
+type RecordIssueRequesterParams struct {
+	IssueID pgtype.UUID `json:"issue_id"`
+	UserID  pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) RecordIssueRequester(ctx context.Context, arg RecordIssueRequesterParams) error {
+	_, err := q.db.Exec(ctx, recordIssueRequester, arg.IssueID, arg.UserID)
+	return err
 }
 
 const setIssueMetadataKey = `-- name: SetIssueMetadataKey :one

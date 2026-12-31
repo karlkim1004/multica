@@ -420,3 +420,10 @@ UPDATE issue
 SET first_executed_at = now()
 WHERE id = $1 AND first_executed_at IS NULL
 RETURNING id, workspace_id, creator_type, creator_id, first_executed_at;
+
+-- name: RecordIssueRequester :exec
+INSERT INTO issue_requester (issue_id, user_id) VALUES ($1, $2)
+ON CONFLICT (issue_id) DO NOTHING;
+
+-- name: GetIssueRequester :one
+SELECT user_id FROM issue_requester WHERE issue_id = $1;
