@@ -7,8 +7,8 @@ HOST=${CUTOVER_HOST:-ubuntu@152.67.216.156}
 KEY=${CUTOVER_KEY:-$HOME/.ssh/oracle_dashboard}
 SSH=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$KEY" "$HOST")
 SCP=(scp -q -o BatchMode=yes -o StrictHostKeyChecking=yes -i "$KEY")
-EXPECTED_AIDO=ed8ce46ca883afa8376352041f0e927fa45966ffe5bd51d71680d0964e6ddd02
-EXPECTED_MULTICA=68f4cabcca33744492551e5021f8e589683d136f95246731b0779ec56445bab3
+EXPECTED_AIDO=0a08b9d889bbfc075b79a8779fee25a3a23b27541b57ac2685f5a76c4db2f0c9
+EXPECTED_MULTICA=05f12f301d596f96d169d4f65fc7c34d5c92cad39cc0269743380be28deaaba1
 TARGET_AIDO=$(shasum -a 256 "$HERE/aido.nexai.co.kr" | awk '{print $1}')
 TARGET_MULTICA=$(shasum -a 256 "$HERE/multica.nexai.co.kr" | awk '{print $1}')
 REMOTE_DIR=/var/tmp/nex4407-cutover
@@ -98,11 +98,17 @@ header '^location: https://accounts\.google\.com/.*redirect_uri=https%3A%2F%2Fai
 # Usage details are owner-only; this anonymous cutover smoke check must not receive them.
 probe $A /api/dashboard/llm-limit-status 401
 probe $A /api/upload-file 405
+probe $A /api/aido/app/download/latest 404
+probe $A /api/aido/board/ 404
+probe $A '/_next/image?url=/login&w=64&q=75' 404
 # The server upgrades only with a workspace; a bare /ws is a correct 400. curl then times out on
 # the open socket, which is expected.
-ws=$(get $A '/ws?workspace_slug=nexai' --http1.1 --max-time 3 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+ws=$(get $A '/ws?workspace_slug=nexai' --http1.1 --max-time 3 -H 'Origin: https://aido.nexai.co.kr' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
 [[ $ws == 101 ]] || fail "$A /ws websocket status=$ws expected=101"
 echo "$A /ws websocket 101"
+ws=$(get $A '/ws?workspace_slug=nexai' --http1.1 --max-time 3 -H 'Origin: https://example.invalid' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+[[ $ws == 403 ]] || fail "$A /ws unauthorized Origin status=$ws expected=403"
+echo "$A /ws unauthorized Origin 403"
 
 probe $M / 302
 header '^location: https://nexai\.co\.kr/' "$M / missing expected Location"
