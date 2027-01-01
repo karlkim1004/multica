@@ -14,33 +14,58 @@ SCREEN_ACCOUNTS_INPUT=${SCREEN_ACCOUNTS_INPUT:-$STAGE_ROOT/screen-accounts.json}
 SCREEN_ENV_FILE=${SCREEN_ENV_FILE:-$ADMIN_ROOT/.config/nexai-workbench-preview/google.env}
 SCREEN_CONFIG=${SCREEN_CONFIG:-$SYSTEMD_DROPIN_DIR/zz-nex1957-443.conf}
 SCREEN_SOURCE=${SCREEN_SOURCE:-$SYSTEMD_DROPIN_DIR/nex3784-google.conf}
-SCREEN_APP_SOURCE=${SCREEN_APP_SOURCE:-$STAGE_ROOT/nexai-workbench-server.py}
-SCREEN_APP_TARGET=${SCREEN_APP_TARGET:-$ADMIN_ROOT/nexai-workbench-preview/app/server.py}
+SCREEN_APP_STAGE_DIR=${SCREEN_APP_STAGE_DIR:-$STAGE_ROOT/workbench-screen}
+SCREEN_APP_DIR=${SCREEN_APP_DIR:-$ADMIN_ROOT/nexai-workbench-preview/app}
+SCREEN_LIMIT_ENV=${SCREEN_LIMIT_ENV:-/etc/nexai-workbench-sub.env}
 SCREEN_BACKEND_PORT=${SCREEN_BACKEND_PORT:-8080}
 SCREEN_FRONTEND_PORT=${SCREEN_FRONTEND_PORT:-3000}
 SERVE_BEFORE=${SERVE_BEFORE:-$BACKUP/serve.before.json}
 SERVE_CMD=${SERVE_CMD:-tailscale}
 SUDO_CMD=${SUDO_CMD:-sudo}
 
-# PR #118 (NEX-4379) is the reviewed production source. The only accepted
-# prior target is the deployed NEX-3784 source observed during this cutover.
-SCREEN_APP_SHA256=addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d
-SCREEN_APP_PREVIOUS_SHA256=82753ba2f578a40cffbc40a00400cefd352edcb7899bf40973529dfafc5b1aff
+SCREEN_FILES=(server.py index.html web_auth.py)
+SCREEN_SHA256=(
+  3b77d7de69ed636e4ac2872a4b4a556af256a6fd8b39d34a6bdd60125a467a98
+  e3cc245032edf52c9688568b27a1feff55f41c23a0964c46728181dfef076e3b
+  b8279ea251496ad8751a7e53926cebe286b296cbe8e10fe761a77761d431251f
+)
+SCREEN_PREVIOUS_SHA256=(
+  addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d
+  eba8f8949f2a53cd6bc4c1ccc898058a1ec07640ad79fe9fdfd3fd2631cb00a1
+  2ef557e2947a7a4953bdce6f7d85a2934c0411e77a3892efad56467f9929d86b
+)
 action=${1:-}
 die() { echo "STOP: $*" >&2; exit 1; }
 sudo_run() { "$SUDO_CMD" -n "$@"; }
 
 validate_files() {
-  [[ $BACKUP == /* && $SCREEN_CONFIG == /* && $SCREEN_SOURCE == /* ]] || die "paths must be absolute"
-  [[ -f $SCREEN_ACCOUNTS && -f $SCREEN_ENV_FILE && -f $SCREEN_APP_TARGET ]] || die "current screen account files missing"
+  [[ $BACKUP == /* && $SCREEN_CONFIG == /* && $SCREEN_SOURCE == /* && $SCREEN_APP_DIR == /* && $SCREEN_APP_STAGE_DIR == /* ]] || die "paths must be absolute"
+  [[ -f $SCREEN_ACCOUNTS && -f $SCREEN_ENV_FILE ]] || die "current screen account files missing"
   [[ $(stat -c %a "$SCREEN_ACCOUNTS") == 600 && $(stat -c %a "$SCREEN_ENV_FILE") == 600 ]] || die "screen account and env files must have mode 0600"
 }
 
+file_hash() { sha256sum -- "$1" | awk '{print $1}'; }
+
 validate_app_source() {
-  [[ $(sha256sum "$SCREEN_APP_SOURCE" | awk '{print $1}') == "$SCREEN_APP_SHA256" ]] || die "screen app source is not the reviewed NEX-4379 PR #118 version"
-  local target_hash
-  target_hash=$(sha256sum "$SCREEN_APP_TARGET" | awk '{print $1}')
-  [[ $target_hash == "$SCREEN_APP_SHA256" || $target_hash == "$SCREEN_APP_PREVIOUS_SHA256" ]] || die "screen app target has an unrecognized version"
+  local i name target_hash
+  for i in "${!SCREEN_FILES[@]}"; do
+    name=${SCREEN_FILES[i]}
+    [[ $(file_hash "$SCREEN_APP_STAGE_DIR/$name") == "${SCREEN_SHA256[i]}" ]] || die "unrecognized staged screen file: $name"
+    target_hash=$(file_hash "$SCREEN_APP_DIR/$name")
+    [[ $target_hash == "${SCREEN_SHA256[i]}" || $target_hash == "${SCREEN_PREVIOUS_SHA256[i]}" ]] ||
+      die "unrecognized installed screen file: $name"
+  done
+}
+
+validate_limit_env() {
+  [[ $SCREEN_LIMIT_ENV =~ ^/[a-zA-Z0-9_./-]+$ ]] || die "invalid screen gauge env path"
+  sudo_run awk -F= '
+    /^[[:space:]]*(#|$)/ { next }
+    $1 == "NEXAI_LLM_LIMIT_OWNER_ID" && length($0) > length($1) + 1 { owner++; next }
+    $1 == "NEXAI_LLM_LIMIT_RELAY_TOKEN" && length($0) > length($1) + 1 { relay++; next }
+    { unexpected++ }
+    END { exit !(owner == 1 && relay == 1 && !unexpected) }
+  ' "$SCREEN_LIMIT_ENV" || die "screen gauge env must contain only the owner and relay settings"
 }
 
 validate_screen_source() {
@@ -58,11 +83,12 @@ PY
 }
 
 validate_auth_config() {
-  local accounts=$1 envfile=$2 expected=$3 verify_url=${4:-}
-  PYTHONPATH="$(dirname "$SCREEN_APP_TARGET")${PYTHONPATH:+:$PYTHONPATH}" python3 - "$accounts" "$envfile" "$expected" "$verify_url" "$STAGE" "$STAGE_DB" <<'PY'
+  local accounts=$1 envfile=$2 expected=$3 verify_url=${4:-} auth_dir=${5:-$SCREEN_APP_DIR}
+  python3 -I -B - "$accounts" "$envfile" "$expected" "$verify_url" "$STAGE" "$STAGE_DB" "$auth_dir" <<'PY'
 import json, os, subprocess, sys, urllib.request
 from pathlib import Path
-accounts_path, env_path, expected_path, verify_url, container, database = sys.argv[1:]
+accounts_path, env_path, expected_path, verify_url, container, database, auth_dir = sys.argv[1:]
+sys.path.insert(0, auth_dir)
 def envfile(path):
     values = {}
     for raw in Path(path).read_text().splitlines():
@@ -154,6 +180,8 @@ PY
 check() {
   validate_files
   validate_screen_source
+  validate_app_source
+  validate_limit_env
   validate_auth_config "$SCREEN_ACCOUNTS" "$SCREEN_ENV_FILE" -
   command -v "$SUDO_CMD" >/dev/null || die "sudo command unavailable"
   command -v "$SERVE_CMD" >/dev/null || die "tailscale command unavailable"
@@ -174,7 +202,12 @@ snapshot() {
     validate_serve_state "$BACKUP/serve.before.json"
     if [[ -e $SCREEN_CONFIG ]]; then cp -p "$SCREEN_CONFIG" "$BACKUP/config.before"
     else : > "$BACKUP/config.absent"; chmod 600 "$BACKUP/config.absent"; fi
-    cp -p "$SCREEN_APP_TARGET" "$BACKUP/app.before.py"
+    mkdir -p "$BACKUP/screen.before"
+    local name
+    for name in "${SCREEN_FILES[@]}"; do
+      cp -p "$SCREEN_APP_DIR/$name" "$BACKUP/screen.before/$name"
+    done
+    (cd "$BACKUP/screen.before" && sha256sum -- "${SCREEN_FILES[@]}") > "$BACKUP/screen.before.sha256"
     cp -p "$SCREEN_ACCOUNTS" "$BACKUP/accounts.before.json"
     cp -p "$SCREEN_ENV_FILE" "$BACKUP/google-env.before"
     if [[ $BACKUP/serve.before.json != "$SERVE_BEFORE" ]]; then
@@ -185,10 +218,11 @@ snapshot() {
 }
 
 write_dropin() {
-  python3 - "$SCREEN_SOURCE" "$BACKUP/screen-config.next" <<'PY'
+  python3 - "$SCREEN_SOURCE" "$BACKUP/screen-config.next" "$SCREEN_LIMIT_ENV" <<'PY'
 import sys
 from pathlib import Path
-source, target = map(Path, sys.argv[1:])
+source, target = map(Path, sys.argv[1:3])
+limit_env = sys.argv[3]
 text = source.read_text()
 old = "--https-origin https://nexai-server-1.tail96baca.ts.net:8443"
 new = "--https-origin https://aido.nexai.co.kr"
@@ -198,17 +232,18 @@ elif text.count(new) != 1:
     raise SystemExit("STOP: expected exactly one reviewed HTTPS origin")
 if new not in text or "--https-origin https://nexai-server-1.tail96baca.ts.net" in text:
     raise SystemExit("STOP: HTTPS origin is not the public AIDO origin")
-target.write_text(text)
+target.write_text(text.rstrip() + "\n[Service]\n"
+                  "Environment=NEXAI_LLM_LIMIT_UPSTREAM_URL=https://aido.nexai.co.kr/api/dashboard/llm-limit-status\n"
+                  f"EnvironmentFile={limit_env}\n")
 PY
   sudo_run install -D -m 600 "$BACKUP/screen-config.next" "$SCREEN_CONFIG"
 }
 
 apply() {
   check
-  [[ -f $SCREEN_ACCOUNTS_INPUT && -f $ACCOUNT_INPUT && -f $SCREEN_APP_SOURCE ]] || die "staged accounts or reviewed screen source is missing"
+  [[ -f $SCREEN_ACCOUNTS_INPUT && -f $ACCOUNT_INPUT ]] || die "staged accounts or reviewed screen source is missing"
   [[ $(stat -c %a "$SCREEN_ACCOUNTS_INPUT") == 600 && $(stat -c %a "$ACCOUNT_INPUT") == 600 ]] || die "staged account input files must have mode 0600"
-  validate_app_source
-  validate_auth_config "$SCREEN_ACCOUNTS_INPUT" "$SCREEN_ENV_FILE" "$ACCOUNT_INPUT" "http://127.0.0.1:${VERIFY_PORT:-8080}"
+  validate_auth_config "$SCREEN_ACCOUNTS_INPUT" "$SCREEN_ENV_FILE" "$ACCOUNT_INPUT" "http://127.0.0.1:${VERIFY_PORT:-8080}" "$SCREEN_APP_STAGE_DIR"
   snapshot
   python3 - "$SCREEN_ACCOUNTS" "$SCREEN_ACCOUNTS_INPUT" "$SCREEN_ENV_FILE" <<'PY'
 import json, sys
@@ -229,8 +264,19 @@ else:
 envp.write_text("\n".join(lines) + "\n")
 PY
   chmod 600 "$SCREEN_ACCOUNTS" "$SCREEN_ENV_FILE"
-  install -m 644 "$SCREEN_APP_SOURCE" "$SCREEN_APP_TARGET.next"
-  mv -f "$SCREEN_APP_TARGET.next" "$SCREEN_APP_TARGET"
+  local i name
+  for i in "${!SCREEN_FILES[@]}"; do
+    name=${SCREEN_FILES[i]}
+    install -m 644 "$SCREEN_APP_STAGE_DIR/$name" "$SCREEN_APP_DIR/$name.next"
+    [[ $(file_hash "$SCREEN_APP_DIR/$name.next") == "${SCREEN_SHA256[i]}" ]] ||
+      die "screen file changed while staging: $name"
+  done
+  for i in "${!SCREEN_FILES[@]}"; do
+    name=${SCREEN_FILES[i]}
+    mv -f "$SCREEN_APP_DIR/$name.next" "$SCREEN_APP_DIR/$name"
+    [[ $(file_hash "$SCREEN_APP_DIR/$name") == "${SCREEN_SHA256[i]}" ]] ||
+      die "screen file installation verification failed: $name"
+  done
   write_dropin
   sudo_run systemctl daemon-reload
   sudo_run systemctl restart nexai-workbench-preview
@@ -306,13 +352,22 @@ PY
 
 rollback() {
   [[ -f $BACKUP/started ]] || { echo "screen rollback ok (nothing to restore)"; return 0; }
+  (cd "$BACKUP/screen.before" && sha256sum -c "$BACKUP/screen.before.sha256") ||
+    die "screen backup verification failed"
   restore_serve
   if [[ -f $BACKUP/config.before ]]; then sudo_run install -D -m 600 "$BACKUP/config.before" "$SCREEN_CONFIG"
   elif [[ -f $BACKUP/config.absent ]]; then sudo_run rm -f "$SCREEN_CONFIG"
   else die "screen drop-in backup is incomplete"
   fi
-  install -m 644 "$BACKUP/app.before.py" "$SCREEN_APP_TARGET.rollback"
-  mv -f "$SCREEN_APP_TARGET.rollback" "$SCREEN_APP_TARGET"
+  local name
+  for name in "${SCREEN_FILES[@]}"; do
+    cp -p "$BACKUP/screen.before/$name" "$SCREEN_APP_DIR/$name.rollback"
+  done
+  for name in "${SCREEN_FILES[@]}"; do
+    mv -f "$SCREEN_APP_DIR/$name.rollback" "$SCREEN_APP_DIR/$name"
+  done
+  (cd "$SCREEN_APP_DIR" && sha256sum -c "$BACKUP/screen.before.sha256") ||
+    die "screen app rollback verification failed"
   cp -p "$BACKUP/accounts.before.json" "$SCREEN_ACCOUNTS"
   cp -p "$BACKUP/google-env.before" "$SCREEN_ENV_FILE"
   sudo_run systemctl daemon-reload
@@ -320,7 +375,6 @@ rollback() {
   sudo_run systemctl is-active --quiet nexai-workbench-preview
   cmp -s "$BACKUP/accounts.before.json" "$SCREEN_ACCOUNTS" || die "accounts.json rollback verification failed"
   cmp -s "$BACKUP/google-env.before" "$SCREEN_ENV_FILE" || die "Google environment rollback verification failed"
-  cmp -s "$BACKUP/app.before.py" "$SCREEN_APP_TARGET" || die "screen app rollback verification failed"
   if [[ -f $BACKUP/config.before ]]; then
     cmp -s "$BACKUP/config.before" "$SCREEN_CONFIG" || die "systemd drop-in rollback verification failed"
   elif [[ -e $SCREEN_CONFIG ]]; then

@@ -44,7 +44,7 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 - **정지로 남는 것:** `$IDS`의 `jobs.stop`은 전환 뒤에도 꺼 둔다(`launchctl disable`, 재부팅해도 안 켜짐). `jobs.keep`은 건드리지 않는다. Multica를 쓰는데 목록에 없는 맥 작업이 생기면 사전 점검이 막는다.
 - **원본의 새 autopilot:** `$IDS`의 `autopilots`에 대상 ID, `create`, `drop` 중 하나가 없으면 사전 점검이 막는다.
 - **`nex4078-pilot`:** 연 뒤에는 재부팅해도 켜지는 유닛(`nex4411/pilot_unit.sh`)으로 띄운다. 그 유닛이 안 뜨면 예전 방식으로 켜고 알림에 `pilot_unit_failed`를 남긴다. 봇은 계속 일한다.
-- **미리 둘 파일:** `production.json`의 `srv_needs`에 적은 서버 파일(새 화면 `server.py`)이 없거나 해시가 다르면 사전 점검이 막는다. 화면 버전을 바꾸면 여기와 `screen.sh`의 해시를 함께 고친다.
+- **미리 둘 파일:** `production.json`의 `srv_needs`에 적은 서버 파일(화면 세 파일)이 없거나 해시가 다르면 사전 점검이 막는다. 화면 버전을 바꾸면 여기와 `screen.sh`의 해시를 함께 고친다.
 - 서버에 Go가 없어 채팅 비밀값 검사 도구는 `launch`가 맥에서 빌드해 보낸다. 아래 5단계의 `go run`은 서버에서 실행되지 않는다.
 
 ### 스크립트 규격
@@ -389,18 +389,29 @@ ssh admin@nexai-server-1 'stat -c "%a %n" /home/admin/multica-migration/stage11 
 
 `accounts.tsv`는 두 행의 TSV(`email`, name, workspace UUID, role)다. `screen-accounts.json`은 `accounts.sh apply`가 생성하고 `web_auth.Auth.load` 필드 전체와 고유한 home/profile/token을 갖는다. 준비 전 `screen.sh check`는 현재 배포 `accounts.json`/`google.env`만 읽어 검증하며 생성될 파일을 요구하지 않는다. `screen.sh apply`는 사전 API 검증 뒤에만 서버 파일을 바꾼다.
 
-통합 실행기는 스크립트별 입력 경로를 전달하지 않는다. 두 스크립트는 `DIR`의 상위 디렉터리에서 `multica-migration/stage11`을 찾아 다음 파일을 기본 입력으로 사용한다. 443 적용 전에는 PR #118의 최종 `server.py`도 같은 디렉터리에 준비한다. 검증된 파일 SHA-256은 `addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d`다.
+통합 실행기는 `DIR` 상위의 `multica-migration/stage11/workbench-screen`에서
+서브에서 검증한 `server.py`, `index.html`, `web_auth.py`를 읽는다.
+`production.json`과 `screen.sh`는 각 SHA-256을 고정한다.
 
-```bash
-STAGE_ROOT=/home/admin/multica-migration/stage11
-gh api 'repos/karlkim1004/nexai/contents/platform/nexai-workbench/server.py?ref=b05bdfe07def356df0cdd3cc591211b3357c98ac' --jq .content | base64 -d > "$STAGE_ROOT/nexai-workbench-server.py"
-chmod 600 "$STAGE_ROOT/nexai-workbench-server.py"
-echo 'addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d  '"$STAGE_ROOT/nexai-workbench-server.py" | sha256sum -c
-```
+| 파일 | 배포할 SHA-256 | 기존 설치 SHA-256 |
+|---|---|---|
+| `server.py` | `3b77d7de69ed636e4ac2872a4b4a556af256a6fd8b39d34a6bdd60125a467a98` | `addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d` |
+| `index.html` | `e3cc245032edf52c9688568b27a1feff55f41c23a0964c46728181dfef076e3b` | `eba8f8949f2a53cd6bc4c1ccc898058a1ec07640ad79fe9fdfd3fd2631cb00a1` |
+| `web_auth.py` | `b8279ea251496ad8751a7e53926cebe286b296cbe8e10fe761a77761d431251f` | `2ef557e2947a7a4953bdce6f7d85a2934c0411e77a3892efad56467f9929d86b` |
 
-`screen.sh` checks that the currently installed app is either the observed NEX-3784 predecessor (`82753ba2f578a40cffbc40a00400cefd352edcb7899bf40973529dfafc5b1aff`) or the PR #118 version. It atomically installs the staged PR #118 file and changes the screen server origin from `https://nexai-server-1.tail96baca.ts.net:8443` to `https://aido.nexai.co.kr`. Before changing routes, it probes localhost with `Host: aido.nexai.co.kr` and accepts the app's normal 302 without following it. After cutover, open the new screen only at `https://aido.nexai.co.kr`; the direct `ts.net` address returns 403 because the app checks the preserved Host header. The command needs noninteractive `sudo -n`; preflight verifies it before any write. Rollback replays the saved 443 root route and verifies it against the saved JSON; 8443 is left untouched and its original response is covered by the disposable rehearsal.
+`screen.sh apply`는 새 `web_auth.py`를 사용해 계정을 확인한다. 파일 세
+개를 백업하고 새 파일 세 개를 준비한 뒤 설치하며, 각각의 해시를 확인한
+후 화면 서비스를 재시작한다. 롤백은 세 파일을 복원하고 백업 해시와
+비교한다. 443 경로는 저장한 JSON으로 되돌리며 8443은 그대로 둔다.
 
-전체 disposable 리허설은 임시 PostgreSQL 컨테이너와 실제 Go API backend 및 고정된 실제 `server.py`를 띄워 계정·이관 데이터를 적용합니다. `screen.sh`는 systemd/Tailscale 대역으로 실행하고, 두 PAT의 `/api/me`, `Host`와 `Origin`이 `aido.nexai.co.kr`인 두 Google 로그인 시작 요청, `/`의 302와 `/nexai/issues`의 200, Google callback 주소, rollback 뒤 원래 8443 Host의 응답을 확인합니다. 종료할 때 임시 컨테이너와 파일을 지웁니다. 고정된 검토 화면 소스를 받으려면 Docker와 인증된 `gh` CLI가 필요합니다.
+공개 `/api/dashboard`는 전환 프런트엔드로 간다. 화면 내부 채팅 게이지는
+공개 `https://aido.nexai.co.kr/api/dashboard/llm-limit-status`를 사용한다.
+전환 시 화면 서비스 drop-in에 이 URL과 서브의 게이지 전용
+`/etc/nexai-workbench-sub.env` 참조를 함께 넣는다. 사전 점검은 값 출력
+없이 소유자·relay 설정만 들어 있는지 검사한다. 롤백은 이전 drop-in을
+복원하거나 원래 없었으면 제거한다.
+
+전체 disposable 리허설은 임시 PostgreSQL 컨테이너와 실제 Go API backend 및 검증된 화면 파일 묶음을 띄워 계정·이관 데이터를 적용합니다. `screen.sh`는 systemd/Tailscale 대역으로 실행하고, 두 PAT의 `/api/me`, `Host`와 `Origin`이 `aido.nexai.co.kr`인 두 Google 로그인 시작 요청, `/`의 302와 `/nexai/issues`의 200, Google callback 주소, rollback 뒤 원래 8443 Host의 응답을 확인합니다. 종료할 때 임시 컨테이너와 파일을 지웁니다. Docker가 필요합니다. 검증본과 이전본의 기본 경로는 서버의 화면 디렉터리이며, 별도 사본은 `SCREEN_REVIEWED_DIR`와 `SCREEN_PREVIOUS_DIR`로 지정합니다.
 
 ```bash
 python3 server/scripts/history-import/cutover/rehearse.py
@@ -414,8 +425,8 @@ export SCREEN_ACCOUNTS_INPUT=/home/admin/multica-migration/stage11/screen-accoun
 export SCREEN_ENV_FILE=/home/admin/.config/nexai-workbench-preview/google.env
 export SCREEN_CONFIG=/etc/systemd/system/nexai-workbench-preview.service.d/zz-nex1957-443.conf
 export SCREEN_SOURCE=/etc/systemd/system/nexai-workbench-preview.service.d/nex3784-google.conf
-export SCREEN_APP_SOURCE=/home/admin/multica-migration/stage11/nexai-workbench-server.py
-export SCREEN_APP_TARGET=/home/admin/nexai-workbench-preview/app/server.py
+export SCREEN_APP_STAGE_DIR=/home/admin/multica-migration/stage11/workbench-screen
+export SCREEN_APP_DIR=/home/admin/nexai-workbench-preview/app
 export SERVE_BEFORE=/home/admin/multica-migration/stage11/serve-before.json
 export BACKUP=/home/admin/multica-migration/stage11/work/accounts-screen
 bash cutover/accounts.sh check

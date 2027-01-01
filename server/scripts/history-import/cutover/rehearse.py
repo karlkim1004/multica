@@ -2,8 +2,6 @@
 """Run the complete two-account cutover path using disposable local services."""
 
 import hashlib
-import base64
-import base64
 import json
 import os
 import pathlib
@@ -226,19 +224,30 @@ def main():
         run(["docker", "run", "--rm", "--network", "host", *go_mounts, "-e", f"DATABASE_URL={db_url}",
              IMAGE, "go", "run", "./cmd/migrate", "up"], capture=True)
 
-        source = root / "nexai-workbench-server.py"
-        revision = "b05bdfe07def356df0cdd3cc591211b3357c98ac"
-        def fetch_source(path):
-            payload = run(["gh", "api", f"repos/karlkim1004/nexai/contents/{path}?ref={revision}", "--jq", ".content"], capture=True).stdout
-            return base64.b64decode(payload)
+        reviewed = pathlib.Path(os.environ.get("SCREEN_REVIEWED_DIR", "/home/admin/nexai-workbench-sub/app"))
+        previous = pathlib.Path(os.environ.get("SCREEN_PREVIOUS_DIR", "/home/admin/nexai-workbench-preview/app"))
+        screen_stage = stage / "workbench-screen"
+        screen_stage.mkdir(mode=0o700)
+        screen_names = ("server.py", "index.html", "web_auth.py")
+        expected_screen = {
+            "server.py": "3b77d7de69ed636e4ac2872a4b4a556af256a6fd8b39d34a6bdd60125a467a98",
+            "index.html": "e3cc245032edf52c9688568b27a1feff55f41c23a0964c46728181dfef076e3b",
+            "web_auth.py": "b8279ea251496ad8751a7e53926cebe286b296cbe8e10fe761a77761d431251f",
+        }
+        def screen_hashes(directory):
+            return {name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+                    for name in screen_names}
 
-        source.write_bytes(fetch_source("platform/nexai-workbench/server.py"))
-        if hashlib.sha256(source.read_bytes()).hexdigest() != "addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d":
-            raise RuntimeError("reviewed screen source SHA-256 does not match")
-        shutil.copy2(source, app_dir / "server.py")
-        shutil.copy2(source, stage / "nexai-workbench-server.py")
-        (app_dir / "web_auth.py").write_bytes(fetch_source("platform/nexai-workbench/web_auth.py"))
-        (app_dir / "index.html").write_bytes(fetch_source("platform/nexai-workbench/index.html"))
+        if screen_hashes(reviewed) != expected_screen:
+            raise RuntimeError("reviewed screen bundle SHA-256 does not match")
+        original_screen = screen_hashes(previous)
+        if any(original_screen[name] == expected_screen[name] for name in screen_names):
+            raise RuntimeError("rehearsal needs the previous version of every screen file")
+        for name in screen_names:
+            shutil.copyfile(previous / name, app_dir / name)
+            shutil.copyfile(reviewed / name, screen_stage / name)
+        limit_env = root / "gauge.env"
+        limit_env.write_text("NEXAI_LLM_LIMIT_OWNER_ID=rehearsal\nNEXAI_LLM_LIMIT_RELAY_TOKEN=synthetic\n")
         (dropins / "nex3784-google.conf").write_text(
             "[Service]\nExecStart=python server.py --https-origin https://nexai-server-1.tail96baca.ts.net:8443\n")
 
@@ -278,8 +287,8 @@ def main():
             "SCREEN_ACCOUNTS_INPUT": str(stage / "screen-accounts.json"), "SCREEN_ENV_FILE": str(google_env),
             "ACCOUNT_HOME_ROOT": str(home_root), "SCREEN_SERVER_URL": f"http://127.0.0.1:{api_port}",
             "SCREEN_CONFIG": str(dropins / "zz-nex1957-443.conf"), "SCREEN_SOURCE": str(dropins / "nex3784-google.conf"),
-            "SYSTEMD_DROPIN_DIR": str(dropins), "SCREEN_APP_SOURCE": str(stage / "nexai-workbench-server.py"),
-            "SCREEN_APP_TARGET": str(app_dir / "server.py"), "SERVE_CMD": str(bin_dir / "tailscale"),
+            "SYSTEMD_DROPIN_DIR": str(dropins), "SCREEN_APP_STAGE_DIR": str(screen_stage),
+            "SCREEN_APP_DIR": str(app_dir), "SCREEN_LIMIT_ENV": str(limit_env), "SERVE_CMD": str(bin_dir / "tailscale"),
             "SUDO_CMD": str(bin_dir / "sudo"), "FAKE_SERVE_STATE": str(serve),
             "VERIFY_PORT": str(api_port), "SCREEN_VERIFY_URL": f"http://127.0.0.1:{screen_port}/",
         }
@@ -288,7 +297,7 @@ def main():
         cli.chmod(0o700)
         baseline = {
             path: path.read_bytes()
-            for path in (env_file, screen_accounts, google_env, app_dir / "server.py", serve)
+            for path in (env_file, screen_accounts, google_env, serve, *(app_dir / name for name in screen_names))
         }
         for action in ("check", "apply", "apply"):
             run(["bash", CUTOVER / "accounts.sh", action], env=env)
@@ -322,15 +331,22 @@ def main():
             "NEXAI_GOOGLE_ALLOWED_EMAIL": f"{owner_email},{member_email}",
         }
         server = subprocess.Popen([
-            "python3", app_dir / "server.py", "--auth-config", staged_accounts,
+            "python3", screen_stage / "server.py", "--auth-config", staged_accounts,
             "--https-origin", "https://aido.nexai.co.kr", "--google-env", "--google-only",
             "--cli-binary", cli, "--port", str(screen_port),
-        ], cwd=app_dir, env=screen_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ], cwd=screen_stage, env=screen_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_port(screen_port)
         for _ in range(2):
             run(["bash", CUTOVER / "screen.sh", "apply"], env=env)
         if "--https-origin https://aido.nexai.co.kr" not in (dropins / "zz-nex1957-443.conf").read_text():
             raise RuntimeError("screen apply did not install the public AIDO origin")
+        if screen_hashes(app_dir) != expected_screen:
+            raise RuntimeError("installed screen bundle SHA-256 mismatch")
+        dropin_text = (dropins / "zz-nex1957-443.conf").read_text()
+        if (f"EnvironmentFile={limit_env}" not in dropin_text or
+                "NEXAI_LLM_LIMIT_UPSTREAM_URL=https://aido.nexai.co.kr/api/dashboard/llm-limit-status" not in dropin_text):
+            raise RuntimeError("screen gauge settings were not applied")
+        print("screen apply SHA-256: 3/3")
         wait_port(screen_port)
         root_status, root_location, _, _ = screen_request(screen_port, "/")
         page_status, _, _, _ = screen_request(screen_port, "/nexai/issues")
@@ -356,6 +372,9 @@ def main():
             env=os.environ | {"PATH": f"{path_env}:{os.environ['PATH']}", "NEX4406_DB_CONTAINER": db_container})
         for _ in range(2):
             run(["bash", CUTOVER / "screen.sh", "rollback"], env=env)
+        if screen_hashes(app_dir) != original_screen or (dropins / "zz-nex1957-443.conf").exists():
+            raise RuntimeError("screen rollback did not restore the bundle and gauge configuration")
+        print("screen rollback SHA-256: 3/3; gauge drop-in restored")
         server.terminate()
         server.wait(timeout=10)
         server = None
