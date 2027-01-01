@@ -325,7 +325,8 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
                 data = data.replace("100.96.48.73:3100:3000", f"127.0.0.1:{port + 1}:3000")
             target.write_text(data)
     env = srv / "selfhost/.env"
-    env.write_text(f"POSTGRES_PASSWORD=x\nJWT_SECRET={uuid.uuid4().hex}\nBACKEND_PORT={port}\nFRONTEND_PORT={port + 1}\nAPP_ENV=production\nALLOW_SIGNUP=false\n"
+    signing_key = uuid.uuid4().hex
+    env.write_text(f"POSTGRES_PASSWORD=x\nJWT_SECRET={signing_key}\nBACKEND_PORT={port}\nFRONTEND_PORT={port + 1}\nAPP_ENV=production\nALLOW_SIGNUP=false\n"
                    f"ALLOWED_EMAILS=ceo@example.com\nMULTICA_CHAT_SECRET_KEY={KEY}\nAIDO_API_URL=http://127.0.0.1:{port}\n"
                    f"AIDO_ALLOWED_MULTICA_USER_ID={TCEO}\nNEXAI_LLM_LIMIT_RELAY_TOKEN=synthetic-test-relay-token\n")
     env.chmod(0o600)
@@ -344,7 +345,8 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
 INSERT INTO "user" (id,name,email) VALUES ('{test_user}', 'Synthetic QA', 'stale@example.invalid');
 INSERT INTO member (workspace_id,user_id,role) VALUES ('{TGT_WS}','{test_user}','member');
 INSERT INTO personal_access_token (user_id,name,token_hash,token_prefix,created_at)
-VALUES ('{TCEO}','Synthetic existing screen token','{token_hash}','mul_aaaaaaaa',now()-interval '1 day');
+VALUES ('{TCEO}','Synthetic existing screen token','{token_hash}','mul_aaaaaaaa',now()-interval '1 day'),
+       ('{test_user}','Synthetic QA token','{'0' * 64}','mul_00000000',now()-interval '1 day');
 """)
     sh(f"docker create --name {project}-stage --network none {PROD['pg_image']} true")  # a leftover, as on the real server
     # Source: the other backend, on its own network.
@@ -353,7 +355,8 @@ VALUES ('{TCEO}','Synthetic existing screen token','{token_hash}','mul_aaaaaaaa'
        f"docker network create --subnet 10.243.{number}.16/28 {project}-src\n"
        f"docker run -d --name {project}-src-postgres --network {project}-src -e POSTGRES_PASSWORD=x -e POSTGRES_USER=multica -e POSTGRES_DB=multica -v {project}-src-pg:/var/lib/postgresql/data {PROD['pg_image']}")
     wait(f"docker exec {project}-src-postgres pg_isready -q -h 127.0.0.1 -U multica -d multica")
-    sh(f"docker run -d --name {project}-src-backend --restart unless-stopped --network {project}-src -p 127.0.0.1:{port + 3}:8080 -e JWT_SECRET=x -e APP_ENV=production "
+    source_signing_key = signing_key if login else uuid.uuid4().hex
+    sh(f"docker run -d --name {project}-src-backend --restart unless-stopped --network {project}-src -p 127.0.0.1:{port + 3}:8080 -e JWT_SECRET={source_signing_key} -e APP_ENV=production "
        f"-e DATABASE_URL='postgres://multica:x@{project}-src-postgres:5432/multica?sslmode=disable' -v {project}-src-up:/app/data/uploads {images['backend']}")
     for p in (port, port + 3):
         wait(f"curl -fs http://127.0.0.1:{p}/health")
@@ -545,7 +548,8 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
     elif name == "stale-credentials":
         expect("stale credentials prevent opening", call("apply") == 1)
         checks = [line for r in log() if r["event"] == "cutover_check" for line in r["checks"]]
-        for reason in ("FAIL test account workspace memberships", "FAIL valid access tokens created before cutover"):
+        for reason in ("FAIL test account workspace memberships", "FAIL valid test account access tokens",
+                       "FAIL valid access tokens created before cutover", "FAIL old login sessions"):
             expect(reason, any(line.startswith(reason) for line in checks))
         expect("never opened", not any(r["event"] == "opened" for r in log()))
         restored()
