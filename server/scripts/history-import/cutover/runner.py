@@ -344,7 +344,8 @@ class Runner:
         sums = "".join(f"{v}  {k}\n" for k, v in self.c["inputs_sha256"].items())
         units = shlex.join(self.c["srv_units"])
         out = self.srv(
-            'sudo -n true; ! grep -q "^MULTICA_PGDATA_VOLUME=" "$COMPOSE_ENV_FILE"; [ "$(stat -c %a "$COMPOSE_ENV_FILE")" = 600 ]\n'
+            'sudo -n true; [ "$(stat -c %a "$COMPOSE_ENV_FILE")" = 600 ]\n'
+            'if grep -q "^MULTICA_PGDATA_VOLUME=" "$COMPOSE_ENV_FILE"; then echo "already swapped; use revert" >&2; exit 1; fi\n'
             'while IFS= read -r f; do [ -r "$DIR/$f" ] || { echo "missing compose file $f" >&2; exit 1; }; done <<< "$COMPOSE_FILES"\n'
             f'(cd "$INPUTS" && printf %s {shlex.quote(sums)} | sha256sum -c --quiet)\n'
             'free=$(df -BG --output=avail /var/lib/docker | tail -1 | tr -dc 0-9); [ "$free" -ge "$MIN_FREE_GB" ] || { echo "free ${free}G" >&2; exit 1; }\n'
@@ -936,8 +937,11 @@ class Runner:
         old = self.c.get("old_backend", "multica-backend-1")
         result = self.srv(f'sh "$T/cutover/cutover_check.sh" "$PROJECT-postgres-1" '
                           f'"http://127.0.0.1:{int(port)}" {shlex.quote(str(cut))} '
-                          f'{shlex.quote(old)} "$PROJECT-backend-1"\n', timeout=60)
-        self.log("cutover_check", port=port, checks=result.splitlines())
+                          f'{shlex.quote(old)} "$PROJECT-backend-1"\n', check=False, timeout=60)
+        checks = result.stdout.decode(errors="replace").splitlines()
+        self.log("cutover_check", port=port, checks=checks, code=result.returncode)
+        if result.returncode:
+            raise StepError("cutover credential and signup checks failed")
 
     def do_jobs_on(self):
         failed = []

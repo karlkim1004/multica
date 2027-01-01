@@ -14,8 +14,23 @@ chk "valid task tokens created before cutover" "$(q "SELECT count(*) FROM task_t
 chk "valid daemon tokens created before cutover" "$(q "SELECT count(*) FROM daemon_token WHERE expires_at>now() AND created_at<'$CUT'")" 0
 chk "signup allow_signup" "$(curl -fsS -m 10 "$API/api/config" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("allow_signup")).lower())')" false
 if [ -n "$NEW" ]; then
-  h() { docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^JWT_SECRET=//p' | sha256sum; }
-  [ "$(h "$OLD")" != "$(h "$NEW")" ] && echo "OK old login sessions: signing key differs" || { echo "FAIL old login sessions: signing key is unchanged"; fail=1; }
-  chk "task token enforcement (AUDIT_ONLY disabled)" "$(docker inspect "$NEW" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -cE '^MULTICA_TASK_TOKEN_AUDIT_ONLY=(true|1|yes)$' || true)" 0
+  backend_env() { docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null; }
+  if ! old_env=$(backend_env "$OLD") || ! new_env=$(backend_env "$NEW"); then
+    echo "FAIL backend configuration: cannot inspect both signing configurations"
+    exit 1
+  fi
+  signing_key() { printf '%s\n' "$1" | sed -n 's/^JWT_SECRET=//p'; }
+  old_key=$(signing_key "$old_env")
+  new_key=$(signing_key "$new_env")
+  if [ -z "$old_key" ] || [ -z "$new_key" ]; then
+    echo "FAIL old login sessions: signing key is missing"
+    fail=1
+  elif [ "$old_key" = "$new_key" ]; then
+    echo "FAIL old login sessions: signing key is unchanged"
+    fail=1
+  else
+    echo "OK old login sessions: signing key differs"
+  fi
+  chk "task token enforcement (AUDIT_ONLY disabled)" "$(printf '%s\n' "$new_env" | grep -cE '^MULTICA_TASK_TOKEN_AUDIT_ONLY=(true|1|yes)$' || true)" 0
 fi
 exit "$fail"

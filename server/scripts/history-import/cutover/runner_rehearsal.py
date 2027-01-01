@@ -544,9 +544,9 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         expect("nothing changed", world(box, cfg) == before)
     elif name == "stale-credentials":
         expect("stale credentials prevent opening", call("apply") == 1)
-        failed = [r["error"] for r in log() if r["event"] == "failed"]
+        checks = [line for r in log() if r["event"] == "cutover_check" for line in r["checks"]]
         for reason in ("FAIL test account workspace memberships", "FAIL valid access tokens created before cutover"):
-            expect(reason, any(reason in error for error in failed))
+            expect(reason, any(line.startswith(reason) for line in checks))
         expect("never opened", not any(r["event"] == "opened" for r in log()))
         restored()
     elif name == "never-idle":

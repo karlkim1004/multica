@@ -146,6 +146,30 @@ class RunnerTest(unittest.TestCase):
                           (root / "images.yml").read_text())
             self.assertNotIn("ports:", (root / "images-next.yml").read_text())
 
+    def test_gate_rejects_a_missing_old_signing_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docker = root / "docker"
+            docker.write_text(
+                '#!/bin/bash\n'
+                'case "$1 $2" in\n'
+                '  "inspect old") exit 1;;\n'
+                '  "inspect new") echo JWT_SECRET=synthetic;;\n'
+                '  "exec database") echo 0;;\n'
+                'esac\n'
+            )
+            curl = root / "curl"
+            curl.write_text("#!/bin/bash\necho '{\"allow_signup\":false}'\n")
+            for stub in (docker, curl):
+                stub.chmod(0o700)
+            result = subprocess.run(
+                ["sh", str(HERE / "cutover_check.sh"), "database", "http://unused",
+                 "2000-01-01T00:00:00Z", "old", "new"],
+                env={"PATH": f"{tmp}:/usr/bin:/bin"}, capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FAIL backend configuration", result.stdout)
+
     def test_every_lost_row_must_be_explained(self):
         built = {"attachment_404_exceptions": 1, "identity_exceptions": {}, "planned": {"issue": 2, "attachment": 3},
                  "source": {"issue": 2, "attachment": 4}, "not_migrated_columns": {}, "attachment_other_workspaces": 0}
@@ -194,6 +218,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertIn('"${aido_api%/}/health"', captured[0])
         self.assertIn("AIDO_API_URL health is unavailable", captured[0])
+        self.assertIn('then echo "already swapped; use revert" >&2; exit 1; fi', captured[0])
         self.assertIn("missing $k in $COMPOSE_ENV_FILE", captured[0])
 
 
