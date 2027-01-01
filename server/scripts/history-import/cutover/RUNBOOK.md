@@ -482,3 +482,50 @@ server cron과 `/etc/cron.*` 파일 목록은 원본 서비스가 아닌 시스�
 ### 격리 nginx 검증 기록
 
 실행 전후에 Oracle 운영 설정 파일은 바뀌지 않았다. 별도 `nginx:alpine` 컨테이너에서 합성 marker 설정으로 `nginx -t`를 실행해 `syntax is ok` 및 `test is successful`을 확인했다. 별도 격리 컨테이너에서 `Host`와 URI 기준 15개 요청을 보냈고 앱 경로 7개는 `MAC_APP_MARKER`, 웹/API/upload/WS/static 5개는 `SELFHOST_MARKER`, multica 화면은 `302 Location: https://nexai.co.kr/`, multica API와 WS는 410으로 모두 PASS했다. 외부 DNS와 실제 upstream 도달 여부는 이 격리 검증의 범위가 아니다.
+
+## 격리 QA 사본의 인증 교체
+
+`rotate_qa_auth.py`는 QA PostgreSQL을 직접 다룬다. 백엔드, 화면, daemon,
+예약 작업은 모두 멈추고 외부 발송 경로를 차단한다. DB는 포트를 외부에
+게시하지 않은 QA 컨테이너 하나만 남긴다. 승인된 QA 프로젝트의
+`<project>_pg`, `<project>_uploads` 볼륨과 DB 컨테이너 이름을 함께 준다.
+업로드 내용은 읽거나 바꾸지 않는다.
+
+입력 디렉터리에 0600인 `backend.env`, `screen.json`, 그리고 전용 CLI와
+daemon의 `*.profile.json` 사본을 준비한다. `backend.env`는 가입 허용,
+토큰 감사 모드 및 JWT 설정을 스크립트가 다시 쓰는 QA 설정이다. 외부 연동
+비밀과 운영용 서비스 주소가 없는 격리 설정을 사용한다. `screen.json`은
+계정 이름을 키로 하는 맵이며 프로필 JSON은 각 자격 증명의 `token` 필드를
+가진다. 교체 대상 소비처는 모두 포함한다. 이전 토큰과 맞는 유효한 DB
+레코드가 없거나, 시험 계정 PAT 또는 외부 relay PAT로 새 권한을
+만들려 하면 중단한다.
+
+```sh
+python3 rotate_qa_auth.py apply \
+  --pg "${QA_PROJECT}_pg" --uploads "${QA_PROJECT}_uploads" \
+  --postgres "$QA_POSTGRES" --inputs "$QA_INPUT_DIR" --output "$QA_ROTATED_DIR" \
+  --server-url http://127.0.0.1:18100 --app-url http://127.0.0.1:13100
+```
+
+`QA_ROTATED_DIR`는 아직 없는 경로여야 한다. `QA rotation OK`와 `READY`가
+둘 다 있으면 새 설정 사본을 QA 스택에 전달한다. CLI는 별도 HOME에,
+daemon은 별도 설정 사본에 연결한다. 실제 CLI 홈이나 daemon 설정으로
+복사하지 않는다. 기존 시험 계정 소속은 게이트 확인 시 0건이어야 한다.
+QA 로그인 시험에는 이전 시험 계정과 분리한 격리 전용 로그인을 사용한다.
+본인 계정과 운영 채팅은 사용하지 않는다.
+
+전환 게이트를 실행할 경우 자격 증명 교체 **전** 시각을 기준으로 준다.
+롤백을 시험하려면 QA 앱과 daemon을 정지하고 같은 QA Postgres 컨테이너
+및 출력 디렉터리를 사용한다.
+
+```sh
+python3 rotate_qa_auth.py rollback \
+  --pg "${QA_PROJECT}_pg" --uploads "${QA_PROJECT}_uploads" \
+  --postgres "$QA_POSTGRES" --output "$QA_ROTATED_DIR"
+```
+
+`QA rollback OK`가 나오면 원래 설정 사본을 사용한다. PAT 사용 시각을
+제외한 인증 테이블의 변경이 교체 후 생겼으면 롤백을 중단한다. 예를
+들어 시험용 멤버십이나 새 task token을 만든 후라면 별도 QA 복구본으로
+검증한다. 원래 설정 파일과 이전 출력은 그대로 보관하며 비밀값을 로그,
+이슈 또는 PR에 적지 않는다.
