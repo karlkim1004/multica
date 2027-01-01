@@ -132,7 +132,7 @@ def multica(box, st, args):
         print(f"connection refused: {kind}", file=sys.stderr)
         return 1, ""
     if kind == "target":  # rows live in the database, so they follow the volume
-        moved = "MULTICA_PGDATA_VOLUME=" in (box / "srv/selfhost/.env").read_text()
+        moved = "MULTICA_PGDATA_VOLUME=" in (box / "srv/selfhost" / cfg["compose_env_file"]).read_text()
         if moved and "target-new" not in st["api"]:
             st["api"]["target-new"] = json.loads(json.dumps(st["api"]["target"]))
         kind = "target-new" if moved else "target"
@@ -297,6 +297,9 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
     # Inputs of the real accounts.sh, at the places it looks for them on the server.
     people = "".join(f"{who}@example.com\t{who}\t{TGT_WS}\t{role}\n" for who, role in (("ceo", "owner"), ("karen", "member")))
     login = {}
+    if name == "stale-credentials":
+        login["owner"] = {"google_email": "ceo@example.com", "workspace_id": TGT_WS,
+                          "token": "mul_" + "a" * 40, "server_url": "http://127.0.0.1:8080"}
     for path, text in (("multica-migration/stage11/accounts.tsv", people), (".config/nexai-workbench-preview/accounts.json", json.dumps(login))):
         (srv / path).parent.mkdir(parents=True)
         (srv / path).write_text(text)
@@ -333,6 +336,16 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
     (box / "images.yml").write_text("services:\n" + "".join(f"  {s}:\n    image: {i}\n" for s, i in images.items()))
     compose_args = " ".join(f"-f {srv}/selfhost/{name}" for name in compose_files)
     sh(f"docker compose --project-directory {srv}/selfhost -p {project} {compose_args} -f {box}/images.yml up -d")
+    if login:
+        token_hash = hashlib.sha256(login["owner"]["token"].encode()).hexdigest()
+        test_user = new("target-stale-credentials")
+        sh(f"docker exec -i {project}-postgres-1 psql -Xq -v ON_ERROR_STOP=1 -U multica -d multica",
+           input=f"""
+INSERT INTO "user" (id,name,email) VALUES ('{test_user}', 'Synthetic QA', 'stale@example.invalid');
+INSERT INTO member (workspace_id,user_id,role) VALUES ('{TGT_WS}','{test_user}','member');
+INSERT INTO personal_access_token (user_id,name,token_hash,token_prefix,created_at)
+VALUES ('{TCEO}','Synthetic existing screen token','{token_hash}','mul_aaaaaaaa',now()-interval '1 day');
+""")
     sh(f"docker create --name {project}-stage --network none {PROD['pg_image']} true")  # a leftover, as on the real server
     # Source: the other backend, on its own network.
     clone(f"{prefix}-tpl-src", f"{project}-src-pg")
@@ -515,6 +528,8 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
     if name == "success":
         expect("check passes and changes nothing", call("check") == 0 and world(box, cfg) == before)
         expect("exit 0", call("apply") == 0)
+        if not any(r["event"] == "done" and r.get("step") == "open" for r in log()):
+            return notes
         autopilots(moved())
         expect("permanent pilot unit", any(r["event"] == "pilot_unit" for r in log()))
         expect("rollback refused after opening", call("rollback") == 4)
@@ -527,6 +542,13 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
     elif name == "missing-input":  # a file that only a later step reads
         expect("refused", call("apply", srv_needs={str(box / "srv/absent"): "0" * 64}) == 3)
         expect("nothing changed", world(box, cfg) == before)
+    elif name == "stale-credentials":
+        expect("stale credentials prevent opening", call("apply") == 1)
+        failed = [r["error"] for r in log() if r["event"] == "failed"]
+        for reason in ("FAIL test account workspace memberships", "FAIL valid access tokens created before cutover"):
+            expect(reason, any(reason in error for error in failed))
+        expect("never opened", not any(r["event"] == "opened" for r in log()))
+        restored()
     elif name == "never-idle":
         state(busy=10 ** 9)
         expect("exit 1", call("apply", drain_seconds=3) == 1)
@@ -552,6 +574,8 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         extra = f"docker exec {project}-postgres-1 psql -U multica -d multica -c \"update issue set title='late', updated_at=now()+interval '1 day' where number=1\" >/dev/null; " if name.startswith("written") else ""
         tool.write_text(tool.read_text().replace("open_(){\n", "open_(){\n  " + extra + "die broken\n"))
         code = call("apply")
+        expect("reached and failed the open step",
+               any(r["event"] == "failed" and r.get("step") == "open" for r in log()))
         if extra:
             expect("not undone once someone wrote", code == 4 and not any(r["event"] == "undone" for r in log()))
             expect("reported", "자동으로 되돌리지 않음" in (box / "notices").read_text())
@@ -613,7 +637,7 @@ def main() -> int:
     args = parser.parse_args()
     root = args.root.resolve()
     root.mkdir(mode=0o700)
-    names = ["success", "missing-file", "never-idle", "time-limit", "open-broken", "written-open-broken", "kill-open", "public-broken", "bots-silent",
+    names = ["success", "stale-credentials", "missing-file", "never-idle", "time-limit", "open-broken", "written-open-broken", "kill-open", "public-broken", "bots-silent",
              "missing-input", "pilot-unit-broken", "watch-broken",
              *[f"{how}-{s}" for s in runner.Runner.BEFORE for how in ("fail", "kill")]]
     names = [n for n in names if not args.only or n in args.only]

@@ -934,9 +934,10 @@ class Runner:
 
     def run_cutover_check(self, port: int, cut: str) -> None:
         old = self.c.get("old_backend", "multica-backend-1")
-        self.srv(f'sh "$T/cutover/cutover_check.sh" "$PROJECT-postgres-1" '
-                 f'"http://127.0.0.1:{int(port)}" {shlex.quote(str(cut))} '
-                 f'{shlex.quote(old)} "$PROJECT-backend-1"\n', timeout=60)
+        result = self.srv(f'sh "$T/cutover/cutover_check.sh" "$PROJECT-postgres-1" '
+                          f'"http://127.0.0.1:{int(port)}" {shlex.quote(str(cut))} '
+                          f'{shlex.quote(old)} "$PROJECT-backend-1"\n', timeout=60)
+        self.log("cutover_check", port=port, checks=result.splitlines())
 
     def do_jobs_on(self):
         failed = []

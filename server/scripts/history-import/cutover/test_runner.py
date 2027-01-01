@@ -72,6 +72,34 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.undone, ["swap", "source_stop"])
         self.assertTrue(any(row["event"] == "rolled_back" for row in self.runner.rows()))
 
+    def test_freeze_restores_selected_env_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            selected = root / ".env.sub"
+            selected.write_bytes(b"BACKEND_PORT=18100\n# no final newline")
+            (root / ".env").write_bytes(b"unused baseline")
+            compose = root / "docker-compose.selfhost.yml"
+            compose.touch()
+            tools = root / "bin"
+            tools.mkdir()
+            for command, code in (("docker", 1), ("curl", 0)):
+                stub = tools / command
+                stub.write_text(f"#!/bin/bash\nexit {code}\n")
+                stub.chmod(0o700)
+            self.runner.tool = lambda _: ""
+            self.runner.srv = lambda script, **kwargs: subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script],
+                env={"DIR": tmp, "B": tmp, "WORK": tmp, "STAGE": "synthetic-db",
+                     "COMPOSE_ENV_FILE": str(selected), "PATH": f"{tools}:/usr/bin:/bin"},
+                check=True,
+            )
+            original = selected.read_bytes()
+            self.runner.do_freeze()
+            selected.write_bytes(b"temporary changes\n")
+            self.runner.undo_freeze()
+            self.assertEqual(selected.read_bytes(), original)
+            self.assertEqual((root / ".env").read_bytes(), b"unused baseline")
+
     def test_abort_reads_the_selected_env_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
