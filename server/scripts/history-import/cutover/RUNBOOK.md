@@ -99,12 +99,12 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 
 ## 꼭 지킬 것
 
-- **서버에서 `docker compose up`을 그냥 치지 않는다.** 서버 `.env`에는 이미지 지정이 없어 `ghcr.io/multica-ai/*:latest`로 바뀐다. `cutover.sh`는 실행 중인 이미지를 `$WORK/images.yml`에 고정해 쓴다.
-- 기존 볼륨 `multica_pgdata`, `multica_backend_uploads`는 지우지 않는다. 되돌리기용이다.
+- **서버에서 `docker compose up`을 그냥 치지 않는다.** 대상은 Compose 프로젝트 `multica-sub`, 환경 파일 `.env.sub`다. 실행 중 이미지와 승인된 override 순서를 유지하고, 실제 이미지 태그는 `$WORK/images.yml`에 고정한다.
+- 기존 볼륨 `multica-sub_pgdata`, `multica-sub_backend_uploads`는 지우지 않는다. 되돌리기용이다.
 - 원본 백엔드를 멈추면 그 백엔드를 쓰는 Multica(이슈·댓글·에이전트)도 멈춘다. 실행자는 터미널에서 끝까지 진행하고, 결과는 다시 연 뒤에 적는다.
 - 덤프·배치·첨부에는 본문이 있다. 0700 경로에 두고 끝나면 지운다. 이슈에 붙이지 않는다.
 - 서버를 연(8단계) 뒤에는 도구 `rollback`을 쓰지 않는다.
-- 채팅 비밀값 키는 원본과 자체 서버 `.env`에 같은 값으로 보관하고, 값은 출력하지 않은 채 SHA-256만 대조한다. 자체 서버 `.env`는 0600이어야 하며 compose의 백엔드 environment에 `MULTICA_CHAT_SECRET_KEY`가 연결돼 있어야 한다. 값이 컨테이너에 반영되려면 백엔드 재시작이 필요하므로 NEX-4378·NEX-4379 작업과 겹치지 않게 한다.
+- 채팅 비밀값 키는 원본과 자체 서버 `.env.sub`에 같은 값으로 보관하고, 값은 출력하지 않은 채 SHA-256만 대조한다. 자체 서버 `.env.sub`는 0600이어야 하며 compose의 백엔드 environment에 `MULTICA_CHAT_SECRET_KEY`가 연결돼 있어야 한다. 값이 컨테이너에 반영되려면 백엔드 재시작이 필요하므로 NEX-4378·NEX-4379 작업과 겹치지 않게 한다.
 - `chat_secret`은 채팅 이력과 함께 옮긴다. 암호문을 복호화하거나 다시 암호화하지 않고 ciphertext 바이트와 `secret_ref`를 유지한다. 이관 대상이 아닌 채팅의 비밀값은 가져오지 않는다.
 
 ## 검증 범위
@@ -115,11 +115,13 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 
 ## 시작 전 조건
 
-1. 자체 서버 백엔드 태그가 `3792c765…`다. 다른 버전이면 NEX-4323 조건 4·5를 먼저 다시 시험하고 `EXPECT_TAG`를 바꾼다.
-2. 서버 여유 25GB 이상(`precheck`가 확인).
-3. 맥에서 서버로 `ssh`가 된다.
-4. 사업자등록증 PDF(이슈에도 연결된 채팅 첨부)를 일반 멤버에게 보여도 되는지 정했다.
-5. 서버의 `/home/admin/multica-migration/inputs/`(0700, 파일 0600)에 아래 두 파일이 있고 해시가 같다. NEX-4323의 `dump-source.sh`는 쓰지 않는다(입력 파일이 삭제됨).
+1. 대상은 `multica-sub`이며 `.env.sub`를 사용한다. `production.json`의 Compose files가 실행 중 컨테이너 라벨의 순서와 맞아야 한다. 마지막 override는 `sub-web-nex4732-b49b3cec`이고, 바로 앞 backend override는 `sub-backend-nex4591-2b77c933`이다. preflight는 현재 정지된 frontend 기준 태그 `nex4474-71be752d`를 확인하고, 준비된 전환 태그 `nex4732-b49b3cec`가 서버에 있는지 확인한다. `cutover.sh precheck`는 원래 이미지 핀과 전환 화면 이미지 핀을 따로 기록한다. `abort`는 원래 이미지를 사용하고 `open`에서만 새 화면 이미지를 선택한다. Selfhost API는 127.0.0.1:8100에서 확인한다.
+2. `.env.sub`의 AIDO 게이지 준비 값은 target owner ID, AIDO API 주소, 보호된 relay token, 기존 단일 `FRONTEND_ORIGIN`과 AIDO 도메인을 포함한 `CORS_ALLOWED_ORIGINS`다. `AIDO_API_URL`은 서버에서 `/health`까지 도달 가능한 AIDO 주소여야 한다. 실행기 check가 이 경로와 필수 설정값 존재 여부를 검사하며 값은 출력하지 않는다. 운영 컨테이너는 이 준비 과정에서 재시작하지 않는다.
+2. `multica-sub-backend-1`이 `nex4591-2b77c933`로 실행 중이고, `multica-sub-daemon.service`, `nexai-runner.service`, `nexai-schedule-bridge.timer`가 active여야 한다. 실행기는 전환 중 `multica-sub-daemon.service`도 멈추고 복구 때 다시 켠다.
+3. 서버 여유 25GB 이상(`precheck`가 확인).
+4. 맥에서 서버로 `ssh`가 된다.
+5. 사업자등록증 PDF(이슈에도 연결된 채팅 첨부)를 일반 멤버에게 보여도 되는지 정했다.
+6. 서버의 `/home/admin/multica-migration/inputs/`(0700, 파일 0600)에 아래 두 파일이 있고 해시가 같다. NEX-4323의 `dump-source.sh`는 쓰지 않는다(입력 파일이 삭제됨).
 
    | 파일 | 내용 | SHA-256 |
    |---|---|---|
@@ -278,7 +280,7 @@ python3 history_batches.py build --dump $SRC/dump.jsonl --target $SRC/target.jso
 sudo env PYTHONDONTWRITEBYTECODE=1 python3 history_batches.py apply --out $SRC/out --upload-root $UP --files-root $SRC/files
 python3 history_batches.py verify --out $SRC/out   # missing, extra 전부 0 (종료 코드 0)
 docker exec nex4149-postgres psql -XqAt -U postgres -d nex4149_isolated -c "SELECT encode(ciphertext, 'hex') FROM chat_secret ORDER BY secret_ref" \
-  | (cd ../.. && set -a && . /home/admin/multica-selfhost/.env && set +a && go run ./scripts/history-import/verify_chat_secrets.go)
+  | (cd ../.. && set -a && . /home/admin/multica-selfhost/.env.sub && set +a && go run ./scripts/history-import/verify_chat_secrets.go)
 # decrypted 행 수가 build.json의 planned.chat_secret와 같아야 한다. 도구는 비밀값을 출력하지 않는다.
 ```
 
@@ -294,11 +296,11 @@ $C promote        # 이관 원장(history_import*)과 격리 표식은 운영으
 
 ```bash
 $C swap
-docker exec multica-postgres-1 psql -U multica -d multica -Atc "select (select count(*) from issue),(select count(*) from comment),(select count(*) from chat_message),(select count(*) from attachment),(select count(*) from agent_task_queue)"
+docker exec multica-sub-postgres-1 psql -U multica -d multica -Atc "select (select count(*) from issue),(select count(*) from comment),(select count(*) from chat_message),(select count(*) from attachment),(select count(*) from agent_task_queue)"
 sleep 300   # 같은 명령을 다시 실행해 agent_task_queue 가 늘지 않았는지 확인
 ```
 
-`swap`은 compose 파일의 볼륨 두 줄을 변수화하고 `.env`에 `MULTICA_PGDATA_VOLUME`, `MULTICA_UPLOADS_VOLUME`을 적는다. 원본은 `$WORK/compose.orig.yml`, `env.orig`에 남는다.
+`swap`은 기본 compose 파일의 볼륨 두 줄을 변수화하고 `.env.sub`에 `MULTICA_PGDATA_VOLUME`, `MULTICA_UPLOADS_VOLUME`을 적는다. 원본은 `$WORK/compose.orig.yml`, `env.orig`에 남는다. 실행기는 기본 compose와 전체 승인 override 순서, `.env.sub`를 모든 Compose 단계에 적용한다. 검증 중에는 마지막 임시 Compose override가 backend 포트를 `127.0.0.1:18099` 하나로 바꾼다. `open`에서 이 override를 빼고 승인된 원래 bind 설정(8100)을 되살린다.
 `volume ... does not match the compose file ... left untouched` 경고는 정상이다.
 
 ### 8. 열기
@@ -331,7 +333,7 @@ docker inspect nex4149-postgres-hold >/dev/null 2>&1 && docker rename nex4149-po
 rm -rf -- "$SRC"            # 원본 본문 사본. $WORK 와 맥 백업은 되돌리기 판단이 끝날 때까지 보관
 ```
 
-이후 배포는 compose 파일의 `external`/`name` 줄과 `.env`의 볼륨 변수를 유지해야 한다. compose 파일을 새로 덮어쓰면 **예전 볼륨으로 조용히 돌아간다.** 배포 뒤 `docker inspect multica-postgres-1 multica-backend-1`로 `_mig` 마운트를 확인한다.
+이후 배포는 compose 파일의 `external`/`name` 줄과 `.env.sub`의 볼륨 변수를 유지해야 한다. compose 파일을 새로 덮어쓰면 **예전 볼륨으로 조용히 돌아간다.** 배포 뒤 `docker inspect multica-sub-postgres-1 multica-sub-backend-1`로 `_mig` 마운트를 확인한다.
 
 ## 공개 주소·계정·보존·Mac 정기 작업 (NEX-4381, 실행 전 준비)
 
@@ -348,13 +350,15 @@ rm -rf -- "$SRC"            # 원본 본문 사본. $WORK 와 맥 백업은 되�
 | `aido.nexai.co.kr` `/api/location/place-name` | Mac `100.112.247.102:8419` | Mac 앱 경로 확인 |
 | `aido.nexai.co.kr` `/health` | Mac `100.112.247.102:8419` | Mac 앱 경로 확인 |
 | `aido.nexai.co.kr` `/api/aido/call-ingress/` | Mac `100.112.247.102:18001` | 기존 구체 경로 유지 |
-| `aido.nexai.co.kr` `/api/dashboard/llm-limit-status` | 자체 서버 `nexai-server-1.tail96baca.ts.net:443` | 앱 호출 경로 응답 확인 |
+| `aido.nexai.co.kr` `/api/aido/app/download/`, `/api/aido/board/` | 차단 | 각각 404 |
+| `aido.nexai.co.kr` `/_next/image` | 자체 서버, `/images/` 및 `/_next/static/`만 허용 | 로그인 경로 404, 허용 자원 200 |
+| `aido.nexai.co.kr` `/api/dashboard/llm-limit-status` | 자체 서버 `nexai-server-1.tail96baca.ts.net:443` | 비로그인 401, 허용된 소유자 200 |
 | `aido.nexai.co.kr` `/api/upload-file` | 자체 서버 `nexai-server-1.tail96baca.ts.net:443` | 업로드 엔드포인트 응답 확인 |
-| `aido.nexai.co.kr` 웹, `/_next/static/`, `/ws`, 기타 `/api` | 자체 서버 `nexai-server-1.tail96baca.ts.net:443` | 화면·정적 자원·웹소켓 응답 확인 |
+| `aido.nexai.co.kr` 웹, `/_next/static/`, `/ws`, 기타 `/api` | 자체 서버 `nexai-server-1.tail96baca.ts.net:443` | 화면·정적 자원 확인, AIDO Origin WebSocket 101 및 다른 Origin 403 |
 | `multica.nexai.co.kr` `/` 및 화면 경로 | `https://nexai.co.kr/`로 302 | Location 확인 |
 | `multica.nexai.co.kr` `/api`, `/api/*`, `/ws`, `/ws/*` | 410 | 각 경로 410 확인 |
 
-이 표는 동봉한 [`aido-public-domain-cutover.md`](aido-public-domain-cutover.md)와 같다. 앱이 자주 호출하는 `/api/dashboard/llm-limit-status`와 `/api/upload-file`은 자체 서버로 전달한다. 실행 파일은 `public.sh`이며, 접속 환경 변수 기본값은 `ubuntu@152.67.216.156` 및 `$HOME/.ssh/oracle_dashboard`이다.
+이 표는 동봉한 [`aido-public-domain-cutover.md`](aido-public-domain-cutover.md)와 같다. 공개 게이지는 소유자만 200을 받고 익명은 401이어야 한다. 앱이 자주 호출하는 `/api/dashboard/llm-limit-status`와 `/api/upload-file`은 자체 서버로 전달한다. 실행 파일은 `public.sh`이며, 접속 환경 변수 기본값은 `ubuntu@152.67.216.156` 및 `$HOME/.ssh/oracle_dashboard`이다.
 
 `public.sh check`는 현행 파일이 검토한 SHA-256과 같은지, `nginx -t`와 현재 주요 URL 응답이 정상인지 확인하며 파일을 쓰지 않는다. `apply`는 파일별 원본/목표 해시를 확인한 뒤 보호된 백업을 만들고 파일 설치 → `nginx -t` → reload → 경로별 smoke 순서로 실행한다. 두 사이트 파일이 `sites-enabled` 심볼릭 링크이면 `sites-available`의 링크 대상을 갱신한다. 문법 또는 경로 확인이 실패하면 원본 파일을 자동 복구하며, 원본/목표가 아닌 해시에서는 멈춘다. `rollback`은 이미 원본이면 0으로 끝나고, 저장한 원본이 있으면 복구 후 `nginx -t`, reload, 원본 SHA-256을 확인한다. 이 스크립트는 전환 당일 NEX-4333에서만 호출하며 본 이슈에서는 운영 `check`만 수행한다.
 

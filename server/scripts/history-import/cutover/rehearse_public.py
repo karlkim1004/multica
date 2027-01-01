@@ -59,6 +59,8 @@ class Tailnet(Base):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/ws":
+            if self.headers.get("Origin") not in (None, "https://aido.nexai.co.kr"):
+                return self.answer(403)
             if "workspace_slug=nexai" not in self.path: return self.answer(400)
             if self.headers.get("Upgrade", "").lower() != "websocket": return self.answer(426)
             self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
@@ -110,7 +112,14 @@ for h in aido.nexai.co.kr multica.nexai.co.kr; do
 done
 : > /etc/letsencrypt/options-ssl-nginx.conf; cp /tls/dh.pem /etc/letsencrypt/ssl-dhparams.pem
 rm /etc/nginx/conf.d/default.conf
-echo "proxy_cache_path /var/cache/nginx/aido-static keys_zone=aido_static:1m; log_format aido_timing '\$status';" > /etc/nginx/conf.d/a.conf
+cat > /etc/nginx/conf.d/a.conf <<'CONF'
+proxy_cache_path /var/cache/nginx/aido-static keys_zone=aido_static:1m;
+log_format aido_timing '$status';
+map $args $nexai_img_ok {
+    default 0;
+    "~^url=(%2F|/)(images|_next(%2F|/)static)((%2F|/)([A-Za-z0-9_@-]|%[89A-F][0-9A-F])([A-Za-z0-9_@.~-]|%20|%[89A-F][0-9A-F])*)+&w=[0-9]+&q=[0-9]+(&dpl=[A-Za-z0-9_.-]*)?$" 1;
+}
+CONF
 echo 'include /etc/nginx/sites-enabled/*;' > /etc/nginx/conf.d/z.conf
 printf '#!/bin/sh\nexec "$@"\n' > /usr/local/bin/sudo
 printf '#!/bin/sh\n[ "$1 $2" = "reload nginx" ] && exec nginx -s reload\nexit 1\n' > /usr/local/bin/systemctl
@@ -214,6 +223,11 @@ def main():
                 "strict-transport-security:", "x-content-type-options:", "x-frame-options:", "referrer-policy:", "permissions-policy:", "x-aido-static-cache:")), h)
             codes = [b.get("/auth/google/start")[0] for _ in range(8)]
             b.expect(f"repeated sign-in starts are limited {codes}", codes[0] == "302" and codes[-1] == "429", codes)
+            for path in ("/api/aido/app/download/latest", "/api/aido/board/", "/_next/image?url=/login&w=64&q=75"):
+                code, _ = b.get(path)
+                b.expect(f"restricted AIDO path returns 404: {path}", code == "404", code)
+            code, _ = b.get("/_next/image?url=/images/logo.png&w=64&q=75")
+            b.expect("allowed static image optimizer path is reachable", code == "200", code)
             r = b.public("rollback")
             b.expect("rollback restores both files byte for byte", r.returncode == 0 and b.sites() == before, r.stdout)
             r = b.public("rollback")

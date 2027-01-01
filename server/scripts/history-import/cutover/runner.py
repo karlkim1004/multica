@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import plistlib
@@ -120,6 +121,15 @@ class Runner:
             timeout = max(1, min(timeout, self.deadline - time.monotonic()))
         names = {"B": self.sb, "T": self.sb + "/tools", "SRC": self.sb + "/src", "WORK": self.sb + "/work",
                  "PROJECT": self.c["project"], "DIR": self.c["srv_dir"], "RUN": self.run,
+                 "COMPOSE_ENV_FILE": self.c.get("compose_env_file", ".env"),
+                 "COMPOSE_FILES": "\n".join(self.c.get("compose_files", ["docker-compose.selfhost.yml"])),
+                 "EXPECT_FRONTEND_TAG": self.c.get("expect_frontend_tag", ""),
+                 "EXPECT_CURRENT_FRONTEND_TAG": self.c.get("expect_current_frontend_tag", ""),
+                 "CUTOVER_FRONTEND_IMAGE": self.c.get("cutover_frontend_image", ""),
+                 "TARGET_FRONTEND_IMAGE": self.c.get("cutover_frontend_image", ""),
+                 "SCREEN_BACKEND_PORT": str(self.c.get("backend_port", 8080)),
+                 "SCREEN_FRONTEND_PORT": str(self.c.get("frontend_port", 3000)),
+                 "PILOT_UNIT_SHA256": hashlib.sha256((HERE / "nex4411/pilot.service").read_bytes()).hexdigest(),
                  "VERIFY_PORT": str(self.c["verify_port"]), "MIN_FREE_GB": str(self.c["srv_free_gb"]),
                  "EXPECT_TAG": self.c["expect_tag"], "STAGE": "nex4149-postgres", "STAGE_DB": "nex4149_isolated",
                  "INPUTS": self.c["srv_inputs"], "TGT": self.c["target_workspace"], "PYTHONDONTWRITEBYTECODE": "1"}
@@ -253,7 +263,7 @@ class Runner:
         return f"{free:.0f}GB"
 
     def check_jobs(self):
-        need = [self.src["daemon"], self.c["mac_daemon"]]
+        need = [self.src["daemon"]]
         off = [label for label in need if not self.loaded(label)]
         if off:
             raise StepError(f"not loaded: {off}")
@@ -322,25 +332,38 @@ class Runner:
         late = [a["name"] for a in self.listing(self.source, "agent")
                 if a["id"] not in maps["agents"] and a["id"] not in maps["archive_agents"]]
         runtimes = {r["id"]: r["status"] for r in self.listing(self.target, "runtime")}
-        down = [r for r in set(self.c["runtimes"].values()) if runtimes.get(r) != "online"]
-        if lost or late or down:
-            raise StepError(f"mapped agents missing: {lost}; unmapped source agents: {late}; runtimes not online: {down}")
-        return f"{len(maps['agents'])} agents mapped, runtimes online"
+        missing_runtimes = [r for r in set(self.c["runtimes"].values()) if r not in runtimes]
+        if lost or late or missing_runtimes:
+            raise StepError(f"mapped agents missing: {lost}; unmapped source agents: {late}; target runtimes missing: {missing_runtimes}")
+        online = sum(runtimes[r] == "online" for r in set(self.c["runtimes"].values()))
+        return f"{len(maps['agents'])} agents mapped, {len(set(self.c['runtimes'].values()))} runtimes present ({online} online before cutover)"
 
     def check_server(self):
         sums = "".join(f"{v}  {k}\n" for k, v in self.c["inputs_sha256"].items())
         units = shlex.join(self.c["srv_units"])
         out = self.srv(
-            'sudo -n true; ! grep -q "^MULTICA_PGDATA_VOLUME=" "$DIR/.env"; [ "$(stat -c %a "$DIR/.env")" = 600 ]\n'
+            'sudo -n true; ! grep -q "^MULTICA_PGDATA_VOLUME=" "$DIR/$COMPOSE_ENV_FILE"; [ "$(stat -c %a "$DIR/$COMPOSE_ENV_FILE")" = 600 ]\n'
+            'while IFS= read -r f; do [ -r "$DIR/$f" ] || { echo "missing compose file $f" >&2; exit 1; }; done <<< "$COMPOSE_FILES"\n'
             f'(cd "$INPUTS" && printf %s {shlex.quote(sums)} | sha256sum -c --quiet)\n'
             'free=$(df -BG --output=avail /var/lib/docker | tail -1 | tr -dc 0-9); [ "$free" -ge "$MIN_FREE_GB" ] || { echo "free ${free}G" >&2; exit 1; }\n'
             'img=$(docker inspect "$PROJECT-backend-1" -f "{{.Config.Image}}"); case "${img##*:}" in "$EXPECT_TAG"*) ;; *) echo "backend is $img" >&2; exit 1;; esac\n'
+            'frontend=$(docker inspect "$PROJECT-frontend-1" -f "{{.Config.Image}}"); [ "${frontend##*:}" = "$EXPECT_CURRENT_FRONTEND_TAG" ] || { echo "frontend is $frontend" >&2; exit 1; }\n'
+            'docker image inspect "$CUTOVER_FRONTEND_IMAGE" >/dev/null 2>&1 || { echo "cutover frontend image is missing" >&2; exit 1; }\n'
+            'aido_api=$(awk -F= \'$1 == "AIDO_API_URL" {sub(/^[^=]*=/, ""); print; exit}\' "$DIR/$COMPOSE_ENV_FILE"); '
+            'aido_api=${aido_api#\\\"}; aido_api=${aido_api%\\\"}; aido_api=${aido_api#\\\'}; aido_api=${aido_api%\\\'}; '
+            'case "$aido_api" in http://*|https://*) ;; *) echo "AIDO_API_URL is missing or invalid" >&2; exit 1;; esac; '
+            'api_status=$(curl -sS --max-time 5 -o /dev/null -w "%{http_code}" "${aido_api%/}/health" 2>/dev/null || true); '
+            '[ "$api_status" = 200 ] || { echo "AIDO_API_URL health is unavailable ($api_status)" >&2; exit 1; }; '
+            'for k in AIDO_ALLOWED_MULTICA_USER_ID NEXAI_LLM_LIMIT_RELAY_TOKEN; do grep -Eq "^${k}=.+$" "$DIR/$COMPOSE_ENV_FILE" || { echo "missing $k in $COMPOSE_ENV_FILE" >&2; exit 1; }; done\n'
             'for v in pgdata_mig uploads_mig stage_pg; do if docker volume inspect "${PROJECT}_$v" >/dev/null 2>&1; then echo "volume ${PROJECT}_$v exists" >&2; exit 1; fi; done\n'
             'if [ "$(docker inspect -f "{{.State.Running}}" "$STAGE" 2>/dev/null)" = true ]; then echo "$STAGE is running" >&2; exit 1; fi\n'
-            f'if [ -e /etc/systemd/system/{self.c["pilot"]["unit"]}.service ]; then echo "the pilot already has a permanent unit" >&2; exit 1; fi\n'
+            f'if [ -e /etc/systemd/system/{self.c["pilot"]["unit"]}.service ]; then '
+            f'echo "$PILOT_UNIT_SHA256  /etc/systemd/system/{self.c["pilot"]["unit"]}.service" | sha256sum -c --quiet || '
+            '{ echo "existing pilot unit differs from the reviewed template" >&2; exit 1; }; fi\n'
             f'for u in {units}; do systemctl is-active -q "$u" || {{ echo "$u is not active" >&2; exit 1; }}; done\n'
-            f'pgrep -af -- {shlex.quote("daemon start .*--profile " + self.c["pilot"]["profile"])} || true; echo "free=${{free}}G"\n')
-        if self.c["pilot"]["args"] not in out:
+            f'p=$(pgrep -af -- {shlex.quote("daemon start .*--profile " + self.c["pilot"]["profile"])} || true); '
+            'if [ -n "$p" ]; then printf "%s\\n" "$p"; else echo __PILOT_ABSENT__; fi; echo "free=${free}G"\n')
+        if self.c["pilot"]["args"] not in out and "__PILOT_ABSENT__" not in out:
             raise StepError("pilot daemon arguments differ from the config")
         unit = (HERE / "nex4411/pilot.service").read_text(encoding="utf-8")
         if f"ExecStart=/usr/local/bin/multica {self.c['pilot']['args']}\n" not in unit:
@@ -523,6 +546,11 @@ class Runner:
             state = json.loads(self.srv(f"env -u MULTICA_TOKEN multica {profile} daemon status --output json\n"))
             if state.get("active_task_count"):
                 found.append(f"server {profile}={state['active_task_count']}")
+        if self.c.get("sub_daemon_user") and self.c.get("sub_daemon_profile"):
+            user, profile = self.c["sub_daemon_user"], self.c["sub_daemon_profile"]
+            state = json.loads(self.srv(f"sudo -n -u {shlex.quote(user)} -H multica --profile {shlex.quote(profile)} daemon status --output json\n"))
+            if state.get("active_task_count"):
+                found.append(f"server sub={state['active_task_count']}")
         extra = int(self.srv(f'f={shlex.quote(self.c["runner_cgroup"])}; [ ! -e "$f" ] || wc -l < "$f"\n') or 0)
         if extra > 1:  # an idle nexai-runner is a single node process
             found.append(f"nexai-runner={extra - 1}")
@@ -541,7 +569,10 @@ class Runner:
 
     def do_daemons_off(self):
         self.job_off(self.src["daemon"])
-        self.job_off(self.c["mac_daemon"])
+        mac_target_loaded = self.loaded(self.c["mac_daemon"])
+        self.save("mac-target-daemon-loaded.json", mac_target_loaded)
+        if mac_target_loaded:
+            self.job_off(self.c["mac_daemon"])
         units = shlex.join(self.c["srv_units"])
         self.srv(f'sudo systemctl disable --now {units}\n'
                  f'for u in {units}; do if systemctl is-active -q "$u"; then echo "$u is still active" >&2; exit 1; fi; done\n')
@@ -587,7 +618,10 @@ class Runner:
     def undo_daemons_off(self):
         self.srv(f'sudo systemctl enable --now {shlex.join(self.c["srv_units"])}\n')
         self.pilot_on()
-        for label, profile in ((self.src["daemon"], self.src["profile"]), (self.c["mac_daemon"], self.c["mac_profile"])):
+        pairs = [(self.src["daemon"], self.src["profile"])]
+        if self.saved("mac-target-daemon-loaded.json", False):
+            pairs.append((self.c["mac_daemon"], self.c["mac_profile"]))
+        for label, profile in pairs:
             self.job_on(label)
             self.running(profile)
 
@@ -832,10 +866,12 @@ class Runner:
             problems.append("a schedule on the new server is already on")
         if problems:
             raise StepError("; ".join(problems))
+        self.run_cutover_check(self.c["verify_port"], now())
         self.save("signature.json", self.srv(f'echo {shlex.quote(self.SIGNATURE)} | live\n'), replace=True)
 
     # -- open and after ---------------------------------------------------------------------------
     def do_open(self):
+        self.save("open-at.json", now(), replace=True)
         self.log("opened")  # before the command: a crash inside it must count as open
         self.log("open", out=self.tool("open")[-120:])
         self.port = None
@@ -869,6 +905,7 @@ class Runner:
 
     def do_verify(self):
         """One harmless task per machine, on the new server."""
+        self.run_cutover_check(self.c["backend_port"], self.saved("open-at.json"))
         issues = self.saved("probes.json") or {}
         for agent in self.c["probe_agents"]:
             if agent not in issues:
@@ -887,6 +924,12 @@ class Runner:
             if left and time.monotonic() > deadline:
                 raise StepError(f"no answer from {sorted(left)}")
             time.sleep(self.c["poll_seconds"] if left else 0)
+
+    def run_cutover_check(self, port: int, cut: str) -> None:
+        old = self.c.get("old_backend", "multica-backend-1")
+        self.srv(f'sh "$T/cutover/cutover_check.sh" "$PROJECT-postgres-1" '
+                 f'"http://127.0.0.1:{int(port)}" {shlex.quote(str(cut))} '
+                 f'{shlex.quote(old)} "$PROJECT-backend-1"\n', timeout=60)
 
     def do_jobs_on(self):
         failed = []

@@ -1,5 +1,6 @@
 """Rules of the cutover runner that need no server. The steps themselves: runner_rehearsal*.py."""
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +74,23 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual((CONFIG["fail_at"], CONFIG["notify_file"], CONFIG["limit_seconds"]), ("", "", 3600))
         for name in Runner.BEFORE + Runner.AFTER:
             self.assertTrue(callable(getattr(Runner, "do_" + name)))
+
+    def test_server_preflight_checks_aido_api_without_printing_values(self):
+        self.runner.c.update(inputs_sha256={}, srv_needs={})
+        captured = []
+
+        def check_script(script, **kwargs):
+            result = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            captured.append(script)
+            return "__PILOT_ABSENT__" + self.runner.c["pilot"]["args"]
+
+        self.runner.srv = check_script
+        self.runner.check_server()
+        self.assertEqual(len(captured), 1)
+        self.assertIn('"${aido_api%/}/health"', captured[0])
+        self.assertIn("AIDO_API_URL health is unavailable", captured[0])
+        self.assertIn("missing $k in $COMPOSE_ENV_FILE", captured[0])
 
 
 if __name__ == "__main__":
