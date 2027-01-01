@@ -65,6 +65,8 @@ def stub(box: Path, args: list) -> int:
 
 
 class Rehearsal:
+    patience = 900  # seconds one run may take
+
     def __init__(self, root: Path, remote: str):
         self.box, self.home, self.remote = root, root / "home", remote
         self.failed = 0
@@ -97,7 +99,7 @@ class Rehearsal:
            f"-v {PRE}-pg:/var/lib/postgresql/data {PROD['pg_image']}")
         wait(f"docker exec {PRE}-postgres pg_isready -q -h 127.0.0.1 -U multica -d multica")
         sh(f"docker run -d --name {PRE}-backend --restart unless-stopped --network {PRE}-net -p 127.0.0.1:{PORT}:8080 -e JWT_SECRET=x -e APP_ENV=production "
-           f"-e DATABASE_URL='postgres://multica:x@{PRE}-postgres:5432/multica?sslmode=disable' -v {PRE}-up:/app/data/uploads {IMAGE}")
+           f"-e DATABASE_URL='postgres://multica:x@{PRE}-postgres:5432/multica?sslmode=disable' -v {PRE}-up:/app/data/uploads {lab.settings(box)} {IMAGE}")
         wait(f"curl -fs http://127.0.0.1:{PORT}/health")
         # Home folder: launch agents that launchd really runs, a linked scripts folder, CLI profiles.
         agents = home / "Library/LaunchAgents"
@@ -121,7 +123,7 @@ class Rehearsal:
         for rel, ws in ((profiles[0], SRC_WS), (profiles[1], SRC_WS), ("profiles/target/config.json", TGT_WS)):
             path = home / ".multica" / rel
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"server_url": ws[:4], "app_url": ws[:4], "workspace_id": ws, "token": "synthetic-" + ws[:4]}))
+            path.write_text(json.dumps({"server_url": ws[:4], "app_url": ws[:4], "workspace_id": ws, "token": lab.OLD_TOKEN if ws == TGT_WS else "synthetic-" + ws[:4]}))
             path.chmod(0o600)
         (box / "bin").mkdir()
         (box / "bin/multica").write_text(f'#!/bin/sh\nexec /usr/bin/python3 -B {HERE}/runner_rehearsal_mac.py --stub {box} "$@"\n')
@@ -136,6 +138,10 @@ class Rehearsal:
                                "uploads": f"{PRE}-up", "health": f"http://127.0.0.1:{PORT}/health"},
                     "mac_daemon": f"{LABEL}.target-daemon", "mac_profile": "target", "mac_profiles": profiles, "jobs": self.jobs, "poll_seconds": 0.5,
                     "not_migrated": PROD["not_migrated"], "notify_file": str(box / "notices"), "watch": f"{LABEL}.watch"}
+        frontend = self.ssh(f"docker inspect {PROD['project']}-frontend-1 -f '{{{{.Config.Image}}}}'")
+        frontend_tag = frontend.rsplit(":", 1)[-1]
+        self.cfg.update(expect_frontend_tag=frontend_tag, expect_current_frontend_tag=frontend_tag,
+                        cutover_frontend_image=frontend)
         (box / "config.json").write_text(json.dumps(self.cfg))
 
     def world(self) -> dict:
@@ -156,7 +162,7 @@ class Rehearsal:
         self.labels_seen = [told["label"], f"{LABEL}.cutover-guard-{name}"]
         folder = self.home / "nexai/state/multica-migration"
         journal, log = folder / f"cutover-{name}/journal.jsonl", Path(told["log"])
-        while time.monotonic() - started < 900:
+        while time.monotonic() - started < self.patience:
             time.sleep(2)
             if mode == "check":
                 if '"check":' in (log.read_text() if log.exists() else ""):
@@ -204,7 +210,7 @@ class Rehearsal:
         gone = [f"{LABEL}.source-daemon", f"{LABEL}.recovery"]
         self.expect("old jobs off for good, the others on", after["loaded"] == [x for x in self.labels if x not in gone] and sorted(after["disabled"]) == sorted(gone), str(after["loaded"]))
         counts = dict(x.split("|")[:2] for x in after["server"]["target_db"].splitlines())
-        self.expect("history moved from the live schema", [counts[x] for x in ("issue", "comment", "chat_message", "attachment", "chat_secret")] == ["42", "120", "6", "11", "1"], str(counts))
+        self.expect("history moved from the live schema", [counts[x] for x in ("issue", "comment", "chat_message", "attachment", "chat_secret")] == ["42", "121", "7", "11", "1"], str(counts))
         text = (home / "nexai/real/controller.py").read_text()
         self.expect("IDs rewritten, paths kept", list(AGENTS)[0] not in text and f"WS='{TGT_WS}'" in text and f"/{SRC_WS}/a" in text)
         self.expect("profiles and public address moved", json.loads((home / ".multica/config.json").read_text())["workspace_id"] == TGT_WS and after["public"] == "new\n")

@@ -13,10 +13,39 @@
  "srv_dir": "/home/admin/multica-selfhost",
  "srv_inputs": "/home/admin/multica-migration/inputs",
  "srv_profile": "nex3430-selfhost",
- "project": "multica",
- "backend_port": 8080,
+ "project": "multica-sub",
+ "old_backend": "multica-backend-1",
+ "compose_env_file": ".env.sub",
+ "compose_files": [
+  "docker-compose.selfhost.yml",
+  "docker-compose.sub-bind.yml",
+  "docker-compose.sub-web-nex4430.yml",
+  "docker-compose.sub-backend-nex4434.yml",
+  "docker-compose.sub-stt-nex4468.yml",
+  "docker-compose.sub-backend-nex4596.yml",
+  "docker-compose.sub-backend-nex4599.yml",
+  "docker-compose.sub-backend-nex4600.yml",
+  "docker-compose.sub-backend-nex4597.yml",
+  "docker-compose.sub-backend-nex4598.yml",
+  "docker-compose.sub-backend-nex4591.yml",
+  "docker-compose.sub-backend-nex4605.yml",
+  "docker-compose.sub-backend-nex4591-enforce.yml",
+  "docker-compose.sub-backend-nex4591-2b77c933.yml",
+  "docker-compose.sub-web-nex4732-b49b3cec.yml"
+ ],
+ "backend_settings": [
+  "MULTICA_BOUNDED_CLAUDE_CHAT_AGENT_ID",
+  "MULTICA_CHAT_WATCHDOG_SESSIONS",
+  "MULTICA_POOL_DISPATCH_INTERVAL"
+ ],
+ "failback_url": "https://multica.nexai.co.kr",
+ "backend_port": 8100,
+ "frontend_port": 3100,
  "verify_port": 18099,
- "expect_tag": "3792c765",
+ "expect_tag": "nex4591-2b77c933",
+ "expect_frontend_tag": "nex4732-b49b3cec",
+ "expect_current_frontend_tag": "nex4474-71be752d",
+ "cutover_frontend_image": "local/nexai-web:nex4732-b49b3cec",
  "srv_free_gb": 25,
  "mac_free_gb": 15,
  "pg_image": "pgvector/pgvector:pg17",
@@ -32,6 +61,8 @@
  "target_workspace": "3ef848ee-0f56-4d60-acb2-60115340dd22",
  "mac_daemon": "co.nexai.multica-nex4332-selfhost",
  "mac_profile": "nex4332-selfhost",
+ "sub_daemon_user": "multica-sub",
+ "sub_daemon_profile": "sub",
  "mac_slots": 6,
  "mac_profiles": [
   "config.json",
@@ -40,6 +71,7 @@
  ],
  "srv_units": [
   "multica-daemon.service",
+  "multica-sub-daemon.service",
   "nexai-runner.service",
   "nexai-schedule-bridge.timer"
  ],
@@ -65,8 +97,13 @@
  "hook_check_seconds": 120,
  "hook_seconds": 300,
  "public_seconds": 900,
+ "previous_dumps": [
+  "/home/admin/multica-migration/cutover-apply1226t0634/src/dump.jsonl"
+ ],
  "srv_needs": {
-  "/home/admin/multica-migration/stage11/nexai-workbench-server.py": "addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d"
+  "/home/admin/multica-migration/stage11/workbench-screen/server.py": "3b77d7de69ed636e4ac2872a4b4a556af256a6fd8b39d34a6bdd60125a467a98",
+  "/home/admin/multica-migration/stage11/workbench-screen/index.html": "e3cc245032edf52c9688568b27a1feff55f41c23a0964c46728181dfef076e3b",
+  "/home/admin/multica-migration/stage11/workbench-screen/web_auth.py": "b8279ea251496ad8751a7e53926cebe286b296cbe8e10fe761a77761d431251f"
  },
  "watch": "co.nexai.nex4411-healthwatch",
  "undo_tries": 10,

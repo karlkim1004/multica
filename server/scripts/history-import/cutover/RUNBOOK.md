@@ -21,17 +21,18 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 
 | 순서 | 단계 | 하는 일 | 되돌리기 |
 |---|---|---|---|
-| 1 | `ship` | 도구와 첨부를 미리 전송. 서비스는 그대로 | 사본만 남음 |
+| 1 | `ship` | 도구와 첨부, 원본 백엔드에만 있는 설정(채팅 동작 3개, 고객명 가림 파일)을 미리 전송. 서비스는 그대로 | 사본만 남음 |
 | 2 | `jobs_off` | 감시·복구와 원본을 쓰는 맥 정기 작업 정지 | 켜져 있던 것만 다시 켬 |
 | 3 | `pause`, `drain` | 양쪽 봇 동시 작업 한도 0, 진행 중 0건 대기 | 한도 복원 |
 | 4 | `daemons_off` | 맥 데몬 2개, 서버의 데몬·러너·브리지 정지 | 다시 켜고 응답 확인 |
 | 5 | `source_stop` | 원본 백엔드 정지, DB 접속 0 확인. **여기서부터 60분** | 재시작 정책과 상태 확인 |
 | 6 | `freeze`, `backup` | 자체 서버 정지, 양쪽 백업 | `.env`·compose 원문 복원 후 재시작 |
 | 7 | `stage`, `accounts` | 격리 사본, `accounts.sh apply` | 이번 실행이 만든 `_mig`·`_stage_pg` 볼륨만 삭제, `accounts.sh rollback` |
-| 8 | `import`, `promote` | 새 첨부 전송, 이관, 대조, 채팅 비밀값 복호화, 새 볼륨 | 위와 같음 |
+| 8 | `import` | 예전 이관분 정리(`previous_import.py`), 새 첨부 전송, 이관, 대조, 봇·워크스페이스·계정 설정을 원본의 지금 값으로 맞춤, 채팅 비밀값 복호화 | 위와 같음 |
+| 8 | `credentials`, `promote` | 쓰는 토큰은 1:1로 새로 발급하고 나머지는 폐기, 로그인 서명 키 교체(`credentials.py`), 새 볼륨 | `credentials.py rollback`, 위와 같음 |
 | 9 | `swap` | 임시 포트로 교체, 스스로 생긴 행 0 확인 | `cutover.sh revert`(DB·첨부 전체 대조) |
 | 10 | `bots` | 봇의 런타임·모델·추론 강도·한도를 원본과 같게, 대기 문단 제거 | 볼륨과 함께 돌아감 |
-| 11 | `mac_config` | CLI 프로필 3개, 스크립트와 `roles.py` 안의 봇·런타임 ID, 맥 데몬 슬롯 | 파일 원문 복원 |
+| 11 | `mac_config` | CLI 프로필의 주소와 새 토큰, 스크립트와 `roles.py` 안의 봇·런타임 ID, 맥 데몬 슬롯 | 파일 원문 복원 |
 | 12 | `screen`, `gate` | `screen.sh apply`, 열기 직전 확인 | `screen.sh rollback` |
 | 13 | `open` | 정상 포트로 열기 | 없음 |
 | 14 | `daemons_on`, `public`, `verify` | 데몬, `public.sh apply`, 맥과 서버에서 확인 작업 1건씩 | 없음 |
@@ -44,29 +45,81 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 - **정지로 남는 것:** `$IDS`의 `jobs.stop`은 전환 뒤에도 꺼 둔다(`launchctl disable`, 재부팅해도 안 켜짐). `jobs.keep`은 건드리지 않는다. Multica를 쓰는데 목록에 없는 맥 작업이 생기면 사전 점검이 막는다.
 - **원본의 새 autopilot:** `$IDS`의 `autopilots`에 대상 ID, `create`, `drop` 중 하나가 없으면 사전 점검이 막는다.
 - **`nex4078-pilot`:** 연 뒤에는 재부팅해도 켜지는 유닛(`nex4411/pilot_unit.sh`)으로 띄운다. 그 유닛이 안 뜨면 예전 방식으로 켜고 알림에 `pilot_unit_failed`를 남긴다. 봇은 계속 일한다.
-- **미리 둘 파일:** `production.json`의 `srv_needs`에 적은 서버 파일(새 화면 `server.py`)이 없거나 해시가 다르면 사전 점검이 막는다. 화면 버전을 바꾸면 여기와 `screen.sh`의 해시를 함께 고친다.
+- **미리 둘 파일:** `production.json`의 `srv_needs`에 적은 서버 파일(화면 세 파일)이 없거나 해시가 다르면 사전 점검이 막는다. 화면 버전을 바꾸면 여기와 `screen.sh`의 해시를 함께 고친다.
 - 서버에 Go가 없어 채팅 비밀값 검사 도구는 `launch`가 맥에서 빌드해 보낸다. 아래 5단계의 `go run`은 서버에서 실행되지 않는다.
+
+### 봇·워크스페이스·계정 설정
+
+- 이관 도구는 글과 첨부만 옮긴다. 자체 서버의 봇은 미리 만든 사본이라 그 뒤 원본에서 바꾼 지침이 없다. 그래서 `import`의 `mirror()`가 격리 사본에서 아래 값을 원본의 지금 값으로 덮어쓰고 봇 수를 대조한다.
+  - 봇: 이름, 지침, 설명, `custom_args`, 검증자 표시, 공개 범위, 사진
+  - 워크스페이스: 설명, 설정, 맥락, 저장소 목록, 사진
+  - 이어진 두 계정: 이름, 언어, 시간대, 소개, 사진, 고정한 항목
+- 봇의 환경 변수, MCP, 런타임 설정은 비밀값이 있어 복사하지 않는다. 원본과 다르면 사전 점검이 막는다. 스킬 내용과 봇-스킬 연결도 다르면 막는다.
+
+### 예전에 한 번 이관된 자체 서버
+
+자체 서버 DB에는 예전 이관분이 이미 있을 수 있다. 이관 도구는 같은 ID가 있으면 거부하므로, `previous_import.py clear`가 격리 사본에서 예전 이관분만 지우고 자체 서버에서 새로 쓴 행은 남긴다. 예전 이관의 `dump.jsonl` 경로를 `production.json`의 `previous_dumps`에 적는다. 없어진 행, 바뀐 행, 끊긴 참조가 하나라도 있으면 멈춘다. 예전 이관의 첨부 파일은 백업에서 빼고 원본에서 다시 옮긴다.
+
+### 토큰과 로그인
+
+- 화면 계정, 맥과 서버의 CLI 프로필은 새 토큰으로 바뀐다. 시험 계정과 예전 시험용 데몬·앱 중계의 토큰은 폐기되므로 `multica-sub-daemon`과 시험용 앱 중계는 전환 뒤 동작하지 않는다(의도한 결과).
+- 서명 키가 바뀌므로 모든 사람이 한 번 다시 로그인한다.
+
+### 연 뒤에 예전 서버로 돌아가기 (`failback.py`)
+
+`open` 뒤에는 `rollback`을 쓸 수 없다. 대신 새 서버의 **현재** DB와 첨부를 맥으로 가져와 예전 백엔드에 넘긴다. 오래된 사본으로 덮지 않는다.
+
+```bash
+CODE=~/nexai/state/multica-migration/cutover-<이름>-code
+python3 $CODE/history-import/cutover/failback.py check   --run <이름> --config $CODE/config.json   # 읽기 전용
+python3 $CODE/history-import/cutover/failback.py precopy --run <이름> --config $CODE/config.json   # 서비스를 켠 채 첨부만 미리 복사
+python3 $CODE/history-import/cutover/failback.py launch --mode apply --run <이름> --config $CODE/config.json
+```
+
+| 단계 | 하는 일 |
+|---|---|
+| `precopy` | 서비스를 켠 채 첨부를 맞춘다. 내용이 같은 파일은 맥에서 이름만 더하고, 새 파일만 받는다. 기존 파일은 덮지 않는다 |
+| `bots_off`, `new_stop` | 맥 작업·데몬, 서버 데몬, 새 서버를 멈춘다. **여기서부터 쓰기 중지** |
+| `copy`, `restore` | DB 전체와 남은 첨부를 가져와 모든 표의 내용과 첨부 SHA-256을 대조한다 |
+| `exchange`, `old_start` | 예전 DB는 `before_cutover_<이름>`으로 이름만 바꿔 남기고, 예전 백엔드를 켠다. **여기서부터 맥이 정본** |
+| `profiles`, `public`, `bots_on`, `jobs_on` | CLI 주소, 공개 주소, 봇, 정기 작업 |
+
+- `old_start` 전에 실패하면 새 서버를 다시 켜고 계속 쓴다. 두 서버가 동시에 쓰기를 받는 순간은 없다.
+- 워크스페이스·봇 ID와 토큰은 전환 뒤 것을 그대로 쓴다. 진행 중이던 봇 작업은 끊기므로 급하지 않으면 작업이 없을 때 한다.
+- 맥 백엔드가 아는 DB 구조 변경이 새 서버 DB에 모두 있어야 한다. 없으면 `check`가 막는다. 새 서버만 올려 DB 구조가 바뀌었으면 맥 백엔드도 같은 커밋으로 맞춘다.
+- 돌아간 뒤에는 새 서버 컨테이너를 켜지 않는다.
 
 ### 스크립트 규격
 
 `accounts.sh`, `screen.sh`(서버), `public.sh`(맥)는 이 폴더에 두고 `check|apply|rollback`을 받는다. 성공은 종료 코드 0이다. `check`는 전환 전 상태에서 통과하고 아무것도 바꾸지 않는다. `rollback`은 `apply`를 하지 않았거나 중간에 끊겼어도 0이어야 한다. 환경변수는 `RUN`, `BACKUP`(0700)과 서버 쪽 `PROJECT`, `DIR`, `STAGE`, `STAGE_DB`, `VERIFY_PORT`다.
 
-### 예상 시간 (2026-12-24 기준)
+### 예상 시간과 디스크 (2027-01-02 전체 분량 실측)
 
-| 구간 | 예상 | 근거 |
+운영 원본의 사본(이슈 4,751, 댓글 106,946, 채팅 메시지 11,890, 첨부 14,541)과 자체 서버 사본으로 실제 맥, 실제 서버에서 잰 값이다. 봇 작업을 기다리는 `drain`과 실제 데몬이 붙는 시간은 대역이라 빠졌다.
+
+| 구간 | 실측 | 비고 |
 |---|---|---|
-| `ship` (서비스 유지) | 약 14분 | 첨부 7.8GB, 맥→서버 실측 9.4MB/s |
+| `ship` (서비스 유지) | 777초 | 첨부 약 8GB, 맥→서버 |
 | `drain` (새 작업만 멈춤) | 0~40분 | 40분 안에 0건이 안 되면 되돌린다 |
-| `source_stop`~`backup` | 약 6분 | 원본이 되살아나지 않는지 65초 대기, 원본 DB 덤프 실측 81초(1.4GB), 첨부 묶음 실측 99초(8.2GB), 해시 |
-| `stage`~`promote` | 약 9분 | 덤프 전송 약 2분, 이관·대조 약 5분, 새 볼륨 약 1분 (합성 실측에서 환산) |
-| `swap`~`open` | 약 5분 | 스스로 생기는 행이 없는지 120초 관찰 포함 |
+| `source_stop` | 66초 | 원본이 되살아나지 않는지 65초 대기 포함 |
+| `freeze`, `backup` | 223초 | 양쪽 백업과 해시 |
+| `stage`, `accounts` | 15초 | |
+| `import`, `credentials` | 481초 | 예전 이관분 정리, 이관, 대조 |
+| `promote` | 91초 | |
+| `swap` | 132초 | 스스로 생기는 행이 없는지 120초 관찰 포함 |
+| `mac_config`~`open` | 20초 | |
+| **접속이 끊기는 시간** (`source_stop`~`open`) | **17분 7초** | 상한 60분 |
+| `failback.py precopy` (서비스 유지) | 33초 | 대부분은 맥에 있는 같은 내용을 이름만 더함 |
+| **`failback.py apply`의 쓰기 중지** | **66초** | `new_stop`~`old_start` |
 
-접속이 끊기는 시간은 `source_stop`부터 `open`까지 **약 20분**, 상한은 60분이다. 02:00에 시작하면 빠르면 02:35쯤, 늦어도 03:55 안에 열리거나 되돌리기를 시작한다.
+`ship` 777초와 `drain`을 더하면, 02:00에 시작해 봇 작업이 바로 끝날 때 02:15쯤 끊기고 02:32쯤 열린다.
+
+디스크는 서버가 실행 중 약 20GB(시작 전 25GB 미만이면 막음), 맥이 약 10GB(시작 전 15GB 미만이면 막음)를 더 쓴다. 되돌리기는 맥에 약 1GB를 더 쓴다. 모자라면 예전 실행 폴더(`cutover-*/src/files`, `source-uploads.tar`)를 외장 디스크로 복사하고 SHA-256을 대조한 뒤 원래 자리에서 비운다.
 
 ### 리허설
 
 ```bash
-# 리눅스 Docker: 정상, 단계별 실패와 강제 종료, 시간 초과 등 46가지
+# 리눅스 Docker: 정상, 단계별 실패와 강제 종료, 시간 초과 등 51가지
 python3 runner_rehearsal.py --root <새 폴더> --selfhost ~/multica-selfhost --schema <schema.sql> --secret-tool <verify_chat_secrets>
 # 맥: 서버의 --remote 폴더에 pkg/history-import, pkg/vcs(위 바이너리), schema.sql을 먼저 둔다
 python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 경로>
@@ -81,7 +134,6 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 - 실제 Multica CLI로 봇 한도·런타임 변경, 정기 실행 생성과 켜기, 확인 작업 만들기. 명령과 옵션만 확인했다.
 - 서버의 실제 `systemctl disable --now`와 `systemd-run`(데몬, 러너, 브리지, `nex4078-pilot`), sudo로 하는 첨부 복사.
 - 실제 데몬이 새 서버에 붙어 작업을 받아 가는 것.
-- 전체 분량(첨부 7.8GB, DB 덤프 1.4GB)의 전송과 이관. 리허설은 이슈 40건, 첨부 12건이다.
 - 맥을 실제로 재부팅한 뒤 감시 작업이 이어받는 것. 강제 종료 뒤 이어받는 것까지 확인했다.
 - 텔레그램 발송. 읽기 요청으로 대화방만 확인했다.
 - `pilot_unit.sh apply`로 실제 유닛을 설치하고 켜는 것.
@@ -93,17 +145,18 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 
 ### 전환 전후에 사람이 정해 둘 것
 
-- 실행기는 스킬을 옮기지 않는다. NEX-4410에서 미리 옮겼다. 원본을 멈추기 전에 서버에서 `python3 /home/admin/nexai/backups/nex4410/nex4410_compare.py`를 다시 돌려 종료 코드 0인지 본다.
+- 실행기는 스킬을 옮기지 않는다. NEX-4410에서 미리 옮겼다. 사전 점검이 내용과 봇 연결을 대조하고, 다르면 시작하지 않는다.
 - `workdir_reaper`, `task_archive_gc`, `codex_home_offload_guard`는 폴더를 지우는 도구이고 옛 작업 폴더를 가리킨다. ID를 자동으로 바꾸지 않고 전환 뒤 꺼 둔다. 새 폴더에 맞게 고치기 전까지 맥 디스크가 저절로 비워지지 않는다.
 - 원본에 대기 중이던 작업은 옮기지 않는다. 건수는 기록의 `queued_tasks_left`에 남는다.
 
 ## 꼭 지킬 것
 
 - **서버에서 `docker compose up`을 그냥 치지 않는다.** 대상은 Compose 프로젝트 `multica-sub`, 환경 파일 `.env.sub`다. 실행 중 이미지와 승인된 override 순서를 유지하고, 실제 이미지 태그는 `$WORK/images.yml`에 고정한다.
-- 기존 볼륨 `multica-sub_pgdata`, `multica-sub_backend_uploads`는 지우지 않는다. 되돌리기용이다.
+- 기존 볼륨 `multica_sub_pgdata`, `multica_sub_uploads`는 지우지 않는다. 되돌리기용이다. 이름은 전환 전 `.env.sub`의 `MULTICA_PGDATA_VOLUME`, `MULTICA_UPLOADS_VOLUME`에서 읽고, `revert`가 같은 값으로 되돌린다. 새 볼륨은 `multica-sub_pgdata_mig`, `multica-sub_uploads_mig`다.
 - 원본 백엔드를 멈추면 그 백엔드를 쓰는 Multica(이슈·댓글·에이전트)도 멈춘다. 실행자는 터미널에서 끝까지 진행하고, 결과는 다시 연 뒤에 적는다.
 - 덤프·배치·첨부에는 본문이 있다. 0700 경로에 두고 끝나면 지운다. 이슈에 붙이지 않는다.
-- 서버를 연(8단계) 뒤에는 도구 `rollback`을 쓰지 않는다.
+- 서버를 연(8단계) 뒤에는 도구 `rollback`을 쓰지 않는다. 예전 서버로 돌아가려면 `failback.py`를 쓴다.
+- 연 뒤 백엔드를 다시 만들 때는 `$WORK/images-next.yml`과 `$WORK/settings.yml`을 항상 함께 준다. 빠뜨리면 고객명 가림과 채팅 설정이 없는 백엔드가 뜬다.
 - 채팅 비밀값 키는 원본과 자체 서버 `.env.sub`에 같은 값으로 보관하고, 값은 출력하지 않은 채 SHA-256만 대조한다. 자체 서버 `.env.sub`는 0600이어야 하며 compose의 백엔드 environment에 `MULTICA_CHAT_SECRET_KEY`가 연결돼 있어야 한다. 값이 컨테이너에 반영되려면 백엔드 재시작이 필요하므로 NEX-4378·NEX-4379 작업과 겹치지 않게 한다.
 - `chat_secret`은 채팅 이력과 함께 옮긴다. 암호문을 복호화하거나 다시 암호화하지 않고 ciphertext 바이트와 `secret_ref`를 유지한다. 이관 대상이 아닌 채팅의 비밀값은 가져오지 않는다.
 
@@ -231,7 +284,7 @@ popd
 
 ```bash
 $C stage
-export UP=$(docker volume inspect multica_uploads_mig -f '{{.Mountpoint}}')
+export UP=$(docker volume inspect multica-sub_uploads_mig -f '{{.Mountpoint}}')
 psq(){ docker exec -i nex4149-postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d nex4149_isolated; }
 ```
 
@@ -322,13 +375,23 @@ $C open
 - 맥 원본 재시작: `docker start aido-candidate-backend && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/co.nexai.aido-main-backend-deploy.plist`
 - **손실 없이 되돌릴 수 있는 것은 `open` 직전까지다.**
 - `revert`는 DB만 먼저 띄워 179개 표와 uploads 해시를 교체 전과 대조하고, 같을 때만 백엔드를 켠다.
-- `open` 뒤에 되돌려도 새 볼륨은 남는다. 지우기 전에 `open` 이후 글을 `multica_pgdata_mig`에서 꺼낼 수 있다(수동).
-- 다시 시도하려면 `multica_pgdata_mig`, `multica_uploads_mig`, `multica_stage_pg` 처리를 먼저 정해야 한다. `precheck`는 남아 있으면 멈춘다.
+- `open` 뒤에 되돌려도 새 볼륨은 남는다. 지우기 전에 `open` 이후 글을 `multica-sub_pgdata_mig`에서 꺼낼 수 있다(수동).
+- 다시 시도하려면 `multica-sub_pgdata_mig`, `multica-sub_uploads_mig`, `multica-sub_stage_pg` 처리를 먼저 정해야 한다. `precheck`는 남아 있으면 멈춘다.
+
+### 연 직후 사람이 브라우저로 볼 것
+
+자동 확인은 HTTP 요청까지다. 결과 알림을 받으면 실제 브라우저에서 아래를 눌러 본다. 하나라도 안 되면 `failback.py check`부터 본다.
+
+1. 공개 주소를 새 창으로 열고 로그인한다. 서명 키가 바뀌어 모두 한 번 다시 로그인해야 한다.
+2. 최근 이슈와 첨부 그림, 봇 사진이 보인다.
+3. 예전 채팅을 열어 이어 쓰고 답을 받는다. 새 채팅도 한 번 한다.
+4. 사용량 게이지에 숫자가 나온다. 로그아웃한 창에서는 나오지 않는다.
+5. AIDO 앱에서 새 채팅 한 번, 예전 채팅 이어 쓰기 한 번.
 
 ## 끝난 뒤
 
 ```bash
-docker rm -fv nex4149-postgres && docker volume rm multica_stage_pg
+docker rm -fv nex4149-postgres && docker volume rm multica-sub_stage_pg
 docker inspect nex4149-postgres-hold >/dev/null 2>&1 && docker rename nex4149-postgres-hold nex4149-postgres
 rm -rf -- "$SRC"            # 원본 본문 사본. $WORK 와 맥 백업은 되돌리기 판단이 끝날 때까지 보관
 ```
@@ -389,18 +452,29 @@ ssh admin@nexai-server-1 'stat -c "%a %n" /home/admin/multica-migration/stage11 
 
 `accounts.tsv`는 두 행의 TSV(`email`, name, workspace UUID, role)다. `screen-accounts.json`은 `accounts.sh apply`가 생성하고 `web_auth.Auth.load` 필드 전체와 고유한 home/profile/token을 갖는다. 준비 전 `screen.sh check`는 현재 배포 `accounts.json`/`google.env`만 읽어 검증하며 생성될 파일을 요구하지 않는다. `screen.sh apply`는 사전 API 검증 뒤에만 서버 파일을 바꾼다.
 
-통합 실행기는 스크립트별 입력 경로를 전달하지 않는다. 두 스크립트는 `DIR`의 상위 디렉터리에서 `multica-migration/stage11`을 찾아 다음 파일을 기본 입력으로 사용한다. 443 적용 전에는 PR #118의 최종 `server.py`도 같은 디렉터리에 준비한다. 검증된 파일 SHA-256은 `addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d`다.
+통합 실행기는 `DIR` 상위의 `multica-migration/stage11/workbench-screen`에서
+서브에서 검증한 `server.py`, `index.html`, `web_auth.py`를 읽는다.
+`production.json`과 `screen.sh`는 각 SHA-256을 고정한다.
 
-```bash
-STAGE_ROOT=/home/admin/multica-migration/stage11
-gh api 'repos/karlkim1004/nexai/contents/platform/nexai-workbench/server.py?ref=b05bdfe07def356df0cdd3cc591211b3357c98ac' --jq .content | base64 -d > "$STAGE_ROOT/nexai-workbench-server.py"
-chmod 600 "$STAGE_ROOT/nexai-workbench-server.py"
-echo 'addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d  '"$STAGE_ROOT/nexai-workbench-server.py" | sha256sum -c
-```
+| 파일 | 배포할 SHA-256 | 기존 설치 SHA-256 |
+|---|---|---|
+| `server.py` | `3b77d7de69ed636e4ac2872a4b4a556af256a6fd8b39d34a6bdd60125a467a98` | `addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d` |
+| `index.html` | `e3cc245032edf52c9688568b27a1feff55f41c23a0964c46728181dfef076e3b` | `eba8f8949f2a53cd6bc4c1ccc898058a1ec07640ad79fe9fdfd3fd2631cb00a1` |
+| `web_auth.py` | `b8279ea251496ad8751a7e53926cebe286b296cbe8e10fe761a77761d431251f` | `2ef557e2947a7a4953bdce6f7d85a2934c0411e77a3892efad56467f9929d86b` |
 
-`screen.sh` checks that the currently installed app is either the observed NEX-3784 predecessor (`82753ba2f578a40cffbc40a00400cefd352edcb7899bf40973529dfafc5b1aff`) or the PR #118 version. It atomically installs the staged PR #118 file and changes the screen server origin from `https://nexai-server-1.tail96baca.ts.net:8443` to `https://aido.nexai.co.kr`. Before changing routes, it probes localhost with `Host: aido.nexai.co.kr` and accepts the app's normal 302 without following it. After cutover, open the new screen only at `https://aido.nexai.co.kr`; the direct `ts.net` address returns 403 because the app checks the preserved Host header. The command needs noninteractive `sudo -n`; preflight verifies it before any write. Rollback replays the saved 443 root route and verifies it against the saved JSON; 8443 is left untouched and its original response is covered by the disposable rehearsal.
+`screen.sh apply`는 새 `web_auth.py`를 사용해 계정을 확인한다. 파일 세
+개를 백업하고 새 파일 세 개를 준비한 뒤 설치하며, 각각의 해시를 확인한
+후 화면 서비스를 재시작한다. 롤백은 세 파일을 복원하고 백업 해시와
+비교한다. 443 경로는 저장한 JSON으로 되돌리며 8443은 그대로 둔다.
 
-전체 disposable 리허설은 임시 PostgreSQL 컨테이너와 실제 Go API backend 및 고정된 실제 `server.py`를 띄워 계정·이관 데이터를 적용합니다. `screen.sh`는 systemd/Tailscale 대역으로 실행하고, 두 PAT의 `/api/me`, `Host`와 `Origin`이 `aido.nexai.co.kr`인 두 Google 로그인 시작 요청, `/`의 302와 `/nexai/issues`의 200, Google callback 주소, rollback 뒤 원래 8443 Host의 응답을 확인합니다. 종료할 때 임시 컨테이너와 파일을 지웁니다. 고정된 검토 화면 소스를 받으려면 Docker와 인증된 `gh` CLI가 필요합니다.
+공개 `/api/dashboard`는 전환 프런트엔드로 간다. 화면 내부 채팅 게이지는
+공개 `https://aido.nexai.co.kr/api/dashboard/llm-limit-status`를 사용한다.
+전환 시 화면 서비스 drop-in에 이 URL과 서브의 게이지 전용
+`/etc/nexai-workbench-sub.env` 참조를 함께 넣는다. 사전 점검은 값 출력
+없이 소유자·relay 설정만 들어 있는지 검사한다. 롤백은 이전 drop-in을
+복원하거나 원래 없었으면 제거한다.
+
+전체 disposable 리허설은 임시 PostgreSQL 컨테이너와 실제 Go API backend 및 검증된 화면 파일 묶음을 띄워 계정·이관 데이터를 적용합니다. `screen.sh`는 systemd/Tailscale 대역으로 실행하고, 두 PAT의 `/api/me`, `Host`와 `Origin`이 `aido.nexai.co.kr`인 두 Google 로그인 시작 요청, `/`의 302와 `/nexai/issues`의 200, Google callback 주소, rollback 뒤 원래 8443 Host의 응답을 확인합니다. 종료할 때 임시 컨테이너와 파일을 지웁니다. Docker가 필요합니다. 검증본과 이전본의 기본 경로는 서버의 화면 디렉터리이며, 별도 사본은 `SCREEN_REVIEWED_DIR`와 `SCREEN_PREVIOUS_DIR`로 지정합니다.
 
 ```bash
 python3 server/scripts/history-import/cutover/rehearse.py
@@ -414,8 +488,8 @@ export SCREEN_ACCOUNTS_INPUT=/home/admin/multica-migration/stage11/screen-accoun
 export SCREEN_ENV_FILE=/home/admin/.config/nexai-workbench-preview/google.env
 export SCREEN_CONFIG=/etc/systemd/system/nexai-workbench-preview.service.d/zz-nex1957-443.conf
 export SCREEN_SOURCE=/etc/systemd/system/nexai-workbench-preview.service.d/nex3784-google.conf
-export SCREEN_APP_SOURCE=/home/admin/multica-migration/stage11/nexai-workbench-server.py
-export SCREEN_APP_TARGET=/home/admin/nexai-workbench-preview/app/server.py
+export SCREEN_APP_STAGE_DIR=/home/admin/multica-migration/stage11/workbench-screen
+export SCREEN_APP_DIR=/home/admin/nexai-workbench-preview/app
 export SERVE_BEFORE=/home/admin/multica-migration/stage11/serve-before.json
 export BACKUP=/home/admin/multica-migration/stage11/work/accounts-screen
 bash cutover/accounts.sh check
@@ -482,3 +556,68 @@ server cron과 `/etc/cron.*` 파일 목록은 원본 서비스가 아닌 시스�
 ### 격리 nginx 검증 기록
 
 실행 전후에 Oracle 운영 설정 파일은 바뀌지 않았다. 별도 `nginx:alpine` 컨테이너에서 합성 marker 설정으로 `nginx -t`를 실행해 `syntax is ok` 및 `test is successful`을 확인했다. 별도 격리 컨테이너에서 `Host`와 URI 기준 15개 요청을 보냈고 앱 경로 7개는 `MAC_APP_MARKER`, 웹/API/upload/WS/static 5개는 `SELFHOST_MARKER`, multica 화면은 `302 Location: https://nexai.co.kr/`, multica API와 WS는 410으로 모두 PASS했다. 외부 DNS와 실제 upstream 도달 여부는 이 격리 검증의 범위가 아니다.
+
+## 격리 QA 사본의 인증 교체
+
+`rotate_qa_auth.py`는 QA PostgreSQL을 직접 다룬다. 백엔드, 화면, daemon,
+예약 작업은 모두 멈추고 외부 발송 경로를 차단한다. DB는 포트를 외부에
+게시하지 않은 QA 컨테이너 하나만 남긴다. 승인된 QA 프로젝트의
+`<project>_pg`, `<project>_uploads` 볼륨과 DB 컨테이너 이름을 함께 준다.
+업로드 내용은 읽거나 바꾸지 않는다.
+
+연습용 입력 사본이 없으면 `apply`에 `--seed-workspace "$QA_WORKSPACE_ID"`를
+추가한다. UUID는 QA PostgreSQL 사본의 연습 대상 워크스페이스에서 확인한다.
+이 모드에서는 `QA_INPUT_DIR`과 `QA_ROTATED_DIR` 모두 아직 존재하지 않는
+비공개 경로여야 한다. 스크립트가 입력 파일을 0600, 디렉터리를 0700으로
+만들고, 그 실행에서 생성한 계정·토큰만 QA DB에 등록한다. 등록과 기존
+자격증명 폐기는 같은 DB 트랜잭션으로 커밋된다. 새 토큰의 유효 기간은
+24시간이다.
+
+화면 로그인 계정명은 `rehearsal`이다. 비밀번호는 `QA_INPUT_DIR/screen-password`
+에서 로그인 폼에 직접 입력한다. 토큰과 화면 설정은 `READY`가 있는 회전
+출력의 파일을 사용한다. daemon을 검증할 때는 회전된 daemon 프로필의
+`daemon_id`를 daemon 실행에도 지정한다. 환경 파일은 JWT와 인증 관련
+설정만 포함하므로 QA 스택의 나머지 격리 설정은 별도로 적용한다.
+실패해 `READY`가 없으면 출력 사본을 서비스에 연결하지 않는다.
+
+기존 QA 입력을 사용하는 경우, 입력 디렉터리에 0600인 `backend.env`, `screen.json`, 그리고 전용 CLI와
+daemon의 `*.profile.json` 사본을 준비한다. `backend.env`는 가입 허용,
+토큰 감사 모드 및 JWT 설정을 스크립트가 다시 쓰는 QA 설정이다. 외부 연동
+비밀과 운영용 서비스 주소가 없는 격리 설정을 사용한다. `screen.json`은
+계정 이름을 키로 하는 맵이며 프로필 JSON은 각 자격 증명의 `token` 필드를
+가진다. 교체 대상 소비처는 모두 포함한다. 이전 토큰과 맞는 유효한 DB
+레코드가 없거나, 시험 계정 PAT 또는 외부 relay PAT로 새 권한을
+만들려 하면 중단한다.
+
+```sh
+python3 rotate_qa_auth.py apply \
+  --pg "${QA_PROJECT}_pg" --uploads "${QA_PROJECT}_uploads" \
+  --postgres "$QA_POSTGRES" --inputs "$QA_INPUT_DIR" --output "$QA_ROTATED_DIR" \
+  --server-url http://127.0.0.1:18100 --app-url http://127.0.0.1:13100
+```
+
+`QA_ROTATED_DIR`는 아직 없는 경로여야 한다. `QA rotation OK`와 `READY`가
+둘 다 있으면 새 설정 사본을 QA 스택에 전달한다. CLI는 별도 HOME에,
+daemon은 별도 설정 사본에 연결한다. 실제 CLI 홈이나 daemon 설정으로
+복사하지 않는다. 기존 시험 계정 소속은 게이트 확인 시 0건이어야 한다.
+QA 로그인 시험에는 이전 시험 계정과 분리한 격리 전용 로그인을 사용한다.
+본인 계정과 운영 채팅은 사용하지 않는다.
+
+전환 게이트를 실행할 경우 자격 증명 교체 **전** 시각을 기준으로 준다.
+롤백을 시험하려면 QA 앱과 daemon을 정지하고 같은 QA Postgres 컨테이너
+및 출력 디렉터리를 사용한다.
+
+```sh
+python3 rotate_qa_auth.py rollback \
+  --pg "${QA_PROJECT}_pg" --uploads "${QA_PROJECT}_uploads" \
+  --postgres "$QA_POSTGRES" --output "$QA_ROTATED_DIR"
+```
+
+`QA rollback OK`가 나오면 기존 입력 방식에서는 원래 설정 사본을 사용한다.
+새 입력 방식의 롤백은 생성한 계정 및 토큰까지 제거한다. 화면에서 채팅을
+쓰거나 daemon이 작업을 수행하기 전에 이 인증 롤백을 시험한다. 전체 분량
+쓰기 시험 뒤에는 전체 QA 복원 절차를 사용한다. PAT 사용 시각을
+제외한 인증 테이블의 변경이 교체 후 생겼으면 롤백을 중단한다. 예를
+들어 시험용 멤버십이나 새 task token을 만든 후라면 별도 QA 복구본으로
+검증한다. 원래 설정 파일과 이전 출력은 그대로 보관하며 비밀값을 로그,
+이슈 또는 PR에 적지 않는다.

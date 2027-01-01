@@ -19,6 +19,8 @@ import json
 import os
 import plistlib
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -34,8 +36,8 @@ CEO, KAREN, QA, TCEO, SECRET = (new(x) for x in ("ceo", "karen", "qa", "tceo", "
 RUNTIMES = {new(f"rs{i}"): new(f"rt{i}") for i in range(2)}
 BOTS = list(RUNTIMES)
 AGENTS = {new(f"s{i}"): new(f"t{i}") for i in range(3)}
+OLD_TOKEN = "mul_" + "a" * 40
 KEY = "bmV4NDQwNS1zeW50aGV0aWMtcmVoZWFyc2FsLWtleSE="  # synthetic, made for this file
-TOKEN = "mul_" + new("token").replace("-", "")  # the CEO's current screen login; synthetic
 CIPHER = "a3134e448a269e014fa39647c88d0853169b81384bf44aeb9f1e6a67c247db34a3abd5b0f1"
 STUBS = "launchctl systemctl systemd-run sudo multica ps pgrep docker ssh-box".split()
 PILOT = PROD["pilot"]["args"]
@@ -53,6 +55,8 @@ def stub(name: str, args: list) -> int:
         os.execv("/bin/bash", ["bash", "-c", args[-1]])
     if name == "sudo":
         args = [a for a in args if a != "-n"]
+        if args[:1] == ["-u"]:
+            args = args[3:]  # drop the rehearsal-only user and -H switches
         if "history_batches.py" in " ".join(args):  # writes into a Docker volume: needs the real root
             os.execv("/usr/bin/sudo", ["sudo", "-n", "env", f"PATH={os.environ['PATH']}", f"STUB_BOX={box}", *args[1:]])
         os.execvp(args[0], args)
@@ -129,7 +133,7 @@ def multica(box, st, args):
         print(f"connection refused: {kind}", file=sys.stderr)
         return 1, ""
     if kind == "target":  # rows live in the database, so they follow the volume
-        moved = "MULTICA_PGDATA_VOLUME=" in (box / "srv/selfhost/.env").read_text()
+        moved = f"MULTICA_PGDATA_VOLUME={cfg['project']}_pgdata_mig\n" in (box / "srv/selfhost" / cfg["compose_env_file"]).read_text()
         if moved and "target-new" not in st["api"]:
             st["api"]["target-new"] = json.loads(json.dumps(st["api"]["target"]))
         kind = "target-new" if moved else "target"
@@ -174,11 +178,12 @@ F="$DIR/../screen"
 case $1 in
 check) grep -q old "$F";;
 apply)  # what the real one needs from accounts.sh: each staged token opens the account it was made for
-  python3 - "$DIR/../multica-migration/stage11/screen-accounts.json" "$VERIFY_PORT" <<'P'
+  python3 - "$DIR/../multica-migration/stage11/screen-accounts.json" "$VERIFY_PORT" "$SCREEN_SERVER_URL" <<'P'
 import json, os, subprocess, sys, urllib.request
 accounts = json.load(open(sys.argv[1])).values()
 assert len(accounts) == 2
 for a in accounts:
+    assert a["server_url"] == sys.argv[3]
     head = {"Authorization": "Bearer " + a["token"], "X-Workspace-ID": a["workspace_id"]}
     me = json.load(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[2]}/api/me", headers=head), timeout=5))
     sql = "select id from \\"user\\" where email = '" + a["google_email"] + "'"
@@ -234,7 +239,7 @@ def rows_sql() -> tuple:
     q = lambda v: "'" + str(v).replace("'", "''") + "'"
     s = [f"INSERT INTO workspace(id,name,slug,issue_counter) VALUES ('{SRC_WS}','source','source',40);"]
     for user, mail in ((CEO, "ceo"), (KAREN, "karen"), (QA, "qa")):
-        s += [f"INSERT INTO \"user\"(id,name,email) VALUES ('{user}','{mail}','{mail}@example.invalid');",
+        s += [f"INSERT INTO \"user\"(id,name,email) VALUES ('{user}','{mail}','{mail}@example.com');",
               f"INSERT INTO member(workspace_id,user_id,role) VALUES ('{SRC_WS}','{user}','member');"]
     s += [f"INSERT INTO agent(id,workspace_id,name,runtime_mode) VALUES ('{a}','{SRC_WS}','bot{i}','local');" for i, a in enumerate(AGENTS)]
     bots, files = list(AGENTS), {}
@@ -252,12 +257,27 @@ def rows_sql() -> tuple:
                  f"('{name}','{SRC_WS}','{new(f'i{i}')}','member','{CEO}','f.bin','/uploads/{name}.bin','application/octet-stream',{len(data)});")
         if i < 11:  # the last one is the approved 404
             files[f"{name}.bin"] = data
-    t = [f"INSERT INTO workspace(id,name,slug,issue_counter) VALUES ('{TGT_WS}','target','target',2);",
-         f"INSERT INTO \"user\"(id,name,email) VALUES ('{TCEO}','ceo','ceo@example.invalid');",
-         f"INSERT INTO member(workspace_id,user_id,role) VALUES ('{TGT_WS}','{TCEO}','owner');",
-         f"INSERT INTO personal_access_token(user_id,name,token_hash,token_prefix) VALUES ('{TCEO}','screen','{hashlib.sha256(TOKEN.encode()).hexdigest()}','{TOKEN[:12]}');"]
+    # Settings that changed on the source after the target was set up.
+    s += [f"UPDATE agent SET instructions='ask {bots[1]} in {SRC_WS}', custom_args='[]', is_validator=true, avatar_url='/uploads/workspaces/{SRC_WS}/{new('a1')}.bin' WHERE id='{bots[0]}';",
+          f"UPDATE workspace SET repos='[{{\"url\": \"https://example.com/a\"}}, {{\"url\": \"https://example.com/b\"}}]' WHERE id='{SRC_WS}';",
+          f"UPDATE \"user\" SET language='ko' WHERE id='{CEO}';",
+          f"INSERT INTO pinned_item(id,workspace_id,user_id,item_type,item_id,position) VALUES ('{new('pin')}','{SRC_WS}','{CEO}','issue','{new('i0')}',1);"]
+    t = [f"INSERT INTO workspace(id,name,slug,issue_counter) VALUES ('{TGT_WS}','target','target',22);",
+         f"INSERT INTO \"user\"(id,name,email) VALUES ('{TCEO}','ceo','ceo@example.com');",
+         f"INSERT INTO member(workspace_id,user_id,role) VALUES ('{TGT_WS}','{TCEO}','owner');"]
     t += [f"INSERT INTO agent(id,workspace_id,name,runtime_mode) VALUES ('{a}','{TGT_WS}','bot{i}','local');" for i, a in enumerate(AGENTS.values())]
-    t += [f"INSERT INTO issue(id,workspace_id,creator_type,creator_id,title,number) VALUES ('{new(f'x{i}')}','{TGT_WS}','member','{TCEO}','existing {i}',{i + 1});" for i in range(2)]
+    t += [f"INSERT INTO issue(id,workspace_id,creator_type,creator_id,title,number) VALUES ('{new(f'x{i}')}','{TGT_WS}','member','{TCEO}','existing {i}',{i + 21});" for i in range(2)]
+    t.append(f"UPDATE agent SET custom_args='[\"-c\", \"old\"]', instructions='stale' WHERE workspace_id='{TGT_WS}';")
+    # Half of the source was imported once before, and people kept writing on the target since.
+    mapped = list(AGENTS.values())
+    t += [f"INSERT INTO issue(id,workspace_id,creator_type,creator_id,title,number,status) VALUES ('{new(f'i{i}')}','{TGT_WS}','member','{TCEO}','stale {i}',{i + 1},'todo');" for i in range(20)]
+    t += [f"INSERT INTO comment(id,workspace_id,issue_id,author_type,author_id,content,type) VALUES ('{new(f'c{i}.{j}')}','{TGT_WS}','{new(f'i{i}')}','agent','{mapped[j]}','stale','comment');" for i in range(20) for j in range(3)]
+    t += [f"INSERT INTO chat_session(id,workspace_id,creator_id,agent_id,title) VALUES ('{new('h0')}','{TGT_WS}','{TCEO}','{mapped[0]}','chat');",
+          f"INSERT INTO chat_message(id,chat_session_id,role,content) VALUES ('{new('m0')}','{new('h0')}','user','hello');",
+          f"INSERT INTO attachment(id,workspace_id,issue_id,uploader_type,uploader_id,filename,url,content_type,size_bytes) VALUES "
+          f"('{new('a0')}','{TGT_WS}','{new('i0')}','member','{TCEO}','f.bin','/uploads/history-import-v2/old/{new('a0')}','application/octet-stream',5);",
+          f"INSERT INTO comment(id,workspace_id,issue_id,parent_id,author_type,author_id,content,type) VALUES ('{new('own-c')}','{TGT_WS}','{new('i0')}','{new('c0.0')}','member','{TCEO}','written on the target','comment');",
+          f"INSERT INTO chat_message(id,chat_session_id,role,content) VALUES ('{new('own-m')}','{new('h0')}','user','written on the target');"]
     return "\n".join(s), "\n".join(t), files
 
 
@@ -279,6 +299,13 @@ def template(root: Path, prefix: str, schema: Path, sides=("src", "tgt")) -> Non
         sh(f"docker stop {name} && docker rm {name}")
 
 
+def settings(folder: Path) -> str:
+    """Settings that only the source backend has. Returns `docker run` options."""
+    (folder / "mapping.json").write_text('{"홍길동고객": "고객A"}')
+    return (f"-e MULTICA_BOUNDED_CLAUDE_CHAT_AGENT_ID={list(AGENTS)[0]} -e MULTICA_CHAT_WATCHDOG_SESSIONS={new('h0')} "
+            f"-e MULTICA_POOL_DISPATCH_INTERVAL=30s -e PII_REDACT_MAPPING=/run/pii/mapping.json -v {folder}/mapping.json:/run/pii/mapping.json:ro")
+
+
 def clone(source: str, dest: str, labels="") -> None:
     sh(f"docker volume create {labels} {dest} && docker run --rm --network none -v {source}:/a:ro -v {dest}:/b {PROD['pg_image']} cp -a /a/. /b/")
 
@@ -292,29 +319,60 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
     (srv / "base").mkdir()
     (srv / "screen").write_text("old\n")
     # Inputs of the real accounts.sh, at the places it looks for them on the server.
-    people = "".join(f"{who}@example.invalid\t{who}\t{TGT_WS}\t{role}\n" for who, role in (("ceo", "owner"), ("karen", "member")))
-    login = {"ceo": {"google_email": "ceo@example.invalid", "token": TOKEN, "workspace_id": TGT_WS, "server_url": "http://127.0.0.1:8080"}}
-    for path, text in (("multica-migration/stage11/accounts.tsv", people), (".config/nexai-workbench-preview/accounts.json", json.dumps(login))):
+    people = "".join(f"{who}@example.com\t{who}\t{TGT_WS}\t{role}\n" for who, role in (("ceo", "owner"), ("karen", "member")))
+    # As on the real server: the screen, both CLI profiles and a retired job hold tokens from before.
+    login = {"owner": {"google_email": "ceo@example.com", "workspace_id": TGT_WS,
+                       "token": OLD_TOKEN, "server_url": "http://127.0.0.1:8080"}}
+    srv_login = f".multica/profiles/{PROD['srv_profile']}/config.json"
+    for path, text in (("multica-migration/stage11/accounts.tsv", people), (".config/nexai-workbench-preview/accounts.json", json.dumps(login)),
+                       (srv_login, json.dumps({"server_url": "x", "workspace_id": TGT_WS, "token": OLD_TOKEN}))):
         (srv / path).parent.mkdir(parents=True)
         (srv / path).write_text(text)
         (srv / path).chmod(0o600)
     home.mkdir()
     (home / "public").write_text("old\n")
-    # Target: a compose project shaped like production, on cloned volumes that carry compose's labels.
-    label = lambda v: f"--label com.docker.compose.project={project} --label com.docker.compose.volume={v}"
-    clone(f"{prefix}-tpl-tgt", f"{project}_pgdata", label("pgdata"))
-    sh(f"docker volume create {label('backend_uploads')} {project}_backend_uploads; docker run --rm -v {project}_backend_uploads:/u {PROD['pg_image']} sh -c 'echo existing > /u/existing.txt'")
+    # Target: a compose project shaped like production, on cloned volumes named in its environment file.
+    # Production names its volumes in the environment file, and not the way Compose would.
+    clone(f"{prefix}-tpl-tgt", f"{project}_live_pgdata")
+    sh(f"docker volume create {project}_live_uploads; docker run --rm -v {project}_live_uploads:/u {PROD['pg_image']} sh -c 'echo existing > /u/existing.txt; mkdir -p /u/history-import-v2/old; echo old > /u/history-import-v2/old/{new('a0')}'")
+    compose_files = PROD.get("compose_files") or ["docker-compose.selfhost.yml"]
     compose = (selfhost / "docker-compose.selfhost.yml").read_text()
     # Small explicit subnets: Docker's default pool has about 30 networks, shared with everything else here.
     compose += f"\nnetworks:\n  default:\n    ipam:\n      config:\n        - subnet: 10.243.{number}.0/28\n"
     (srv / "selfhost/docker-compose.selfhost.yml").write_text(compose)
+    for name in compose_files:
+        if name != "docker-compose.selfhost.yml":
+            source = selfhost / name
+            target = srv / "selfhost" / name
+            data = source.read_text()
+            if name == "docker-compose.sub-bind.yml":
+                data = data.replace("100.96.48.73:8100:8080", f"127.0.0.1:{port}:8080")
+                data = data.replace("100.96.48.73:3100:3000", f"127.0.0.1:{port + 1}:3000")
+            target.write_text(data)
     env = srv / "selfhost/.env"
-    env.write_text(f"POSTGRES_PASSWORD=x\nJWT_SECRET={uuid.uuid4().hex}\nBACKEND_PORT={port}\nFRONTEND_PORT={port + 1}\nAPP_ENV=production\n"
-                   f"ALLOWED_EMAILS=ceo@example.invalid\nMULTICA_CHAT_SECRET_KEY={KEY}\n")
+    signing_key = uuid.uuid4().hex
+    env.write_text(f"POSTGRES_PASSWORD=x\nJWT_SECRET={signing_key}\nBACKEND_PORT={port}\nFRONTEND_PORT={port + 1}\nAPP_ENV=production\nALLOW_SIGNUP=false\n"
+                   f"ALLOWED_EMAILS=ceo@example.com\nMULTICA_CHAT_SECRET_KEY={KEY}\nAIDO_API_URL=http://127.0.0.1:{port}\n"
+                   f"AIDO_ALLOWED_MULTICA_USER_ID={TCEO}\nNEXAI_LLM_LIMIT_RELAY_TOKEN=synthetic-test-relay-token\n"
+                   f"MULTICA_PGDATA_VOLUME={project}_live_pgdata\nMULTICA_UPLOADS_VOLUME={project}_live_uploads\n")
     env.chmod(0o600)
-    images = {s: sh(f"docker inspect multica-{s}-1 -f '{{{{.Config.Image}}}}'") for s in ("backend", "frontend")}
+    env_sub = srv / "selfhost/.env.sub"
+    env_sub.write_text(env.read_text())
+    env_sub.chmod(0o600)
+    images = {s: sh(f"docker inspect {PROD['project']}-{s}-1 -f '{{{{.Config.Image}}}}'") for s in ("backend", "frontend")}
     (box / "images.yml").write_text("services:\n" + "".join(f"  {s}:\n    image: {i}\n" for s, i in images.items()))
-    sh(f"docker compose --project-directory {srv}/selfhost -p {project} -f {srv}/selfhost/docker-compose.selfhost.yml -f {box}/images.yml up -d")
+    compose_args = " ".join(f"-f {srv}/selfhost/{name}" for name in compose_files)
+    sh(f"docker compose --project-directory {srv}/selfhost -p {project} {compose_args} -f {box}/images.yml up -d")
+    token_hash = hashlib.sha256(login["owner"]["token"].encode()).hexdigest()
+    test_user = new("target-stale-credentials")
+    sh(f"docker exec -i {project}-postgres-1 psql -Xq -v ON_ERROR_STOP=1 -U multica -d multica",
+       input=f"""
+INSERT INTO "user" (id,name,email) VALUES ('{test_user}', 'Synthetic QA', 'stale@example.invalid');
+INSERT INTO member (workspace_id,user_id,role) VALUES ('{TGT_WS}','{test_user}','member');
+INSERT INTO personal_access_token (user_id,name,token_hash,token_prefix,created_at)
+VALUES ('{TCEO}','Synthetic existing screen token','{token_hash}','mul_aaaaaaaa',now()-interval '1 day'),
+       ('{test_user}','Synthetic QA token','{'0' * 64}','mul_00000000',now()-interval '1 day');
+""")
     sh(f"docker create --name {project}-stage --network none {PROD['pg_image']} true")  # a leftover, as on the real server
     # Source: the other backend, on its own network.
     clone(f"{prefix}-tpl-src", f"{project}-src-pg")
@@ -322,8 +380,8 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
        f"docker network create --subnet 10.243.{number}.16/28 {project}-src\n"
        f"docker run -d --name {project}-src-postgres --network {project}-src -e POSTGRES_PASSWORD=x -e POSTGRES_USER=multica -e POSTGRES_DB=multica -v {project}-src-pg:/var/lib/postgresql/data {PROD['pg_image']}")
     wait(f"docker exec {project}-src-postgres pg_isready -q -h 127.0.0.1 -U multica -d multica")
-    sh(f"docker run -d --name {project}-src-backend --restart unless-stopped --network {project}-src -p 127.0.0.1:{port + 3}:8080 -e JWT_SECRET=x -e APP_ENV=production "
-       f"-e DATABASE_URL='postgres://multica:x@{project}-src-postgres:5432/multica?sslmode=disable' -v {project}-src-up:/app/data/uploads {images['backend']}")
+    sh(f"docker run -d --name {project}-src-backend --restart unless-stopped --network {project}-src -p 127.0.0.1:{port + 3}:8080 -e JWT_SECRET={signing_key} -e APP_ENV=production "
+       f"-e DATABASE_URL='postgres://multica:x@{project}-src-postgres:5432/multica?sslmode=disable' -v {project}-src-up:/app/data/uploads {settings(box)} {images['backend']}")
     for p in (port, port + 3):
         wait(f"curl -fs http://127.0.0.1:{p}/health")
     # Mac: profiles, scripts with IDs, launch agents, one job reached through a link as on the real Mac.
@@ -343,7 +401,7 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
     for rel, ws in ((profiles[0], SRC_WS), (profiles[1], SRC_WS), ("profiles/target/config.json", TGT_WS)):
         path = home / ".multica" / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"server_url": ws[:4], "app_url": ws[:4], "workspace_id": ws, "token": "synthetic-" + ws[:4]}))
+        path.write_text(json.dumps({"server_url": ws[:4], "app_url": ws[:4], "workspace_id": ws, "token": OLD_TOKEN if ws == TGT_WS else "synthetic-" + ws[:4]}))
         path.chmod(0o600)
     autop = {new("p-move"): new("q-move"), new("p-new"): "create", new("p-drop"): "drop"}
     trigger = lambda n: [{"id": new("tr" + n), "kind": "schedule", "enabled": True, "cron_expression": "0 9 * * *", "timezone": "Asia/Seoul"}]
@@ -373,13 +431,13 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
         (stubs / x).write_text(f'#!/bin/sh\nexport STUB_BOX={box}\nexec {sys.executable} {HERE}/runner_rehearsal.py --stub {x} -- "$@"\n')
         (stubs / x).chmod(0o755)
     cfg = {**PROD, "label": "co.x.cutover", "mac_home": str(home), "mac_python": sys.executable, "host": "server", "ssh": [str(stubs / "ssh-box")],
-           "srv_base": str(srv / "base"), "srv_dir": str(srv / "selfhost"), "srv_inputs": str(inputs), "project": project, "backend_port": port,
-           "verify_port": port + 2, "srv_free_gb": 5, "mac_free_gb": 5, "inputs_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs.iterdir()},
+           "srv_base": str(srv / "base"), "srv_dir": str(srv / "selfhost"), "srv_inputs": str(inputs), "project": project, "backend_port": port, "frontend_port": port + 1,
+           "old_backend": f"{project}-src-backend", "verify_port": port + 2, "srv_free_gb": 5, "mac_free_gb": 5, "inputs_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs.iterdir()},
            "source": {**PROD["source"], "profile": "orig", "daemon": "co.x.source-daemon", "postgres": f"{project}-src-postgres", "backend": f"{project}-src-backend",
                       "uploads": f"{project}-src-up", "health": f"http://127.0.0.1:{port + 3}/health"},
            "mac_daemon": "co.x.target-daemon", "mac_profile": "target", "mac_profiles": profiles, "jobs": jobs, "runner_cgroup": "/nonexistent",
            "runtimes": RUNTIMES, "autopilots": autop, "probe_agents": list(AGENTS.values())[:2],
-           "srv_needs": {str(inputs / "exceptions.jsonl"): hashlib.sha256((inputs / "exceptions.jsonl").read_bytes()).hexdigest()}, "watch": "co.x.watch",
+           "previous_dumps": [], "srv_needs": {str(inputs / "exceptions.jsonl"): hashlib.sha256((inputs / "exceptions.jsonl").read_bytes()).hexdigest()}, "watch": "co.x.watch",
            "rewrite": ["nexai/scripts/controller.py"], "srv_rewrite": [str(srv / "roles.py")], "poll_seconds": 0.05, "settle_seconds": 1,
            "quiet_seconds": 3, "probe_seconds": 5, "drain_seconds": 60, "notify_file": str(box / "notices"), "notify_issue": new("i0"), "not_migrated": ["issue.revision", "comment.revision"]}
     (box / "config.json").write_text(json.dumps(cfg))
@@ -395,9 +453,9 @@ TABLES = ("workspace", '"user"', "member", "agent", "issue", "comment", "chat_se
           "personal_access_token")
 
 
-def database(container: str) -> str:
+def database(container: str, name="multica") -> str:
     sql = "\n".join(f"select '{t}', count(*), md5(coalesce(string_agg(t::text, ',' order by t::text), '')) from {t} t;" for t in TABLES)
-    return sh(f"docker exec -i {container} psql -XqAt -v ON_ERROR_STOP=1 -U multica -d multica", input=sql)
+    return sh(f"docker exec -i {container} psql -XqAt -v ON_ERROR_STOP=1 -U multica -d {name}", input=sql)
 
 
 def world(box: Path, cfg: dict) -> dict:
@@ -408,13 +466,13 @@ def world(box: Path, cfg: dict) -> dict:
             "source_api": state["api"]["source"], "target_api": state["api"]["target"],
             "multica": tree(box / "mac/.multica"), "scripts": tree(box / "mac/nexai/real"), "agents": tree(box / "mac/Library/LaunchAgents"),
             "selfhost": tree(box / "srv/selfhost"), "roles": (box / "srv/roles.py").read_text(), "screen": (box / "srv/screen").read_text(),
-            "public": (box / "mac/public").read_text(), "logins": [tree(box / "srv" / x) for x in (".config", "multica-migration")],
+            "public": (box / "mac/public").read_text(), "logins": [tree(box / "srv" / x) for x in (".config", ".multica", "multica-migration")],
             "homes": [p.name for p in (box / "srv/.local/share/nexai-workbench-preview/accounts").glob("*")],
             "containers": [inspect(f"{project}-{c}") for c in ("src-postgres", "src-backend", "postgres-1", "backend-1", "frontend-1")],
             "allowed": sh(f"docker exec {project}-backend-1 printenv ALLOWED_EMAILS"),
             "volumes": sh(f"docker volume ls -q | grep '^{project}[_-]' | sort"), "names": sh(f"docker ps -a --format '{{{{.Names}}}}' | grep '^{project}-' | sort"),
             "source_db": database(f"{project}-src-postgres"), "target_db": database(f"{project}-postgres-1"),
-            "uploads": sh(f"docker run --rm -v {project}_backend_uploads:/u:ro {PROD['pg_image']} sh -c 'cd /u; find . -type f -exec sha256sum {{}} +'")}
+            "uploads": sh(f"docker run --rm -v {project}_live_uploads:/u:ro {PROD['pg_image']} sh -c 'cd /u; find . -type f -exec sha256sum {{}} +'")}
 
 
 # -- scenarios ----------------------------------------------------------------------------------------
@@ -423,11 +481,22 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
     env = {**os.environ, "PATH": f"{box}/stubs:{os.environ['PATH']}", "STUB_BOX": str(box), "HOME": str(box / "mac")}
     journal = box / "mac/nexai/state/multica-migration/cutover-r1/journal.jsonl"
     notes, project = [], cfg["project"]
+    frontend_port = cfg["frontend_port"]
+    bind = box / "srv/selfhost/docker-compose.sub-bind.yml"
+    # Initial frontend is already up on loopback. Model the extra publish that
+    # would collide when Compose recreates it, and keep that socket occupied.
+    text = bind.read_text()
+    old = f'127.0.0.1:{frontend_port}:3000'
+    if text.count(old) != 1:
+        raise RuntimeError("expected one frontend publish in the rehearsal override")
+    bind.write_text(text.replace(old, f'127.0.0.2:{frontend_port}:3000'))
 
-    def call(command, **extra):
+    def call(command, tool="runner", **extra):
         (box / "config.json").write_text(json.dumps({**cfg, **extra}))
-        with (box / "out.log").open("a") as out:
-            return subprocess.run([sys.executable, str(box / "code/cutover/runner.py"), command, "--run", "r1", "--config", str(box / "config.json")],
+        with socket.socket() as workbench, (box / "out.log").open("a") as out:
+            workbench.bind(("127.0.0.2", frontend_port))
+            workbench.listen()
+            return subprocess.run([sys.executable, str(box / f"code/cutover/{tool}.py"), command, "--run", "r1", "--config", str(box / "config.json")],
                                   env=env, stdout=out, stderr=out, stdin=subprocess.DEVNULL).returncode
 
     def state(**change):
@@ -450,10 +519,24 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
     def moved(public="new"):
         after, api = world(box, cfg), json.loads((box / "state.json").read_text())["api"]["target-new"]
         counts = dict(line.split("|")[:2] for line in after["target_db"].splitlines())
-        expect(f"history moved {counts}", (counts["issue"], counts["comment"], counts["chat_message"], counts["attachment"], counts["chat_secret"]) == ("42", "120", "6", "11", "1"))
-        sql = "select count(*) from issue i join \"user\" u on u.id = i.creator_id where u.email in ('ceo@example.invalid','karen@example.invalid')"
+        expect(f"history moved {counts}", (counts["issue"], counts["comment"], counts["chat_message"], counts["attachment"], counts["chat_secret"]) == ("42", "121", "7", "11", "1"))
+        own = f"select (select count(*) from comment c join issue i on i.id = c.issue_id where c.id = '{new('own-c')}' and i.title = 'issue 0'), (select count(*) from chat_message where id = '{new('own-m')}'), (select count(*) from issue where title like 'stale%')"
+        expect("earlier import replaced, the target's own rows kept", sh(f"docker exec -i {project}-postgres-1 psql -XqAt -U multica -d multica", input=own) == "1|1|0")
+        sql = "select count(*) from issue i join \"user\" u on u.id = i.creator_id where u.email in ('ceo@example.com','karen@example.com')"
+        here = sh(f"docker exec {project}-backend-1 sh -c 'echo $MULTICA_BOUNDED_CLAUDE_CHAT_AGENT_ID $MULTICA_CHAT_WATCHDOG_SESSIONS; cat $PII_REDACT_MAPPING'")
+        expect("chat settings and redaction mapping carried over", here.splitlines()[0] == f"{list(AGENTS.values())[0]} {new('h0')}" and "고객A" in here)
+        row = f"""select a.instructions = 'ask {list(AGENTS.values())[1]} in {TGT_WS}' and a.is_validator and a.avatar_url = (select url from attachment where id = '{new('a1')}'),
+            (select count(*) from agent where custom_args::text like '%old%'), (select jsonb_array_length(repos) from workspace where id = '{TGT_WS}'),
+            (select count(*) from "user" where language = 'ko'), (select count(*) from pinned_item where workspace_id = '{TGT_WS}') from agent a where a.id = '{list(AGENTS.values())[0]}'"""
+        expect("bots, workspace and people look as on the source", sh(f"docker exec -i {project}-postgres-1 psql -XqAt -U multica -d multica", input=row) == "t|0|2|1|1")
         expect("both people linked", sh(f"docker exec -i {project}-postgres-1 psql -XqAt -U multica -d multica", input=sql) == "42")
-        expect("nobody else let in", after["allowed"] == "ceo@example.invalid,karen@example.invalid" and counts['"user"'] == "2")
+        expect("nobody else let in", after["allowed"] == "ceo@example.com,karen@example.com" and counts["member"] == "2")
+        now = json.loads((box / f"srv/.multica/profiles/{PROD['srv_profile']}/config.json").read_text())["token"]
+        mac = [json.loads((box / "mac/.multica" / p).read_text())["token"] for p in [*cfg["mac_profiles"], "profiles/target/config.json"]]
+        me = lambda token: sh(f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Authorization: Bearer {token}' http://127.0.0.1:{cfg['backend_port']}/api/me")
+        expect("old token refused, its successor accepted everywhere", me(OLD_TOKEN) == "401" and me(now) == "200" and set(mac) == {now})
+        expect("gate passed before and after opening", [r["code"] for r in log() if r["event"] == "cutover_check"][:2] in ([0, 0], [0]))
+        expect("no token in the journal", OLD_TOKEN not in journal.read_text() and now not in journal.read_text())
         expect("source untouched and off", after["source_db"] == before["source_db"] and after["containers"][1].startswith("false no"))
         expect("source stays off after a reboot", {"co.x.source-daemon", "co.x.deploy", "co.x.recovery"} <= set(after["disabled"]) and not {"co.x.source-daemon", "co.x.deploy"} & set(after["jobs"]))
         expect("other jobs on", {"co.x.target-daemon", "co.x.trading", "co.x.controller", "co.x.guard"} <= set(after["jobs"]))
@@ -486,10 +569,41 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
     if name == "success":
         expect("check passes and changes nothing", call("check") == 0 and world(box, cfg) == before)
         expect("exit 0", call("apply") == 0)
+        if not any(r["event"] == "done" and r.get("step") == "open" for r in log()):
+            return notes
         autopilots(moved())
         expect("permanent pilot unit", any(r["event"] == "pilot_unit" for r in log()))
         expect("rollback refused after opening", call("rollback") == 4)
         expect("second apply refused", call("apply") == 3)
+    elif name == "failback":  # people wrote on the new server; go back without losing it
+        old, here = f"{project}-src-postgres", f"{project}-postgres-1"
+        ask = lambda sql, where=here, db="multica": sh(f"docker exec -i {where} psql -XqAt -v ON_ERROR_STOP=1 -U multica -d {db}", input=sql)
+        running = lambda: sh(f"docker inspect {project}-src-backend {project}-backend-1 -f '{{{{.State.Running}}}}'").split()
+        expect("refused before the cutover", call("apply", "failback") == 3)
+        expect("cut over", call("apply") == 0)
+        ask(f"INSERT INTO issue(id,workspace_id,creator_type,creator_id,title,number) VALUES ('{new('late-i')}','{TGT_WS}','member','{TCEO}','late',900);"
+            f"INSERT INTO comment(id,workspace_id,issue_id,author_type,author_id,content,type) VALUES ('{new('late-c')}','{TGT_WS}','{new('i1')}','member','{TCEO}','late','comment');"
+            f"INSERT INTO chat_message(id,chat_session_id,role,content) VALUES ('{new('late-m')}','{new('h0')}','user','late');"
+            f"INSERT INTO attachment(id,workspace_id,issue_id,uploader_type,uploader_id,filename,url,content_type,size_bytes) VALUES "
+            f"('{new('late-a')}','{TGT_WS}','{new('late-i')}','member','{TCEO}','f.txt','/uploads/late.txt','text/plain',5);")
+        sh(f"docker run --rm -v {project}_uploads_mig:/u {PROD['pg_image']} sh -c 'echo late > /u/late.txt'")
+        for step in ("new_stop", "restore", "exchange", "old_start"):
+            expect(f"failure at {step}: new server goes on", call("apply", "failback", fail_at=f"failback-{step}") == 1 and running() == ["false", "true"]
+                   and json.loads((box / "state.json").read_text())["pilot"] == PILOT and database(old) == before["source_db"])
+        want = database(here)
+        expect("done", call("apply", "failback") == 0)
+        expect("old server on, new one off", running() == ["true", "false"])
+        expect("every table and every new row there", database(old) == want and ask(f"select count(*) from issue where id='{new('late-i')}'", old) == "1")
+        expect("old database kept", database(old, "before_cutover_r1") == before["source_db"])
+        files = lambda volume: set(sh(f"docker run --rm -v {volume}:/u:ro {PROD['pg_image']} sh -c 'cd /u; find . -type f -exec sha256sum {{}} +'").splitlines())
+        expect("every upload there", files(f"{project}_uploads_mig") <= files(f"{project}-src-up") and any(x.endswith("./late.txt") for x in files(f"{project}_uploads_mig")))
+        config = json.loads((box / "mac/.multica/profiles/target/config.json").read_text())
+        code = sh(f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Authorization: Bearer {config['token']}' {cfg['source']['health'].replace('/health', '/api/me')}")
+        expect("login still good on the old server", code == "200" and config["server_url"] == SRC_WS[:4] and config["workspace_id"] == TGT_WS)
+        after = json.loads((box / "state.json").read_text())
+        expect("bots, jobs and address back", after["pilot"] == PILOT and {"co.x.target-daemon", "co.x.controller", "co.x.guard"} <= set(after["loaded"])
+               and "co.x.watch" not in after["loaded"] and (box / "mac/public").read_text() == "old\n")
+        expect("a second one refused", call("apply", "failback") == 3)
     elif name == "missing-file":
         sh(f"docker run --rm -v {project}-src-up:/u {PROD['pg_image']} rm /u/{new('a3')}.bin")
         expect("refused", call("apply") == 3)
@@ -498,6 +612,33 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
     elif name == "missing-input":  # a file that only a later step reads
         expect("refused", call("apply", srv_needs={str(box / "srv/absent"): "0" * 64}) == 3)
         expect("nothing changed", world(box, cfg) == before)
+    elif name == "stale-settings":  # what is copied ahead of time and not by the runner
+        def target(sql):
+            return sh(f"docker exec -i {project}-postgres-1 psql -XqAt -v ON_ERROR_STOP=1 -U multica -d multica", input=sql)
+        bot = list(AGENTS.values())[0]
+        target(f"UPDATE agent SET custom_env='{{\"A\": \"changed\"}}' WHERE id='{bot}'")
+        expect("refused for a changed environment", call("apply") == 3)
+        target(f"UPDATE agent SET custom_env='{{}}' WHERE id='{bot}'")
+        expect("nothing changed", world(box, cfg) == before)
+        target(f"INSERT INTO skill(workspace_id,name,description,content) VALUES ('{TGT_WS}','s','d','c');"
+               f"INSERT INTO agent_skill(agent_id,skill_id) SELECT '{bot}', id FROM skill WHERE name='s'")
+        expect("refused for a different skill link", call("apply") == 3)
+    elif name == "stale-credentials":
+        # The gate must still catch a run whose credential step did not retire anything.
+        tool = box / "code/cutover/credentials.py"
+        text = tool.read_text()
+        for old, skip in (("{RETIRE}\n", ""), ('"JWT_SECRET=" + secrets.token_hex(32) if', "line if")):
+            if text.count(old) != 1:
+                raise RuntimeError("credentials.py changed; update this scenario")
+            text = text.replace(old, skip)
+        tool.write_text(text)
+        expect("stale credentials prevent opening", call("apply") == 1)
+        checks = [line for r in log() if r["event"] == "cutover_check" for line in r["checks"]]
+        for reason in ("FAIL test account workspace memberships", "FAIL valid test account access tokens",
+                       "FAIL valid access tokens created before cutover", "FAIL old login sessions"):
+            expect(reason, any(line.startswith(reason) for line in checks))
+        expect("never opened", not any(r["event"] == "opened" for r in log()))
+        restored()
     elif name == "never-idle":
         state(busy=10 ** 9)
         expect("exit 1", call("apply", drain_seconds=3) == 1)
@@ -523,6 +664,8 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         extra = f"docker exec {project}-postgres-1 psql -U multica -d multica -c \"update issue set title='late', updated_at=now()+interval '1 day' where number=1\" >/dev/null; " if name.startswith("written") else ""
         tool.write_text(tool.read_text().replace("open_(){\n", "open_(){\n  " + extra + "die broken\n"))
         code = call("apply")
+        expect("reached and failed the open step",
+               any(r["event"] == "failed" and r.get("step") == "open" for r in log()))
         if extra:
             expect("not undone once someone wrote", code == 4 and not any(r["event"] == "undone" for r in log()))
             expect("reported", "자동으로 되돌리지 않음" in (box / "notices").read_text())
@@ -580,12 +723,13 @@ def main() -> int:
     parser.add_argument("--secret-tool", type=Path, required=True)
     parser.add_argument("--only", nargs="*")
     parser.add_argument("--jobs", type=int, default=5)
+    parser.add_argument("--first", type=int, default=0, help="first subnet and port number, to run beside another rehearsal")
     parser.add_argument("--build", action="store_true", help="only build one box and leave it up (for runner_rehearsal_mac.py)")
     args = parser.parse_args()
     root = args.root.resolve()
     root.mkdir(mode=0o700)
-    names = ["success", "missing-file", "never-idle", "time-limit", "open-broken", "written-open-broken", "kill-open", "public-broken", "bots-silent",
-             "missing-input", "pilot-unit-broken", "watch-broken",
+    names = ["success", "stale-credentials", "missing-file", "never-idle", "time-limit", "open-broken", "written-open-broken", "kill-open", "public-broken", "bots-silent",
+             "missing-input", "stale-settings", "failback", "pilot-unit-broken", "watch-broken",
              *[f"{how}-{s}" for s in runner.Runner.BEFORE for how in ("fail", "kill")]]
     names = [n for n in names if not args.only or n in args.only]
     clean(args.prefix)
@@ -607,7 +751,7 @@ def main() -> int:
 
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for name, seconds, notes in pool.map(one, enumerate(names)):
+        for name, seconds, notes in pool.map(one, enumerate(names, args.first)):
             failed = [n for n in notes if n.startswith("FAIL")]
             bad += bool(failed)
             print(f"{'FAIL' if failed else 'PASS'} {name} {seconds:.0f}s checks={len(notes)} {failed or ''}", flush=True)

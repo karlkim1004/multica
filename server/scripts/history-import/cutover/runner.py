@@ -129,6 +129,7 @@ class Runner:
                  "TARGET_FRONTEND_IMAGE": self.c.get("cutover_frontend_image", ""),
                  "SCREEN_BACKEND_PORT": str(self.c.get("backend_port", 8080)),
                  "SCREEN_FRONTEND_PORT": str(self.c.get("frontend_port", 3000)),
+                 "SCREEN_SERVER_URL": f'http://127.0.0.1:{self.c.get("backend_port", 8080)}',
                  "PILOT_UNIT_SHA256": hashlib.sha256((HERE / "nex4411/pilot.service").read_bytes()).hexdigest(),
                  "VERIFY_PORT": str(self.c["verify_port"]), "MIN_FREE_GB": str(self.c["srv_free_gb"]),
                  "EXPECT_TAG": self.c["expect_tag"], "STAGE": "nex4149-postgres", "STAGE_DB": "nex4149_isolated",
@@ -136,6 +137,7 @@ class Runner:
         head = "set -euo pipefail\numask 077\n" + self.c["srv_prelude"] + "\n" + \
                "".join(f"export {k}={shlex.quote(v)}\n" for k, v in names.items()) + \
                'if [ -d "$B" ]; then exec 9>"$B/lock"; flock -w 600 9; fi\n' \
+               '[[ $COMPOSE_ENV_FILE = /* ]] || export COMPOSE_ENV_FILE="$DIR/$COMPOSE_ENV_FILE"\n' \
                'psq(){ docker exec -i "$STAGE" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d "$STAGE_DB"; }\n' \
                'live(){ docker exec -i "$PROJECT-postgres-1" sh -c \'psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"\'; }\n'
         return self._run(self.ssh(f"timeout -k 10 {int(timeout) + 5} bash -s"), head + script, check, timeout + 15)
@@ -234,7 +236,7 @@ class Runner:
             except Exception as exc:
                 problems.append(f"{name}: {exc}")
 
-        for name in ("config", "place", "mac_space", "jobs", "census", "source_api", "target_api", "server", "hooks",
+        for name in ("config", "place", "mac_space", "jobs", "census", "source_api", "target_api", "server", "credentials", "settings", "hooks",
                      "autopilot_plan", "files", "secret_tool", "rewrites", "notify_route"):
             probe(name, getattr(self, "check_" + name))
         return {"problems": problems, "info": info}
@@ -333,6 +335,25 @@ class Runner:
                 if a["id"] not in maps["agents"] and a["id"] not in maps["archive_agents"]]
         runtimes = {r["id"]: r["status"] for r in self.listing(self.target, "runtime")}
         missing_runtimes = [r for r in set(self.c["runtimes"].values()) if r not in runtimes]
+        sql = ("select id, md5(concat_ws('|', custom_env, mcp_config, runtime_config)) from agent where workspace_id = '{}' order by id;")
+        private = [dict(x.split("|") for x in out.splitlines()) for out in
+                   (self.srcq(sql.format(self.src["workspace"])), self.srv(f'live <<"E"\n{sql.format(self.c["target_workspace"])}\nE\n'))]
+        differ = [a["name"] for a in self.listing(self.source, "agent")
+                  if a["id"] in maps["agents"] and private[0].get(a["id"]) != private[1].get(maps["agents"][a["id"]])]
+        if differ:
+            raise StepError(f"environment or tool settings changed on the source since they were copied: {differ}")
+        # Skills are copied ahead of time, not by this runner.
+        skills = """select json_build_object(
+          'text', (select json_object_agg(name, md5(concat_ws('|', description, replace(content, '{0}', ''),
+                    (select string_agg(path || md5(replace(content, '{0}', '')), ',' order by path) from skill_file where skill_id = k.id)))) from skill k where workspace_id = '{0}'),
+          'bound', (select json_agg(json_build_array(b.agent_id, k.name)) from agent_skill b join skill k on k.id = b.skill_id where k.workspace_id = '{0}'));"""
+        old, new = (json.loads(x) for x in (self.srcq(skills.format(self.src["workspace"])),
+                                           self.srv(f'live <<"E"\n{skills.format(self.c["target_workspace"])}\nE\n')))
+        stale = [name for name, text in (old["text"] or {}).items() if (new["text"] or {}).get(name) != text]
+        bound = {(maps["agents"][a], k) for a, k in old["bound"] or [] if a in maps["agents"]} ^ \
+                {(a, k) for a, k in new["bound"] or [] if a in maps["agents"].values()}
+        if stale or bound:
+            raise StepError(f"skills differ from the source: {stale}, {len(bound)} bot links; copy them first")
         if lost or late or missing_runtimes:
             raise StepError(f"mapped agents missing: {lost}; unmapped source agents: {late}; target runtimes missing: {missing_runtimes}")
         online = sum(runtimes[r] == "online" for r in set(self.c["runtimes"].values()))
@@ -342,19 +363,20 @@ class Runner:
         sums = "".join(f"{v}  {k}\n" for k, v in self.c["inputs_sha256"].items())
         units = shlex.join(self.c["srv_units"])
         out = self.srv(
-            'sudo -n true; ! grep -q "^MULTICA_PGDATA_VOLUME=" "$DIR/$COMPOSE_ENV_FILE"; [ "$(stat -c %a "$DIR/$COMPOSE_ENV_FILE")" = 600 ]\n'
+            'sudo -n true; [ "$(stat -c %a "$COMPOSE_ENV_FILE")" = 600 ]\n'
+            'if grep -qxF "MULTICA_PGDATA_VOLUME=${PROJECT}_pgdata_mig" "$COMPOSE_ENV_FILE"; then echo "already swapped; use revert" >&2; exit 1; fi\n'
             'while IFS= read -r f; do [ -r "$DIR/$f" ] || { echo "missing compose file $f" >&2; exit 1; }; done <<< "$COMPOSE_FILES"\n'
             f'(cd "$INPUTS" && printf %s {shlex.quote(sums)} | sha256sum -c --quiet)\n'
             'free=$(df -BG --output=avail /var/lib/docker | tail -1 | tr -dc 0-9); [ "$free" -ge "$MIN_FREE_GB" ] || { echo "free ${free}G" >&2; exit 1; }\n'
             'img=$(docker inspect "$PROJECT-backend-1" -f "{{.Config.Image}}"); case "${img##*:}" in "$EXPECT_TAG"*) ;; *) echo "backend is $img" >&2; exit 1;; esac\n'
             'frontend=$(docker inspect "$PROJECT-frontend-1" -f "{{.Config.Image}}"); [ "${frontend##*:}" = "$EXPECT_CURRENT_FRONTEND_TAG" ] || { echo "frontend is $frontend" >&2; exit 1; }\n'
             'docker image inspect "$CUTOVER_FRONTEND_IMAGE" >/dev/null 2>&1 || { echo "cutover frontend image is missing" >&2; exit 1; }\n'
-            'aido_api=$(awk -F= \'$1 == "AIDO_API_URL" {sub(/^[^=]*=/, ""); print; exit}\' "$DIR/$COMPOSE_ENV_FILE"); '
+            'aido_api=$(awk -F= \'$1 == "AIDO_API_URL" {sub(/^[^=]*=/, ""); print; exit}\' "$COMPOSE_ENV_FILE"); '
             'aido_api=${aido_api#\\\"}; aido_api=${aido_api%\\\"}; aido_api=${aido_api#\\\'}; aido_api=${aido_api%\\\'}; '
             'case "$aido_api" in http://*|https://*) ;; *) echo "AIDO_API_URL is missing or invalid" >&2; exit 1;; esac; '
-            'api_status=$(curl -sS --max-time 5 -o /dev/null -w "%{http_code}" "${aido_api%/}/health" 2>/dev/null || true); '
+            'api_status=$(curl -sS --max-time 5 -o /dev/null --retry 3 --retry-all-errors -w "%{http_code}" "${aido_api%/}/health" 2>/dev/null || true); '
             '[ "$api_status" = 200 ] || { echo "AIDO_API_URL health is unavailable ($api_status)" >&2; exit 1; }; '
-            'for k in AIDO_ALLOWED_MULTICA_USER_ID NEXAI_LLM_LIMIT_RELAY_TOKEN; do grep -Eq "^${k}=.+$" "$DIR/$COMPOSE_ENV_FILE" || { echo "missing $k in $COMPOSE_ENV_FILE" >&2; exit 1; }; done\n'
+            'for k in AIDO_ALLOWED_MULTICA_USER_ID NEXAI_LLM_LIMIT_RELAY_TOKEN; do grep -Eq "^${k}=.+$" "$COMPOSE_ENV_FILE" || { echo "missing $k in $COMPOSE_ENV_FILE" >&2; exit 1; }; done\n'
             'for v in pgdata_mig uploads_mig stage_pg; do if docker volume inspect "${PROJECT}_$v" >/dev/null 2>&1; then echo "volume ${PROJECT}_$v exists" >&2; exit 1; fi; done\n'
             'if [ "$(docker inspect -f "{{.State.Running}}" "$STAGE" 2>/dev/null)" = true ]; then echo "$STAGE is running" >&2; exit 1; fi\n'
             f'if [ -e /etc/systemd/system/{self.c["pilot"]["unit"]}.service ]; then '
@@ -368,9 +390,40 @@ class Runner:
         unit = (HERE / "nex4411/pilot.service").read_text(encoding="utf-8")
         if f"ExecStart=/usr/local/bin/multica {self.c['pilot']['args']}\n" not in unit:
             raise StepError("nex4411/pilot.service starts the pilot daemon with other arguments")
+        for path in self.c["previous_dumps"]:
+            self.srv(f"test -r {shlex.quote(path)} || {{ echo 'an earlier dump is missing' >&2; exit 1; }}\n")
         for path, digest in self.c["srv_needs"].items():  # used only halfway through, so look before the start
             self.srv(f'echo {shlex.quote(digest + "  " + path)} | sha256sum -c --quiet\n')
         return out.splitlines()[-1]
+
+    def mac_login(self) -> tuple:
+        path = self.home / ".multica/profiles" / self.c["mac_profile"] / "config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        return path, config, hashlib.sha256(config["token"].encode()).hexdigest()
+
+    SRV_LOGIN = '"$HOME/.multica/profiles/{}/config.json"'
+
+    def check_credentials(self):
+        """Every token that stays in use must be one that `credentials` can replace."""
+        tool = (HERE / "credentials.py").read_text(encoding="utf-8")
+        return self.srv(f'python3 - check --screen "$(dirname "$DIR")/.config/nexai-workbench-preview/accounts.json" '
+                        f'--profile {self.SRV_LOGIN.format(self.c["srv_profile"])} --hash {self.mac_login()[2]} '
+                        f"<<'CUTOVER_EOF'\n{tool}\nCUTOVER_EOF\n")
+
+    def settings(self) -> tuple:
+        """Backend settings that only the source has: chat behaviour and the customer-name mapping."""
+        box = json.loads(self.mac("docker", "inspect", self.src["backend"]))[0]
+        env = dict(x.split("=", 1) for x in box["Config"]["Env"])
+        missing = [k for k in (*self.c["backend_settings"], "PII_REDACT_MAPPING") if not env.get(k)]
+        if missing:
+            raise StepError(f"the source backend has no {missing}")
+        mapping = self.mac("docker", "exec", self.src["backend"], "cat", env["PII_REDACT_MAPPING"])
+        if not json.loads(mapping):
+            raise StepError("the redaction mapping is empty")
+        return {k: env[k] for k in self.c["backend_settings"]}, mapping
+
+    def check_settings(self):
+        return f"{len(self.settings()[0])} values and the redaction mapping"
 
     def check_hooks(self):
         missing = [n for n in HOOKS if not (HERE / f"{n}.sh").is_file()]
@@ -458,7 +511,19 @@ class Runner:
         self.pipe(["tar", "-cf", "-", "--exclude", "__pycache__", "-C", str(TOOLS), "."], f"tar -xf - -C {shlex.quote(self.sb + '/tools')}")
         self.srv('cp "$INPUTS/exceptions.jsonl" "$INPUTS/mapping-agents.json" "$SRC/"\n')
         self.save("maps.json", json.loads(self.srv('cat "$SRC/mapping-agents.json"\n')))
+        self.ship_settings()
         self.log("sent", files=self.send_files())
+
+    def ship_settings(self) -> None:
+        values, mapping = self.settings()
+        values = {k: rewrite(v, self.ids(), self.workspace) for k, v in values.items()}
+        values["PII_REDACT_MAPPING"] = inside = "/run/pii_guard/mapping.json"
+        folder = f"{self.sb}/work"
+        override = {"services": {"backend": {"environment": {k: v.replace("$", "$$") for k, v in values.items()},
+                                             "volumes": [f"{folder}/pii-mapping.json:{inside}:ro"]}}}
+        for name, text in (("pii-mapping.json", mapping), ("settings.yml", json.dumps(override)),
+                           ("settings.env", "\n".join(f"{k}={v}" for k, v in values.items()))):
+            self.srv(f"cat > {shlex.quote(folder + '/' + name)} <<'CUTOVER_EOF'\n{text}\nCUTOVER_EOF\n")
 
     def pipe(self, argv, remote: str, data=None, timeout=3000) -> None:
         if self.deadline is not None:
@@ -638,6 +703,9 @@ class Runner:
                             "and pid<>pg_backend_pid() and backend_type='client backend';")
         if clients != "0":
             raise StepError(f"{clients} clients still use the source database")
+        # The old service is now quiescent. Screen credentials are provisioned
+        # later on the isolated target and must not be counted as old tokens.
+        self.save("source-stop-at.json", now(), replace=True)
         self.log("source_stopped", queued_tasks_left=int(left))
 
     def undo_source_stop(self):
@@ -652,14 +720,14 @@ class Runner:
 
     def do_freeze(self):
         held = 'if docker inspect "$STAGE" >/dev/null 2>&1; then docker rename "$STAGE" "$STAGE-hold-$RUN"; touch "$B/held"; fi\n'
-        self.srv(held + 'cp -p "$DIR/.env" "$B/env.before"; cp -p "$DIR/docker-compose.selfhost.yml" "$B/compose.before.yml"\n')
+        self.srv(held + 'cp -p "$COMPOSE_ENV_FILE" "$B/env.before"; cp -p "$DIR/docker-compose.selfhost.yml" "$B/compose.before.yml"\n')
         self.log("precheck", out=self.tool("precheck")[-200:])
         self.log("server_frozen", out=self.tool("freeze")[-80:])
 
     def undo_freeze(self):
         """Last server-side undo: put the two files back byte for byte and make sure the service runs."""
         self.srv('if [ -e "$B/env.before" ] && [ -e "$B/compose.before.yml" ]; then\n'
-                 '  cp -p "$B/env.before" "$DIR/.env"; cp -p "$B/compose.before.yml" "$DIR/docker-compose.selfhost.yml"\nfi\n'
+                 '  cp -p "$B/env.before" "$COMPOSE_ENV_FILE"; cp -p "$B/compose.before.yml" "$DIR/docker-compose.selfhost.yml"\nfi\n'
                  'if [ -s "$WORK/images.yml" ]; then "$T/cutover/cutover.sh" abort </dev/null; fi\n'
                  'if [ -e "$B/held" ] && ! docker inspect "$STAGE" >/dev/null 2>&1; then docker rename "$STAGE-hold-$RUN" "$STAGE"; fi\n'
                  f'for i in $(seq 180); do curl -fs -o /dev/null http://127.0.0.1:{self.c["backend_port"]}/health && exit 0; sleep 1; done; exit 1\n')
@@ -709,6 +777,20 @@ class Runner:
     def undo_accounts(self):
         self.hook("accounts", "rollback")
 
+    def credentials(self, action: str) -> str:
+        return self.srv(f'BACKUP="$B/credentials" python3 "$T/cutover/credentials.py" {action}\n')
+
+    SCREEN_LOGINS = '--screen "$(dirname "$DIR")/multica-migration/stage11/screen-accounts.json"'
+
+    def do_credentials(self):
+        """New tokens and signing key, only on the isolated copy. The files in daily use change in `mac_config`."""
+        self.log("credentials", out=self.credentials(
+            f'apply {self.SCREEN_LOGINS} --profile {self.SRV_LOGIN.format(self.c["srv_profile"])} '
+            f'--env "$COMPOSE_ENV_FILE" --hash {self.mac_login()[2]}'))
+
+    def undo_credentials(self):
+        self.credentials(f"rollback {self.SCREEN_LOGINS}")
+
     def do_import(self):
         py, ws = sys.executable, self.src["workspace"]
         self.log("sent", files=self.send_files())
@@ -726,6 +808,10 @@ class Runner:
         self.log("people", **people)
         if people["users"] < self.c["min_users"] or people["unlinked_users"] > self.c["max_unlinked"]:
             raise StepError(f"accounts do not match: {people}")
+        state = '--state "$B/previous-import.json"'
+        earlier = " ".join(f"--previous {shlex.quote(x)}" for x in self.c["previous_dumps"])
+        self.log("previous_import", **json.loads(self.srv(
+            f'cd "$T"; python3 cutover/previous_import.py clear --dump "$SRC/dump.jsonl" {earlier} {state}\n', timeout=600)))
         built = json.loads(self.srv(
             'cd "$T"; [ ! -e "$SRC/out" ] || mv "$SRC/out" "$SRC/out.$(date +%s)"\n'
             'python3 history_batches.py target-sql --workspace "$TGT" | psq > "$SRC/target.json"\n'
@@ -738,14 +824,60 @@ class Runner:
                  'sudo env PYTHONDONTWRITEBYTECODE=1 python3 history_batches.py apply --out "$SRC/out" --upload-root "$UP" --files-root "$SRC/files"\n',
                  timeout=1800)
         self.log("verified", **json.loads(self.srv('cd "$T"; python3 history_batches.py verify --out "$SRC/out"\n', timeout=600)))
+        self.log("previous_import_checked", **json.loads(self.srv(f'cd "$T"; python3 cutover/previous_import.py check {state}\n', timeout=600)))
+        self.mirror()
         secrets = self.srv(  # ciphertext in, a count out; the key stays in this subshell
             "echo \"SELECT encode(ciphertext, 'hex') FROM chat_secret ORDER BY secret_ref\" | psq > \"$SRC/secrets.hex\"\n"
             'rows=$(grep -c . "$SRC/secrets.hex" || true)\n'
-            'got=$( MULTICA_CHAT_SECRET_KEY=$(sed -n "s/^MULTICA_CHAT_SECRET_KEY=//p" "$DIR/.env" | tail -1 | sed "s/^[\\"\']//;s/[\\"\']$//"); '
+            'got=$( MULTICA_CHAT_SECRET_KEY=$(sed -n "s/^MULTICA_CHAT_SECRET_KEY=//p" "$COMPOSE_ENV_FILE" | tail -1 | sed "s/^[\\"\']//;s/[\\"\']$//"); '
             'export MULTICA_CHAT_SECRET_KEY; "$T/verify_chat_secrets" < "$SRC/secrets.hex" ); rm -f "$SRC/secrets.hex"\n'
             '[ "$got" = "decrypted=$rows" ]; echo "$got"\n')
         if int(secrets.split("=")[1]) < built["planned"].get("chat_secret", 0):
             raise StepError(f"{secrets}, planned {built['planned']['chat_secret']}")
+
+    PICTURE = r"""(select a.url from attachment a where a.id::text = substring({0} from '([0-9a-f-]{{36}})[.][A-Za-z0-9]+$'))"""
+
+    def mirror(self) -> None:
+        """What bots, the workspace and both people look like now. The import moves only what was written, and
+        the target's own copy is as old as its setup. Secrets are compared in the preflight, not copied."""
+        ws, target = self.workspace
+        source = self.srcq(f"""select json_build_object(
+          'agent', (select json_agg(json_build_object('id',id,'name',name,'instructions',instructions,'description',description,'custom_args',custom_args,
+                    'is_validator',is_validator,'visibility',visibility,'avatar_url',avatar_url)) from agent where workspace_id='{ws}'),
+          'workspace', (select json_agg(json_build_object('id',id,'description',description,'settings',settings,'context',context,'repos',repos,'avatar_url',avatar_url))
+                        from workspace where id='{ws}'),
+          'person', (select json_agg(json_build_object('id',u.id,'name',u.name,'language',u.language,'timezone',u.timezone,
+                     'profile_description',u.profile_description,'avatar_url',u.avatar_url)) from "user" u join member m on m.user_id=u.id where m.workspace_id='{ws}'),
+          'pin', (select json_agg(to_jsonb(p)) from pinned_item p where workspace_id='{ws}'));""")
+        users = json.loads(self.srv('python3 -c \'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["users"]))\' "$SRC/mapping.json"\n'))
+        text = json.dumps(json.loads(rewrite(source, {**self.ids(), **users}, self.workspace)), ensure_ascii=False)
+        if "$mirror$" in text or "CUTOVER_EOF" in text:
+            raise StepError("unexpected text in the bot settings")
+        new = list(self.saved("maps.json")["agents"].values())
+        picture = lambda old: f"coalesce({self.PICTURE.format('x.avatar_url')}, case when x.avatar_url ~ '^https?://' then x.avatar_url end, {old})"
+        sql = f"""BEGIN;
+CREATE TEMP TABLE mirror ON COMMIT DROP AS SELECT $mirror${text}$mirror$::jsonb AS j;
+CREATE TEMP TABLE bot ON COMMIT DROP AS SELECT x.* FROM mirror, jsonb_to_recordset(j->'agent') AS x(id uuid, name text, instructions text, description text,
+  custom_args jsonb, is_validator boolean, visibility text, avatar_url text) WHERE x.id = ANY('{{{",".join(new)}}}'::uuid[]);
+UPDATE agent a SET name = x.name, instructions = x.instructions, description = x.description, custom_args = x.custom_args, is_validator = x.is_validator,
+  visibility = x.visibility, avatar_url = {picture('a.avatar_url')} FROM bot x WHERE a.id = x.id;
+UPDATE workspace a SET description = x.description, settings = x.settings, context = x.context, repos = x.repos, avatar_url = {picture('a.avatar_url')}
+  FROM mirror, jsonb_to_recordset(j->'workspace') AS x(id uuid, description text, settings jsonb, context text, repos jsonb, avatar_url text) WHERE a.id = '{target}';
+CREATE TEMP TABLE person ON COMMIT DROP AS SELECT x.* FROM mirror, jsonb_to_recordset(j->'person') AS x(id uuid, name text, language text, timezone text,
+  profile_description text, avatar_url text) JOIN member m ON m.user_id = x.id AND m.workspace_id = '{target}';
+UPDATE "user" a SET name = x.name, language = x.language, timezone = x.timezone, profile_description = x.profile_description, avatar_url = {picture('a.avatar_url')}
+  FROM person x WHERE a.id = x.id;
+INSERT INTO pinned_item (id, workspace_id, user_id, item_type, item_id, position, created_at)
+  SELECT x.id, '{target}', x.user_id, x.item_type, x.item_id, x.position, x.created_at FROM mirror, jsonb_to_recordset(nullif(j->'pin', 'null')) AS
+  x(id uuid, user_id uuid, item_type text, item_id uuid, position double precision, created_at timestamptz) JOIN person p ON p.id = x.user_id ON CONFLICT DO NOTHING;
+SELECT json_build_object('bots', (SELECT count(*) FROM agent a JOIN bot x USING (id) WHERE (a.instructions, a.custom_args, a.is_validator) IS NOT DISTINCT FROM (x.instructions, x.custom_args, x.is_validator)),
+  'people', (SELECT count(*) FROM person), 'repos', (SELECT jsonb_array_length(repos) FROM workspace WHERE id = '{target}'),
+  'pictures_not_found', (SELECT count(*) FROM (SELECT avatar_url FROM bot UNION ALL SELECT avatar_url FROM person) x WHERE avatar_url LIKE '%/uploads/%' AND {self.PICTURE.format('avatar_url')} IS NULL));
+COMMIT;"""
+        done = json.loads(self.srv(f"psq <<'CUTOVER_EOF'\n{sql}\nCUTOVER_EOF\n"))
+        self.log("mirrored", **done)
+        if done["bots"] != len(new) or done["people"] < self.c["min_users"]:
+            raise StepError(f"settings not mirrored: {done}, expected {len(new)} bots")
 
     def judge_build(self, built: dict, ledger: int) -> None:
         wrong = []
@@ -782,12 +914,14 @@ class Runner:
 
     def undo_swap(self):
         """`revert` compares the old database and uploads with the copy taken before; only after a swap."""
-        self.srv('if grep -q "^MULTICA_PGDATA_VOLUME=" "$DIR/.env"; then "$T/cutover/cutover.sh" revert </dev/null; fi\n', timeout=900)
+        self.srv('if grep -qxF "MULTICA_PGDATA_VOLUME=${PROJECT}_pgdata_mig" "$COMPOSE_ENV_FILE"; then "$T/cutover/cutover.sh" revert </dev/null; fi\n', timeout=900)
 
+    # Bot updates live in the migrated DB. undo_swap restores the untouched original DB.
     def do_bots(self):
         """Mirror the source: same runtime, model, effort and limit. Daemons are off, so nothing runs yet."""
         self.port = self.c["verify_port"]
-        maps, have = self.saved("maps.json")["agents"], {a["id"]: a for a in self.listing(self.target, "agent")}
+        target_agents = self.listing(self.target, "agent")
+        maps, have = self.saved("maps.json")["agents"], {a["id"]: a for a in target_agents}
         limits = {a["id"]: a["max_concurrent_tasks"] for a in self.saved("target-agents.json")}
         for old in self.saved("source-agents.json"):
             new = have.get(maps.get(old["id"]))
@@ -814,7 +948,16 @@ class Runner:
 
     def do_mac_config(self):
         """Everything on this Mac that names the old server: CLI profiles, IDs in scripts, daemon slots."""
-        new = json.loads((self.home / ".multica/profiles" / self.c["mac_profile"] / "config.json").read_text())
+        path, new, old = self.mac_login()
+        new["token"] = self.credentials(f"show --hash {old}")  # never logged
+        self.put(path, json.dumps(new, indent=2))
+        self.srv(f'f={self.SRV_LOGIN.format(self.c["srv_profile"])}; k="$B/files$f"; mkdir -p "$(dirname "$k")"; [ -e "$k" ] || cp -p "$f" "$k"\n'
+                 "python3 - \"$f\" \"$B/credentials/successors.json\" <<'E'\nimport hashlib, json, os, sys\npath = sys.argv[1]\n"
+                 "config = json.load(open(path, encoding='utf-8'))\n"
+                 "config['token'] = json.load(open(sys.argv[2]))[hashlib.sha256(config['token'].encode()).hexdigest()]\n"
+                 "temp = path + '.cutover-tmp'\njson.dump(config, open(temp, 'w', encoding='utf-8'), indent=2)\n"
+                 "os.chmod(temp, os.stat(path).st_mode & 0o7777)\nos.replace(temp, path)\nE\n"
+                 'rm -f "$B/credentials/successors.json"\n')
         for name in self.c["mac_profiles"]:
             path = self.home / ".multica" / name
             config = {**json.loads(path.read_text()), **{k: new[k] for k in ("server_url", "app_url", "workspace_id", "token")}}
@@ -866,7 +1009,7 @@ class Runner:
             problems.append("a schedule on the new server is already on")
         if problems:
             raise StepError("; ".join(problems))
-        self.run_cutover_check(self.c["verify_port"], now())
+        self.run_cutover_check(self.c["verify_port"], self.saved("source-stop-at.json"))
         self.save("signature.json", self.srv(f'echo {shlex.quote(self.SIGNATURE)} | live\n'), replace=True)
 
     # -- open and after ---------------------------------------------------------------------------
@@ -905,7 +1048,7 @@ class Runner:
 
     def do_verify(self):
         """One harmless task per machine, on the new server."""
-        self.run_cutover_check(self.c["backend_port"], self.saved("open-at.json"))
+        self.run_cutover_check(self.c["backend_port"], self.saved("source-stop-at.json"))
         issues = self.saved("probes.json") or {}
         for agent in self.c["probe_agents"]:
             if agent not in issues:
@@ -927,9 +1070,13 @@ class Runner:
 
     def run_cutover_check(self, port: int, cut: str) -> None:
         old = self.c.get("old_backend", "multica-backend-1")
-        self.srv(f'sh "$T/cutover/cutover_check.sh" "$PROJECT-postgres-1" '
-                 f'"http://127.0.0.1:{int(port)}" {shlex.quote(str(cut))} '
-                 f'{shlex.quote(old)} "$PROJECT-backend-1"\n', timeout=60)
+        result = self.srv(f'sh "$T/cutover/cutover_check.sh" "$PROJECT-postgres-1" '
+                          f'"http://127.0.0.1:{int(port)}" {shlex.quote(str(cut))} '
+                          f'{shlex.quote(old)} "$PROJECT-backend-1"\n', check=False, timeout=60)
+        checks = result.stdout.decode(errors="replace").splitlines()
+        self.log("cutover_check", port=port, checks=checks, code=result.returncode)
+        if result.returncode:
+            raise StepError("cutover credential and signup checks failed")
 
     def do_jobs_on(self):
         failed = []
@@ -1006,7 +1153,7 @@ class Runner:
             raise StepError("not active")
 
     BEFORE = ("ship", "jobs_off", "pause", "drain", "daemons_off", "source_stop", "freeze", "backup", "stage", "accounts",
-              "import", "promote", "swap", "bots", "mac_config", "screen", "gate")
+              "import", "credentials", "promote", "swap", "mac_config", "bots", "screen", "gate")
     AFTER = ("open", "daemons_on", "public", "verify", "jobs_on", "autopilots", "watch")
     # A step after `open` is skipped only if one it cannot work without has failed.
     NEEDS = {"verify": ("daemons_on",), "autopilots": ("daemons_on", "verify")}

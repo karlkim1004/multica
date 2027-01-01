@@ -1,0 +1,3 @@
+services:
+  frontend:
+    image: local/nexai-web:nex4732-b49b3cec

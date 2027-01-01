@@ -41,7 +41,7 @@ class StageAccountsTest(unittest.TestCase):
             manifest = root / "manifest.json"
             arguments = ["stage_accounts.py", "--input", str(account_input), "--current", str(current),
                          "--output", str(output), "--manifest", str(manifest), "--home-root", str(home_root),
-                         "--container", "nex4406-isolated", "--database", "nex4149_isolated", "apply"]
+                         "--server-url", "http://127.0.0.1:18100", "--container", "nex4406-isolated", "--database", "nex4149_isolated", "apply"]
 
             member_hashes = set()
             deleted = []
@@ -74,6 +74,7 @@ class StageAccountsTest(unittest.TestCase):
             staged = json.loads(output.read_text())
             owner = staged["account1"]
             member = staged["account2"]
+            self.assertEqual(owner["server_url"], "http://127.0.0.1:18100")
             self.assertEqual(owner["token"], source_token)
             self.assertRegex(member["token"], r"^mul_[0-9a-f]{40}$")
             self.assertEqual(member["home"], str(home_root / users["karen@example.test"]))
