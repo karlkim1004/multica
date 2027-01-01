@@ -224,14 +224,14 @@ def main():
         run(["docker", "run", "--rm", "--network", "host", *go_mounts, "-e", f"DATABASE_URL={db_url}",
              IMAGE, "go", "run", "./cmd/migrate", "up"], capture=True)
 
-        reviewed = pathlib.Path(os.environ.get("SCREEN_REVIEWED_DIR", "/home/admin/nexai-workbench-sub/app"))
+        reviewed = pathlib.Path(os.environ.get("SCREEN_REVIEWED_DIR", "/home/admin/multica-migration/stage11/workbench-screen"))
         previous = pathlib.Path(os.environ.get("SCREEN_PREVIOUS_DIR", "/home/admin/nexai-workbench-preview/app"))
         screen_stage = stage / "workbench-screen"
         screen_stage.mkdir(mode=0o700)
         screen_names = ("server.py", "index.html", "web_auth.py")
         expected_screen = {
-            "server.py": "3b77d7de69ed636e4ac2872a4b4a556af256a6fd8b39d34a6bdd60125a467a98",
-            "index.html": "e3cc245032edf52c9688568b27a1feff55f41c23a0964c46728181dfef076e3b",
+            "server.py": "93e0c5dfdb8bfb854a693817118d57b9d610acb28cb4c420affdfcf18457b446",
+            "index.html": "be7ea99c29923ce51998e32e2c3777744198cd8db78ab9cecd99bf74b786be23",
             "web_auth.py": "b8279ea251496ad8751a7e53926cebe286b296cbe8e10fe761a77761d431251f",
         }
         def screen_hashes(directory):
@@ -329,6 +329,10 @@ def main():
             "NEXAI_GOOGLE_CLIENT_ID": "synthetic-client",
             "NEXAI_GOOGLE_CLIENT_SECRET": "synthetic-secret",
             "NEXAI_GOOGLE_ALLOWED_EMAIL": f"{owner_email},{member_email}",
+            # What the gauge drop-in and its environment file give the real service.
+            "NEXAI_LLM_LIMIT_UPSTREAM_URL": "http://127.0.0.1:3000/api/dashboard/llm-limit-status",
+            "NEXAI_LLM_LIMIT_RELAY_TOKEN": "synthetic-relay",
+            "NEXAI_LLM_LIMIT_OWNER_ID": owner_user,
         }
         server = subprocess.Popen([
             "python3", screen_stage / "server.py", "--auth-config", staged_accounts,
@@ -344,7 +348,7 @@ def main():
             raise RuntimeError("installed screen bundle SHA-256 mismatch")
         dropin_text = (dropins / "zz-nex1957-443.conf").read_text()
         if (f"EnvironmentFile={limit_env}" not in dropin_text or
-                "NEXAI_LLM_LIMIT_UPSTREAM_URL=https://aido.nexai.co.kr/api/dashboard/llm-limit-status" not in dropin_text):
+                "NEXAI_LLM_LIMIT_UPSTREAM_URL=http://127.0.0.1:3000/api/dashboard/llm-limit-status" not in dropin_text):
             raise RuntimeError("screen gauge settings were not applied")
         print("screen apply SHA-256: 3/3")
         wait_port(screen_port)
@@ -364,6 +368,12 @@ def main():
         routes = json.loads(serve.read_text())["Web"]["https://screen.test:443"]["Handlers"]
         if routes.get("/api/dashboard", {}).get("Proxy") != "http://127.0.0.1:3000/api/dashboard":
             raise RuntimeError("dashboard API route did not remain on the frontend")
+        gauge = "/api/dashboard/llm-limit-status"
+        if routes.get(gauge, {}).get("Proxy") != f"http://127.0.0.1:8765{gauge}":
+            raise RuntimeError("the gauge is not answered by the screen, which alone knows its session")
+        gauge_status = screen_request(screen_port, gauge)[0]
+        if gauge_status != 401:
+            raise RuntimeError(f"the screen's gauge answered {gauge_status} without a login, expected 401")
         run(["docker", "run", "--rm", "--network", "host", *go_mounts, "-e", f"DATABASE_URL={db_url}",
              "-e", f"NEX4406_E2E_EMAILS={owner_email},{member_email}", "-e", f"NEX4406_E2E_WORKSPACE_ID={workspace}",
              IMAGE, "go", "test", "./internal/handler", "-run",

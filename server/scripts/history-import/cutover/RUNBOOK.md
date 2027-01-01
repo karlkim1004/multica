@@ -88,6 +88,7 @@ python3 $CODE/history-import/cutover/failback.py launch --mode apply --run <이�
 - 워크스페이스·봇 ID와 토큰은 전환 뒤 것을 그대로 쓴다. 진행 중이던 봇 작업은 끊기므로 급하지 않으면 작업이 없을 때 한다.
 - 맥 백엔드가 아는 DB 구조 변경이 새 서버 DB에 모두 있어야 한다. 없으면 `check`가 막는다. 새 서버만 올려 DB 구조가 바뀌었으면 맥 백엔드도 같은 커밋으로 맞춘다.
 - 돌아간 뒤에는 새 서버 컨테이너를 켜지 않는다.
+- `jobs.stop` 작업은 다시 켜지 않는다. 전환 전에 켜져 있던 것(`cutover-<이름>/jobs.json`) 중 예전 서버에 필요한 복구·정리 작업만 직접 켠다. 예전 봇 데몬 작업은 켜지 않는다(봇이 두 벌 돈다).
 
 ### 스크립트 규격
 
@@ -458,8 +459,8 @@ ssh admin@nexai-server-1 'stat -c "%a %n" /home/admin/multica-migration/stage11 
 
 | 파일 | 배포할 SHA-256 | 기존 설치 SHA-256 |
 |---|---|---|
-| `server.py` | `3b77d7de69ed636e4ac2872a4b4a556af256a6fd8b39d34a6bdd60125a467a98` | `addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d` |
-| `index.html` | `e3cc245032edf52c9688568b27a1feff55f41c23a0964c46728181dfef076e3b` | `eba8f8949f2a53cd6bc4c1ccc898058a1ec07640ad79fe9fdfd3fd2631cb00a1` |
+| `server.py` | `93e0c5dfdb8bfb854a693817118d57b9d610acb28cb4c420affdfcf18457b446` | `addfce10d5d075fa104dd4b894d683903d6b431b3cd28c7d7c2827fb5cd27b5d` |
+| `index.html` | `be7ea99c29923ce51998e32e2c3777744198cd8db78ab9cecd99bf74b786be23` | `eba8f8949f2a53cd6bc4c1ccc898058a1ec07640ad79fe9fdfd3fd2631cb00a1` |
 | `web_auth.py` | `b8279ea251496ad8751a7e53926cebe286b296cbe8e10fe761a77761d431251f` | `2ef557e2947a7a4953bdce6f7d85a2934c0411e77a3892efad56467f9929d86b` |
 
 `screen.sh apply`는 새 `web_auth.py`를 사용해 계정을 확인한다. 파일 세
@@ -467,8 +468,10 @@ ssh admin@nexai-server-1 'stat -c "%a %n" /home/admin/multica-migration/stage11 
 후 화면 서비스를 재시작한다. 롤백은 세 파일을 복원하고 백업 해시와
 비교한다. 443 경로는 저장한 JSON으로 되돌리며 8443은 그대로 둔다.
 
-공개 `/api/dashboard`는 전환 프런트엔드로 간다. 화면 내부 채팅 게이지는
-공개 `https://aido.nexai.co.kr/api/dashboard/llm-limit-status`를 사용한다.
+공개 `/api/dashboard`는 전환 프런트엔드로 가지만 `/api/dashboard/llm-limit-status`만은
+화면 서버(8765)가 답한다. 프런트엔드는 화면의 로그인 쿠키를 몰라 401을 주고, 화면은
+401을 받으면 로그아웃하기 때문이다. 화면 서버는 로그인한 소유자와 앱 토큰을 확인한 뒤
+같은 서버의 프런트엔드(`127.0.0.1:3000`)에서 값을 읽는다.
 전환 시 화면 서비스 drop-in에 이 URL과 서브의 게이지 전용
 `/etc/nexai-workbench-sub.env` 참조를 함께 넣는다. 사전 점검은 값 출력
 없이 소유자·relay 설정만 들어 있는지 검사한다. 롤백은 이전 drop-in을

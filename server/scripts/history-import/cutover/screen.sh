@@ -25,8 +25,8 @@ SUDO_CMD=${SUDO_CMD:-sudo}
 
 SCREEN_FILES=(server.py index.html web_auth.py)
 SCREEN_SHA256=(
-  3b77d7de69ed636e4ac2872a4b4a556af256a6fd8b39d34a6bdd60125a467a98
-  e3cc245032edf52c9688568b27a1feff55f41c23a0964c46728181dfef076e3b
+  93e0c5dfdb8bfb854a693817118d57b9d610acb28cb4c420affdfcf18457b446
+  be7ea99c29923ce51998e32e2c3777744198cd8db78ab9cecd99bf74b786be23
   b8279ea251496ad8751a7e53926cebe286b296cbe8e10fe761a77761d431251f
 )
 SCREEN_PREVIOUS_SHA256=(
@@ -169,8 +169,10 @@ def full_routes(backend, frontend):
     }
 old_ok = routes_443 == [("/", "http://127.0.0.1:3000")]
 current_ok = set(routes_443) == full_routes("8080", "3000") and len(routes_443) == 11
+# The gauge alone goes to the screen: the frontend cannot read the screen's session, and its 401 logs the page out.
+gauge = ("/api/dashboard/llm-limit-status", "http://127.0.0.1:8765/api/dashboard/llm-limit-status")
 target_ok = set(routes_443) == full_routes(os.environ.get("SCREEN_BACKEND_PORT", "8080"),
-                                            os.environ.get("SCREEN_FRONTEND_PORT", "3000")) and len(routes_443) == 11
+                                            os.environ.get("SCREEN_FRONTEND_PORT", "3000")) | {gauge} and len(routes_443) == 12
 port8443 = entries(8443)
 if not (old_ok or current_ok or target_ok) or ("/", "http://127.0.0.1:8765") not in port8443:
     raise SystemExit("STOP: unsupported current 443/8443 route; rollback baseline must be the single legacy 443 root")
@@ -218,11 +220,11 @@ snapshot() {
 }
 
 write_dropin() {
-  python3 - "$SCREEN_SOURCE" "$BACKUP/screen-config.next" "$SCREEN_LIMIT_ENV" <<'PY'
+  python3 - "$SCREEN_SOURCE" "$BACKUP/screen-config.next" "$SCREEN_LIMIT_ENV" "$SCREEN_FRONTEND_PORT" <<'PY'
 import sys
 from pathlib import Path
 source, target = map(Path, sys.argv[1:3])
-limit_env = sys.argv[3]
+limit_env, frontend = sys.argv[3:]
 text = source.read_text()
 old = "--https-origin https://nexai-server-1.tail96baca.ts.net:8443"
 new = "--https-origin https://aido.nexai.co.kr"
@@ -233,7 +235,7 @@ elif text.count(new) != 1:
 if new not in text or "--https-origin https://nexai-server-1.tail96baca.ts.net" in text:
     raise SystemExit("STOP: HTTPS origin is not the public AIDO origin")
 target.write_text(text.rstrip() + "\n[Service]\n"
-                  "Environment=NEXAI_LLM_LIMIT_UPSTREAM_URL=https://aido.nexai.co.kr/api/dashboard/llm-limit-status\n"
+                  f"Environment=NEXAI_LLM_LIMIT_UPSTREAM_URL=http://127.0.0.1:{frontend}/api/dashboard/llm-limit-status\n"
                   f"EnvironmentFile={limit_env}\n")
 PY
   sudo_run install -D -m 600 "$BACKUP/screen-config.next" "$SCREEN_CONFIG"
@@ -312,7 +314,7 @@ PY
     sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "$target" >/dev/null
   done
   for path in /login /auth/callback /_next; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:$SCREEN_FRONTEND_PORT$path" >/dev/null; done
-  for path in /auth/google/start /auth/google/callback; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:8765$path" >/dev/null; done
+  for path in /auth/google/start /auth/google/callback /api/dashboard/llm-limit-status; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:8765$path" >/dev/null; done
   sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path=/ http://127.0.0.1:8765 >/dev/null
   check
   echo "screen apply ok"
