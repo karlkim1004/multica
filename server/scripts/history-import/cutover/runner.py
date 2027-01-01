@@ -129,6 +129,7 @@ class Runner:
                  "TARGET_FRONTEND_IMAGE": self.c.get("cutover_frontend_image", ""),
                  "SCREEN_BACKEND_PORT": str(self.c.get("backend_port", 8080)),
                  "SCREEN_FRONTEND_PORT": str(self.c.get("frontend_port", 3000)),
+                 "SCREEN_SERVER_URL": f'http://127.0.0.1:{self.c.get("backend_port", 8080)}',
                  "PILOT_UNIT_SHA256": hashlib.sha256((HERE / "nex4411/pilot.service").read_bytes()).hexdigest(),
                  "VERIFY_PORT": str(self.c["verify_port"]), "MIN_FREE_GB": str(self.c["srv_free_gb"]),
                  "EXPECT_TAG": self.c["expect_tag"], "STAGE": "nex4149-postgres", "STAGE_DB": "nex4149_isolated",
@@ -136,6 +137,7 @@ class Runner:
         head = "set -euo pipefail\numask 077\n" + self.c["srv_prelude"] + "\n" + \
                "".join(f"export {k}={shlex.quote(v)}\n" for k, v in names.items()) + \
                'if [ -d "$B" ]; then exec 9>"$B/lock"; flock -w 600 9; fi\n' \
+               '[[ $COMPOSE_ENV_FILE = /* ]] || export COMPOSE_ENV_FILE="$DIR/$COMPOSE_ENV_FILE"\n' \
                'psq(){ docker exec -i "$STAGE" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d "$STAGE_DB"; }\n' \
                'live(){ docker exec -i "$PROJECT-postgres-1" sh -c \'psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"\'; }\n'
         return self._run(self.ssh(f"timeout -k 10 {int(timeout) + 5} bash -s"), head + script, check, timeout + 15)
@@ -342,19 +344,19 @@ class Runner:
         sums = "".join(f"{v}  {k}\n" for k, v in self.c["inputs_sha256"].items())
         units = shlex.join(self.c["srv_units"])
         out = self.srv(
-            'sudo -n true; ! grep -q "^MULTICA_PGDATA_VOLUME=" "$DIR/$COMPOSE_ENV_FILE"; [ "$(stat -c %a "$DIR/$COMPOSE_ENV_FILE")" = 600 ]\n'
+            'sudo -n true; ! grep -q "^MULTICA_PGDATA_VOLUME=" "$COMPOSE_ENV_FILE"; [ "$(stat -c %a "$COMPOSE_ENV_FILE")" = 600 ]\n'
             'while IFS= read -r f; do [ -r "$DIR/$f" ] || { echo "missing compose file $f" >&2; exit 1; }; done <<< "$COMPOSE_FILES"\n'
             f'(cd "$INPUTS" && printf %s {shlex.quote(sums)} | sha256sum -c --quiet)\n'
             'free=$(df -BG --output=avail /var/lib/docker | tail -1 | tr -dc 0-9); [ "$free" -ge "$MIN_FREE_GB" ] || { echo "free ${free}G" >&2; exit 1; }\n'
             'img=$(docker inspect "$PROJECT-backend-1" -f "{{.Config.Image}}"); case "${img##*:}" in "$EXPECT_TAG"*) ;; *) echo "backend is $img" >&2; exit 1;; esac\n'
             'frontend=$(docker inspect "$PROJECT-frontend-1" -f "{{.Config.Image}}"); [ "${frontend##*:}" = "$EXPECT_CURRENT_FRONTEND_TAG" ] || { echo "frontend is $frontend" >&2; exit 1; }\n'
             'docker image inspect "$CUTOVER_FRONTEND_IMAGE" >/dev/null 2>&1 || { echo "cutover frontend image is missing" >&2; exit 1; }\n'
-            'aido_api=$(awk -F= \'$1 == "AIDO_API_URL" {sub(/^[^=]*=/, ""); print; exit}\' "$DIR/$COMPOSE_ENV_FILE"); '
+            'aido_api=$(awk -F= \'$1 == "AIDO_API_URL" {sub(/^[^=]*=/, ""); print; exit}\' "$COMPOSE_ENV_FILE"); '
             'aido_api=${aido_api#\\\"}; aido_api=${aido_api%\\\"}; aido_api=${aido_api#\\\'}; aido_api=${aido_api%\\\'}; '
             'case "$aido_api" in http://*|https://*) ;; *) echo "AIDO_API_URL is missing or invalid" >&2; exit 1;; esac; '
             'api_status=$(curl -sS --max-time 5 -o /dev/null -w "%{http_code}" "${aido_api%/}/health" 2>/dev/null || true); '
             '[ "$api_status" = 200 ] || { echo "AIDO_API_URL health is unavailable ($api_status)" >&2; exit 1; }; '
-            'for k in AIDO_ALLOWED_MULTICA_USER_ID NEXAI_LLM_LIMIT_RELAY_TOKEN; do grep -Eq "^${k}=.+$" "$DIR/$COMPOSE_ENV_FILE" || { echo "missing $k in $COMPOSE_ENV_FILE" >&2; exit 1; }; done\n'
+            'for k in AIDO_ALLOWED_MULTICA_USER_ID NEXAI_LLM_LIMIT_RELAY_TOKEN; do grep -Eq "^${k}=.+$" "$COMPOSE_ENV_FILE" || { echo "missing $k in $COMPOSE_ENV_FILE" >&2; exit 1; }; done\n'
             'for v in pgdata_mig uploads_mig stage_pg; do if docker volume inspect "${PROJECT}_$v" >/dev/null 2>&1; then echo "volume ${PROJECT}_$v exists" >&2; exit 1; fi; done\n'
             'if [ "$(docker inspect -f "{{.State.Running}}" "$STAGE" 2>/dev/null)" = true ]; then echo "$STAGE is running" >&2; exit 1; fi\n'
             f'if [ -e /etc/systemd/system/{self.c["pilot"]["unit"]}.service ]; then '
@@ -655,14 +657,14 @@ class Runner:
 
     def do_freeze(self):
         held = 'if docker inspect "$STAGE" >/dev/null 2>&1; then docker rename "$STAGE" "$STAGE-hold-$RUN"; touch "$B/held"; fi\n'
-        self.srv(held + 'cp -p "$DIR/.env" "$B/env.before"; cp -p "$DIR/docker-compose.selfhost.yml" "$B/compose.before.yml"\n')
+        self.srv(held + 'cp -p "$COMPOSE_ENV_FILE" "$B/env.before"; cp -p "$DIR/docker-compose.selfhost.yml" "$B/compose.before.yml"\n')
         self.log("precheck", out=self.tool("precheck")[-200:])
         self.log("server_frozen", out=self.tool("freeze")[-80:])
 
     def undo_freeze(self):
         """Last server-side undo: put the two files back byte for byte and make sure the service runs."""
         self.srv('if [ -e "$B/env.before" ] && [ -e "$B/compose.before.yml" ]; then\n'
-                 '  cp -p "$B/env.before" "$DIR/.env"; cp -p "$B/compose.before.yml" "$DIR/docker-compose.selfhost.yml"\nfi\n'
+                 '  cp -p "$B/env.before" "$COMPOSE_ENV_FILE"; cp -p "$B/compose.before.yml" "$DIR/docker-compose.selfhost.yml"\nfi\n'
                  'if [ -s "$WORK/images.yml" ]; then "$T/cutover/cutover.sh" abort </dev/null; fi\n'
                  'if [ -e "$B/held" ] && ! docker inspect "$STAGE" >/dev/null 2>&1; then docker rename "$STAGE-hold-$RUN" "$STAGE"; fi\n'
                  f'for i in $(seq 180); do curl -fs -o /dev/null http://127.0.0.1:{self.c["backend_port"]}/health && exit 0; sleep 1; done; exit 1\n')
@@ -744,7 +746,7 @@ class Runner:
         secrets = self.srv(  # ciphertext in, a count out; the key stays in this subshell
             "echo \"SELECT encode(ciphertext, 'hex') FROM chat_secret ORDER BY secret_ref\" | psq > \"$SRC/secrets.hex\"\n"
             'rows=$(grep -c . "$SRC/secrets.hex" || true)\n'
-            'got=$( MULTICA_CHAT_SECRET_KEY=$(sed -n "s/^MULTICA_CHAT_SECRET_KEY=//p" "$DIR/.env" | tail -1 | sed "s/^[\\"\']//;s/[\\"\']$//"); '
+            'got=$( MULTICA_CHAT_SECRET_KEY=$(sed -n "s/^MULTICA_CHAT_SECRET_KEY=//p" "$COMPOSE_ENV_FILE" | tail -1 | sed "s/^[\\"\']//;s/[\\"\']$//"); '
             'export MULTICA_CHAT_SECRET_KEY; "$T/verify_chat_secrets" < "$SRC/secrets.hex" ); rm -f "$SRC/secrets.hex"\n'
             '[ "$got" = "decrypted=$rows" ]; echo "$got"\n')
         if int(secrets.split("=")[1]) < built["planned"].get("chat_secret", 0):
@@ -785,14 +787,13 @@ class Runner:
 
     def undo_swap(self):
         """`revert` compares the old database and uploads with the copy taken before; only after a swap."""
-        self.srv('env_file=${COMPOSE_ENV_FILE:-$DIR/.env}; [[ $env_file = /* ]] || env_file="$DIR/$env_file"\n'
-                 'if grep -q "^MULTICA_PGDATA_VOLUME=" "$env_file"; then "$T/cutover/cutover.sh" revert </dev/null; fi\n', timeout=900)
+        self.srv('if grep -q "^MULTICA_PGDATA_VOLUME=" "$COMPOSE_ENV_FILE"; then "$T/cutover/cutover.sh" revert </dev/null; fi\n', timeout=900)
 
+    # Bot updates live in the migrated DB. undo_swap restores the untouched original DB.
     def do_bots(self):
         """Mirror the source: same runtime, model, effort and limit. Daemons are off, so nothing runs yet."""
         self.port = self.c["verify_port"]
         target_agents = self.listing(self.target, "agent")
-        self.save("target-agents-before.json", target_agents)
         maps, have = self.saved("maps.json")["agents"], {a["id"]: a for a in target_agents}
         limits = {a["id"]: a["max_concurrent_tasks"] for a in self.saved("target-agents.json")}
         for old in self.saved("source-agents.json"):
@@ -817,27 +818,6 @@ class Runner:
                 wrong.append(new["name"])
         if wrong:
             raise StepError(f"agents not moved: {wrong}")
-
-    def undo_bots(self):
-        before = {a["id"]: a for a in self.saved("target-agents-before.json", [])}
-        if not before:
-            return
-        self.port = self.c["verify_port"]
-        try:
-            current = {a["id"]: a for a in self.listing(self.target, "agent")}
-            for agent, old in before.items():
-                now = current.get(agent)
-                if not now:
-                    continue
-                fields = ("runtime_id", "model", "thinking_level", "max_concurrent_tasks", "instructions")
-                if all(now.get(key) == old.get(key) for key in fields):
-                    continue
-                self.target("agent", "update", agent, "--runtime-id", old.get("runtime_id") or "",
-                            "--model", old.get("model") or "", "--thinking-level", old.get("thinking_level") or "",
-                            "--max-concurrent-tasks", str(old.get("max_concurrent_tasks", 1)),
-                            "--instructions", old.get("instructions") or "", "--output", "json")
-        finally:
-            self.port = None
 
     def do_mac_config(self):
         """Everything on this Mac that names the old server: CLI profiles, IDs in scripts, daemon slots."""

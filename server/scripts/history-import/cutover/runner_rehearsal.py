@@ -20,6 +20,7 @@ import os
 import plistlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -176,11 +177,12 @@ F="$DIR/../screen"
 case $1 in
 check) grep -q old "$F";;
 apply)  # what the real one needs from accounts.sh: each staged token opens the account it was made for
-  python3 - "$DIR/../multica-migration/stage11/screen-accounts.json" "$VERIFY_PORT" <<'P'
+  python3 - "$DIR/../multica-migration/stage11/screen-accounts.json" "$VERIFY_PORT" "$SCREEN_SERVER_URL" <<'P'
 import json, os, subprocess, sys, urllib.request
 accounts = json.load(open(sys.argv[1])).values()
 assert len(accounts) == 2
 for a in accounts:
+    assert a["server_url"] == sys.argv[3]
     head = {"Authorization": "Bearer " + a["token"], "X-Workspace-ID": a["workspace_id"]}
     me = json.load(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{sys.argv[2]}/api/me", headers=head), timeout=5))
     sql = "select id from \\"user\\" where email = '" + a["google_email"] + "'"
@@ -389,8 +391,8 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
         (stubs / x).write_text(f'#!/bin/sh\nexport STUB_BOX={box}\nexec {sys.executable} {HERE}/runner_rehearsal.py --stub {x} -- "$@"\n')
         (stubs / x).chmod(0o755)
     cfg = {**PROD, "label": "co.x.cutover", "mac_home": str(home), "mac_python": sys.executable, "host": "server", "ssh": [str(stubs / "ssh-box")],
-           "srv_base": str(srv / "base"), "srv_dir": str(srv / "selfhost"), "srv_inputs": str(inputs), "project": project, "backend_port": port,
-           "verify_port": port + 2, "srv_free_gb": 5, "mac_free_gb": 5, "inputs_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs.iterdir()},
+           "srv_base": str(srv / "base"), "srv_dir": str(srv / "selfhost"), "srv_inputs": str(inputs), "project": project, "backend_port": port, "frontend_port": port + 1,
+           "old_backend": f"{project}-src-backend", "verify_port": port + 2, "srv_free_gb": 5, "mac_free_gb": 5, "inputs_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs.iterdir()},
            "source": {**PROD["source"], "profile": "orig", "daemon": "co.x.source-daemon", "postgres": f"{project}-src-postgres", "backend": f"{project}-src-backend",
                       "uploads": f"{project}-src-up", "health": f"http://127.0.0.1:{port + 3}/health"},
            "mac_daemon": "co.x.target-daemon", "mac_profile": "target", "mac_profiles": profiles, "jobs": jobs, "runner_cgroup": "/nonexistent",
@@ -439,10 +441,21 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
     env = {**os.environ, "PATH": f"{box}/stubs:{os.environ['PATH']}", "STUB_BOX": str(box), "HOME": str(box / "mac")}
     journal = box / "mac/nexai/state/multica-migration/cutover-r1/journal.jsonl"
     notes, project = [], cfg["project"]
+    frontend_port = cfg["frontend_port"]
+    bind = box / "srv/selfhost/docker-compose.sub-bind.yml"
+    # Initial frontend is already up on loopback. Model the extra publish that
+    # would collide when Compose recreates it, and keep that socket occupied.
+    text = bind.read_text()
+    old = f'127.0.0.1:{frontend_port}:3000'
+    if text.count(old) != 1:
+        raise RuntimeError("expected one frontend publish in the rehearsal override")
+    bind.write_text(text.replace(old, f'127.0.0.2:{frontend_port}:3000'))
 
     def call(command, **extra):
         (box / "config.json").write_text(json.dumps({**cfg, **extra}))
-        with (box / "out.log").open("a") as out:
+        with socket.socket() as workbench, (box / "out.log").open("a") as out:
+            workbench.bind(("127.0.0.2", frontend_port))
+            workbench.listen()
             return subprocess.run([sys.executable, str(box / "code/cutover/runner.py"), command, "--run", "r1", "--config", str(box / "config.json")],
                                   env=env, stdout=out, stderr=out, stdin=subprocess.DEVNULL).returncode
 
@@ -467,9 +480,9 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         after, api = world(box, cfg), json.loads((box / "state.json").read_text())["api"]["target-new"]
         counts = dict(line.split("|")[:2] for line in after["target_db"].splitlines())
         expect(f"history moved {counts}", (counts["issue"], counts["comment"], counts["chat_message"], counts["attachment"], counts["chat_secret"]) == ("42", "120", "6", "11", "1"))
-        sql = "select count(*) from issue i join \"user\" u on u.id = i.creator_id where u.email in ('ceo@example.invalid','karen@example.invalid')"
+        sql = "select count(*) from issue i join \"user\" u on u.id = i.creator_id where u.email in ('ceo@example.com','karen@example.com')"
         expect("both people linked", sh(f"docker exec -i {project}-postgres-1 psql -XqAt -U multica -d multica", input=sql) == "42")
-        expect("nobody else let in", after["allowed"] == "ceo@example.invalid,karen@example.invalid" and counts['"user"'] == "2")
+        expect("nobody else let in", after["allowed"] == "ceo@example.com,karen@example.com" and counts['"user"'] == "2")
         expect("source untouched and off", after["source_db"] == before["source_db"] and after["containers"][1].startswith("false no"))
         expect("source stays off after a reboot", {"co.x.source-daemon", "co.x.deploy", "co.x.recovery"} <= set(after["disabled"]) and not {"co.x.source-daemon", "co.x.deploy"} & set(after["jobs"]))
         expect("other jobs on", {"co.x.target-daemon", "co.x.trading", "co.x.controller", "co.x.guard"} <= set(after["jobs"]))

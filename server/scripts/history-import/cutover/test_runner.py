@@ -57,29 +57,66 @@ class RunnerTest(unittest.TestCase):
         commands = []
         self.runner.srv = lambda script, **kwargs: commands.append(script)
         self.runner.undo_swap()
-        self.assertIn('env_file=${COMPOSE_ENV_FILE:-$DIR/.env}', commands[0])
-        self.assertIn('"$DIR/$env_file"', commands[0])
-        self.assertIn('grep -q "^MULTICA_PGDATA_VOLUME=" "$env_file"', commands[0])
+        self.assertIn('grep -q "^MULTICA_PGDATA_VOLUME=" "$COMPOSE_ENV_FILE"', commands[0])
 
-    def test_undo_bots_restores_changed_target_agent_fields(self):
-        old = {"id": BOT, "runtime_id": "old-runtime", "model": "old-model", "thinking_level": "medium",
-               "max_concurrent_tasks": 4, "instructions": "old instructions"}
-        self.runner.save("target-agents-before.json", [old])
-        ports = []
-        self.runner.listing = lambda *_: (ports.append(self.runner.port) or
-                                         [{**old, "runtime_id": "new-runtime", "model": "new-model", "max_concurrent_tasks": 1}])
-        calls = []
-        self.runner.target = lambda *args: calls.append(args)
-        self.runner.undo_bots()
-        self.assertEqual(ports, [self.runner.c["verify_port"]])
-        self.assertIsNone(self.runner.port)
-        self.assertEqual(len(calls), 1)
-        self.assertIn(("--runtime-id", "old-runtime"), list(zip(calls[0], calls[0][1:])))
-        self.assertIn(("--model", "old-model"), list(zip(calls[0], calls[0][1:])))
-        self.assertIn(("--max-concurrent-tasks", "4"), list(zip(calls[0], calls[0][1:])))
+    def test_rollback_discards_bot_changes_without_calling_stopped_backend(self):
+        self.runner.save("target-agents-before.json", [{"id": BOT}])
+        self.runner.listing = lambda *_: self.fail("rollback contacted stopped backend")
+        self.runner.undo_swap = lambda: self.undone.append("swap")
+        self.runner.undo_source_stop = lambda: self.undone.append("source_stop")
+        self.journal(("begin", "source_stop"), ("begin", "swap"), ("begin", "bots"),
+                     ("begin", "open"))
+        self.runner.log("opened")
+        self.runner.log("reclosed")
+        self.assertEqual(self.runner.rollback(), 1)
+        self.assertEqual(self.undone, ["swap", "source_stop"])
+        self.assertTrue(any(row["event"] == "rolled_back" for row in self.runner.rows()))
 
-    def test_undo_bots_precedes_mac_config_restore(self):
-        self.assertLess(Runner.BEFORE.index("mac_config"), Runner.BEFORE.index("bots"))
+    def test_abort_reads_the_selected_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").touch()
+            (root / ".env.sub").write_text("MULTICA_PGDATA_VOLUME=migrated\n")
+            (root / "images.yml").write_text("services: {}\n")
+            (root / "mkdir").symlink_to("/bin/mkdir")
+            (root / "grep").symlink_to("/bin/grep")
+            result = subprocess.run(
+                ["bash", str(HERE / "cutover.sh"), "abort"],
+                env={"DIR": tmp, "WORK": tmp, "PROJECT": "isolated-test",
+                     "COMPOSE_ENV_FILE": ".env.sub", "PATH": tmp},
+                executable="/bin/bash", capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("already swapped; use revert", result.stderr)
+
+    def test_precheck_pins_frontend_to_loopback_for_open_and_revert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docker = root / "docker"
+            docker.write_text(
+                "#!/bin/bash\n"
+                'case "$1 $2 $*" in\n'
+                '  "inspect port-test-postgres-1 "*".Mounts"*) echo port-test_pgdata;;\n'
+                '  "inspect port-test-backend-1 "*".Mounts"*) echo port-test_backend_uploads;;\n'
+                '  "inspect nex4149-postgres "*) exit 1;;\n'
+                '  "volume inspect "*) exit 1;;\n'
+                '  *".Config.Image"*) echo local/synthetic:current;;\n'
+                '  *) echo synthetic-image-id;;\n'
+                'esac\n'
+            )
+            docker.chmod(0o700)
+            result = subprocess.run(
+                ["bash", str(HERE / "cutover.sh"), "precheck"],
+                env={"DIR": tmp, "WORK": tmp, "PROJECT": "port-test",
+                     "PATH": f"{tmp}:/usr/bin:/bin", "MIN_FREE_GB": "0",
+                     "TARGET_FRONTEND_IMAGE": "local/synthetic:next",
+                     "EXPECT_TAG": "current", "SCREEN_FRONTEND_PORT": "23100"},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('ports: !override\n      - "127.0.0.1:23100:3000"',
+                          (root / "images.yml").read_text())
+            self.assertNotIn("ports:", (root / "images-next.yml").read_text())
 
     def test_every_lost_row_must_be_explained(self):
         built = {"attachment_404_exceptions": 1, "identity_exceptions": {}, "planned": {"issue": 2, "attachment": 3},

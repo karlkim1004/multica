@@ -120,7 +120,6 @@ def main() -> None:
                 ).hex(),
                 "home": str(home),
                 "profile": f"cutover-account-{user_id}",
-                "server_url": args.server_url,
                 "workspace_id": workspace_id,
                 "token": token,
                 "writes": True,
@@ -152,6 +151,7 @@ def main() -> None:
                 if inserted:
                     inserted_hashes.append({"user_id": user_id, "token_hash": token_hash})
 
+        account["server_url"] = args.server_url
         result[f"account{index}"] = account
 
     manifest = {

@@ -48,6 +48,11 @@ pin_images(){
     [ "$(docker inspect "$PROJECT-$s-1" --format '{{.Image}}')" = "$(docker image inspect "$name" --format '{{.Id}}')" ] \
       || die "tag $name no longer points at the running $s image"
     printf '  %s:\n    image: %s\n' "$s" "$name" >> "$WORK/images.tmp"
+    if [[ $s == frontend && -n ${SCREEN_FRONTEND_PORT:-} ]]; then
+      [[ $SCREEN_FRONTEND_PORT =~ ^[0-9]+$ ]] || die "invalid frontend port"
+      # The workbench socket owns the tailnet listener. Compose serves loopback.
+      printf '    ports: !override\n      - "127.0.0.1:%s:3000"\n' "$SCREEN_FRONTEND_PORT" >> "$WORK/images.tmp"
+    fi
   done
   mv "$WORK/images.tmp" "$WORK/images.yml"
   [ -n "${TARGET_FRONTEND_IMAGE:-}" ] || die "TARGET_FRONTEND_IMAGE is required"
@@ -195,7 +200,7 @@ revert(){
 }
 
 abort(){ # before `swap`: nothing was changed, just restart the service
-  ! grep -q '^MULTICA_PGDATA_VOLUME=' "$DIR/.env" || die "already swapped; use revert"
+  ! grep -q '^MULTICA_PGDATA_VOLUME=' "$COMPOSE_ENV_FILE" || die "already swapped; use revert"
   dc up -d postgres backend frontend
   echo "abort ok: old service restarted"
 }
