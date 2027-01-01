@@ -28,7 +28,7 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 | 5 | `source_stop` | 원본 백엔드 정지, DB 접속 0 확인. **여기서부터 60분** | 재시작 정책과 상태 확인 |
 | 6 | `freeze`, `backup` | 자체 서버 정지, 양쪽 백업 | `.env`·compose 원문 복원 후 재시작 |
 | 7 | `stage`, `accounts` | 격리 사본, `accounts.sh apply` | 이번 실행이 만든 `_mig`·`_stage_pg` 볼륨만 삭제, `accounts.sh rollback` |
-| 8 | `import` | 예전 이관분 정리(`previous_import.py`), 새 첨부 전송, 이관, 대조, 채팅 비밀값 복호화 | 위와 같음 |
+| 8 | `import` | 예전 이관분 정리(`previous_import.py`), 새 첨부 전송, 이관, 대조, 봇·워크스페이스·계정 설정을 원본의 지금 값으로 맞춤, 채팅 비밀값 복호화 | 위와 같음 |
 | 8 | `credentials`, `promote` | 쓰는 토큰은 1:1로 새로 발급하고 나머지는 폐기, 로그인 서명 키 교체(`credentials.py`), 새 볼륨 | `credentials.py rollback`, 위와 같음 |
 | 9 | `swap` | 임시 포트로 교체, 스스로 생긴 행 0 확인 | `cutover.sh revert`(DB·첨부 전체 대조) |
 | 10 | `bots` | 봇의 런타임·모델·추론 강도·한도를 원본과 같게, 대기 문단 제거 | 볼륨과 함께 돌아감 |
@@ -47,6 +47,14 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 - **`nex4078-pilot`:** 연 뒤에는 재부팅해도 켜지는 유닛(`nex4411/pilot_unit.sh`)으로 띄운다. 그 유닛이 안 뜨면 예전 방식으로 켜고 알림에 `pilot_unit_failed`를 남긴다. 봇은 계속 일한다.
 - **미리 둘 파일:** `production.json`의 `srv_needs`에 적은 서버 파일(화면 세 파일)이 없거나 해시가 다르면 사전 점검이 막는다. 화면 버전을 바꾸면 여기와 `screen.sh`의 해시를 함께 고친다.
 - 서버에 Go가 없어 채팅 비밀값 검사 도구는 `launch`가 맥에서 빌드해 보낸다. 아래 5단계의 `go run`은 서버에서 실행되지 않는다.
+
+### 봇·워크스페이스·계정 설정
+
+- 이관 도구는 글과 첨부만 옮긴다. 자체 서버의 봇은 미리 만든 사본이라 그 뒤 원본에서 바꾼 지침이 없다. 그래서 `import`의 `mirror()`가 격리 사본에서 아래 값을 원본의 지금 값으로 덮어쓰고 봇 수를 대조한다.
+  - 봇: 이름, 지침, 설명, `custom_args`, 검증자 표시, 공개 범위, 사진
+  - 워크스페이스: 설명, 설정, 맥락, 저장소 목록, 사진
+  - 이어진 두 계정: 이름, 언어, 시간대, 소개, 사진, 고정한 항목
+- 봇의 환경 변수, MCP, 런타임 설정은 비밀값이 있어 복사하지 않는다. 원본과 다르면 사전 점검이 막는다. 스킬 내용과 봇-스킬 연결도 다르면 막는다.
 
 ### 예전에 한 번 이관된 자체 서버
 
@@ -111,7 +119,7 @@ python3 $CODE/history-import/cutover/failback.py launch --mode apply --run <이�
 ### 리허설
 
 ```bash
-# 리눅스 Docker: 정상, 단계별 실패와 강제 종료, 시간 초과 등 50가지
+# 리눅스 Docker: 정상, 단계별 실패와 강제 종료, 시간 초과 등 51가지
 python3 runner_rehearsal.py --root <새 폴더> --selfhost ~/multica-selfhost --schema <schema.sql> --secret-tool <verify_chat_secrets>
 # 맥: 서버의 --remote 폴더에 pkg/history-import, pkg/vcs(위 바이너리), schema.sql을 먼저 둔다
 python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 경로>
@@ -137,7 +145,7 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 
 ### 전환 전후에 사람이 정해 둘 것
 
-- 실행기는 스킬을 옮기지 않는다. NEX-4410에서 미리 옮겼다. 원본을 멈추기 전에 서버에서 `python3 /home/admin/nexai/backups/nex4410/nex4410_compare.py`를 다시 돌려 종료 코드 0인지 본다.
+- 실행기는 스킬을 옮기지 않는다. NEX-4410에서 미리 옮겼다. 사전 점검이 내용과 봇 연결을 대조하고, 다르면 시작하지 않는다.
 - `workdir_reaper`, `task_archive_gc`, `codex_home_offload_guard`는 폴더를 지우는 도구이고 옛 작업 폴더를 가리킨다. ID를 자동으로 바꾸지 않고 전환 뒤 꺼 둔다. 새 폴더에 맞게 고치기 전까지 맥 디스크가 저절로 비워지지 않는다.
 - 원본에 대기 중이던 작업은 옮기지 않는다. 건수는 기록의 `queued_tasks_left`에 남는다.
 
@@ -369,6 +377,16 @@ $C open
 - `revert`는 DB만 먼저 띄워 179개 표와 uploads 해시를 교체 전과 대조하고, 같을 때만 백엔드를 켠다.
 - `open` 뒤에 되돌려도 새 볼륨은 남는다. 지우기 전에 `open` 이후 글을 `multica-sub_pgdata_mig`에서 꺼낼 수 있다(수동).
 - 다시 시도하려면 `multica-sub_pgdata_mig`, `multica-sub_uploads_mig`, `multica-sub_stage_pg` 처리를 먼저 정해야 한다. `precheck`는 남아 있으면 멈춘다.
+
+### 연 직후 사람이 브라우저로 볼 것
+
+자동 확인은 HTTP 요청까지다. 결과 알림을 받으면 실제 브라우저에서 아래를 눌러 본다. 하나라도 안 되면 `failback.py check`부터 본다.
+
+1. 공개 주소를 새 창으로 열고 로그인한다. 서명 키가 바뀌어 모두 한 번 다시 로그인해야 한다.
+2. 최근 이슈와 첨부 그림, 봇 사진이 보인다.
+3. 예전 채팅을 열어 이어 쓰고 답을 받는다. 새 채팅도 한 번 한다.
+4. 사용량 게이지에 숫자가 나온다. 로그아웃한 창에서는 나오지 않는다.
+5. AIDO 앱에서 새 채팅 한 번, 예전 채팅 이어 쓰기 한 번.
 
 ## 끝난 뒤
 

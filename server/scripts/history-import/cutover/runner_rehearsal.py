@@ -257,11 +257,17 @@ def rows_sql() -> tuple:
                  f"('{name}','{SRC_WS}','{new(f'i{i}')}','member','{CEO}','f.bin','/uploads/{name}.bin','application/octet-stream',{len(data)});")
         if i < 11:  # the last one is the approved 404
             files[f"{name}.bin"] = data
+    # Settings that changed on the source after the target was set up.
+    s += [f"UPDATE agent SET instructions='ask {bots[1]} in {SRC_WS}', custom_args='[]', is_validator=true, avatar_url='/uploads/workspaces/{SRC_WS}/{new('a1')}.bin' WHERE id='{bots[0]}';",
+          f"UPDATE workspace SET repos='[{{\"url\": \"https://example.com/a\"}}, {{\"url\": \"https://example.com/b\"}}]' WHERE id='{SRC_WS}';",
+          f"UPDATE \"user\" SET language='ko' WHERE id='{CEO}';",
+          f"INSERT INTO pinned_item(id,workspace_id,user_id,item_type,item_id,position) VALUES ('{new('pin')}','{SRC_WS}','{CEO}','issue','{new('i0')}',1);"]
     t = [f"INSERT INTO workspace(id,name,slug,issue_counter) VALUES ('{TGT_WS}','target','target',22);",
          f"INSERT INTO \"user\"(id,name,email) VALUES ('{TCEO}','ceo','ceo@example.com');",
          f"INSERT INTO member(workspace_id,user_id,role) VALUES ('{TGT_WS}','{TCEO}','owner');"]
     t += [f"INSERT INTO agent(id,workspace_id,name,runtime_mode) VALUES ('{a}','{TGT_WS}','bot{i}','local');" for i, a in enumerate(AGENTS.values())]
     t += [f"INSERT INTO issue(id,workspace_id,creator_type,creator_id,title,number) VALUES ('{new(f'x{i}')}','{TGT_WS}','member','{TCEO}','existing {i}',{i + 21});" for i in range(2)]
+    t.append(f"UPDATE agent SET custom_args='[\"-c\", \"old\"]', instructions='stale' WHERE workspace_id='{TGT_WS}';")
     # Half of the source was imported once before, and people kept writing on the target since.
     mapped = list(AGENTS.values())
     t += [f"INSERT INTO issue(id,workspace_id,creator_type,creator_id,title,number,status) VALUES ('{new(f'i{i}')}','{TGT_WS}','member','{TCEO}','stale {i}',{i + 1},'todo');" for i in range(20)]
@@ -519,6 +525,10 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
         sql = "select count(*) from issue i join \"user\" u on u.id = i.creator_id where u.email in ('ceo@example.com','karen@example.com')"
         here = sh(f"docker exec {project}-backend-1 sh -c 'echo $MULTICA_BOUNDED_CLAUDE_CHAT_AGENT_ID $MULTICA_CHAT_WATCHDOG_SESSIONS; cat $PII_REDACT_MAPPING'")
         expect("chat settings and redaction mapping carried over", here.splitlines()[0] == f"{list(AGENTS.values())[0]} {new('h0')}" and "고객A" in here)
+        row = f"""select a.instructions = 'ask {list(AGENTS.values())[1]} in {TGT_WS}' and a.is_validator and a.avatar_url = (select url from attachment where id = '{new('a1')}'),
+            (select count(*) from agent where custom_args::text like '%old%'), (select jsonb_array_length(repos) from workspace where id = '{TGT_WS}'),
+            (select count(*) from "user" where language = 'ko'), (select count(*) from pinned_item where workspace_id = '{TGT_WS}') from agent a where a.id = '{list(AGENTS.values())[0]}'"""
+        expect("bots, workspace and people look as on the source", sh(f"docker exec -i {project}-postgres-1 psql -XqAt -U multica -d multica", input=row) == "t|0|2|1|1")
         expect("both people linked", sh(f"docker exec -i {project}-postgres-1 psql -XqAt -U multica -d multica", input=sql) == "42")
         expect("nobody else let in", after["allowed"] == "ceo@example.com,karen@example.com" and counts["member"] == "2")
         now = json.loads((box / f"srv/.multica/profiles/{PROD['srv_profile']}/config.json").read_text())["token"]
@@ -602,6 +612,17 @@ def scenario(root: Path, prefix: str, name: str, number: int, selfhost: Path, se
     elif name == "missing-input":  # a file that only a later step reads
         expect("refused", call("apply", srv_needs={str(box / "srv/absent"): "0" * 64}) == 3)
         expect("nothing changed", world(box, cfg) == before)
+    elif name == "stale-settings":  # what is copied ahead of time and not by the runner
+        def target(sql):
+            return sh(f"docker exec -i {project}-postgres-1 psql -XqAt -v ON_ERROR_STOP=1 -U multica -d multica", input=sql)
+        bot = list(AGENTS.values())[0]
+        target(f"UPDATE agent SET custom_env='{{\"A\": \"changed\"}}' WHERE id='{bot}'")
+        expect("refused for a changed environment", call("apply") == 3)
+        target(f"UPDATE agent SET custom_env='{{}}' WHERE id='{bot}'")
+        expect("nothing changed", world(box, cfg) == before)
+        target(f"INSERT INTO skill(workspace_id,name,description,content) VALUES ('{TGT_WS}','s','d','c');"
+               f"INSERT INTO agent_skill(agent_id,skill_id) SELECT '{bot}', id FROM skill WHERE name='s'")
+        expect("refused for a different skill link", call("apply") == 3)
     elif name == "stale-credentials":
         # The gate must still catch a run whose credential step did not retire anything.
         tool = box / "code/cutover/credentials.py"
@@ -708,7 +729,7 @@ def main() -> int:
     root = args.root.resolve()
     root.mkdir(mode=0o700)
     names = ["success", "stale-credentials", "missing-file", "never-idle", "time-limit", "open-broken", "written-open-broken", "kill-open", "public-broken", "bots-silent",
-             "missing-input", "failback", "pilot-unit-broken", "watch-broken",
+             "missing-input", "stale-settings", "failback", "pilot-unit-broken", "watch-broken",
              *[f"{how}-{s}" for s in runner.Runner.BEFORE for how in ("fail", "kill")]]
     names = [n for n in names if not args.only or n in args.only]
     clean(args.prefix)

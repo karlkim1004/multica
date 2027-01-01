@@ -335,6 +335,25 @@ class Runner:
                 if a["id"] not in maps["agents"] and a["id"] not in maps["archive_agents"]]
         runtimes = {r["id"]: r["status"] for r in self.listing(self.target, "runtime")}
         missing_runtimes = [r for r in set(self.c["runtimes"].values()) if r not in runtimes]
+        sql = ("select id, md5(concat_ws('|', custom_env, mcp_config, runtime_config)) from agent where workspace_id = '{}' order by id;")
+        private = [dict(x.split("|") for x in out.splitlines()) for out in
+                   (self.srcq(sql.format(self.src["workspace"])), self.srv(f'live <<"E"\n{sql.format(self.c["target_workspace"])}\nE\n'))]
+        differ = [a["name"] for a in self.listing(self.source, "agent")
+                  if a["id"] in maps["agents"] and private[0].get(a["id"]) != private[1].get(maps["agents"][a["id"]])]
+        if differ:
+            raise StepError(f"environment or tool settings changed on the source since they were copied: {differ}")
+        # Skills are copied ahead of time, not by this runner.
+        skills = """select json_build_object(
+          'text', (select json_object_agg(name, md5(concat_ws('|', description, replace(content, '{0}', ''),
+                    (select string_agg(path || md5(replace(content, '{0}', '')), ',' order by path) from skill_file where skill_id = k.id)))) from skill k where workspace_id = '{0}'),
+          'bound', (select json_agg(json_build_array(b.agent_id, k.name)) from agent_skill b join skill k on k.id = b.skill_id where k.workspace_id = '{0}'));"""
+        old, new = (json.loads(x) for x in (self.srcq(skills.format(self.src["workspace"])),
+                                           self.srv(f'live <<"E"\n{skills.format(self.c["target_workspace"])}\nE\n')))
+        stale = [name for name, text in (old["text"] or {}).items() if (new["text"] or {}).get(name) != text]
+        bound = {(maps["agents"][a], k) for a, k in old["bound"] or [] if a in maps["agents"]} ^ \
+                {(a, k) for a, k in new["bound"] or [] if a in maps["agents"].values()}
+        if stale or bound:
+            raise StepError(f"skills differ from the source: {stale}, {len(bound)} bot links; copy them first")
         if lost or late or missing_runtimes:
             raise StepError(f"mapped agents missing: {lost}; unmapped source agents: {late}; target runtimes missing: {missing_runtimes}")
         online = sum(runtimes[r] == "online" for r in set(self.c["runtimes"].values()))
@@ -806,6 +825,7 @@ class Runner:
                  timeout=1800)
         self.log("verified", **json.loads(self.srv('cd "$T"; python3 history_batches.py verify --out "$SRC/out"\n', timeout=600)))
         self.log("previous_import_checked", **json.loads(self.srv(f'cd "$T"; python3 cutover/previous_import.py check {state}\n', timeout=600)))
+        self.mirror()
         secrets = self.srv(  # ciphertext in, a count out; the key stays in this subshell
             "echo \"SELECT encode(ciphertext, 'hex') FROM chat_secret ORDER BY secret_ref\" | psq > \"$SRC/secrets.hex\"\n"
             'rows=$(grep -c . "$SRC/secrets.hex" || true)\n'
@@ -814,6 +834,50 @@ class Runner:
             '[ "$got" = "decrypted=$rows" ]; echo "$got"\n')
         if int(secrets.split("=")[1]) < built["planned"].get("chat_secret", 0):
             raise StepError(f"{secrets}, planned {built['planned']['chat_secret']}")
+
+    PICTURE = r"""(select a.url from attachment a where a.id::text = substring({0} from '([0-9a-f-]{{36}})[.][A-Za-z0-9]+$'))"""
+
+    def mirror(self) -> None:
+        """What bots, the workspace and both people look like now. The import moves only what was written, and
+        the target's own copy is as old as its setup. Secrets are compared in the preflight, not copied."""
+        ws, target = self.workspace
+        source = self.srcq(f"""select json_build_object(
+          'agent', (select json_agg(json_build_object('id',id,'name',name,'instructions',instructions,'description',description,'custom_args',custom_args,
+                    'is_validator',is_validator,'visibility',visibility,'avatar_url',avatar_url)) from agent where workspace_id='{ws}'),
+          'workspace', (select json_agg(json_build_object('id',id,'description',description,'settings',settings,'context',context,'repos',repos,'avatar_url',avatar_url))
+                        from workspace where id='{ws}'),
+          'person', (select json_agg(json_build_object('id',u.id,'name',u.name,'language',u.language,'timezone',u.timezone,
+                     'profile_description',u.profile_description,'avatar_url',u.avatar_url)) from "user" u join member m on m.user_id=u.id where m.workspace_id='{ws}'),
+          'pin', (select json_agg(to_jsonb(p)) from pinned_item p where workspace_id='{ws}'));""")
+        users = json.loads(self.srv('python3 -c \'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["users"]))\' "$SRC/mapping.json"\n'))
+        text = json.dumps(json.loads(rewrite(source, {**self.ids(), **users}, self.workspace)), ensure_ascii=False)
+        if "$mirror$" in text or "CUTOVER_EOF" in text:
+            raise StepError("unexpected text in the bot settings")
+        new = list(self.saved("maps.json")["agents"].values())
+        picture = lambda old: f"coalesce({self.PICTURE.format('x.avatar_url')}, case when x.avatar_url ~ '^https?://' then x.avatar_url end, {old})"
+        sql = f"""BEGIN;
+CREATE TEMP TABLE mirror ON COMMIT DROP AS SELECT $mirror${text}$mirror$::jsonb AS j;
+CREATE TEMP TABLE bot ON COMMIT DROP AS SELECT x.* FROM mirror, jsonb_to_recordset(j->'agent') AS x(id uuid, name text, instructions text, description text,
+  custom_args jsonb, is_validator boolean, visibility text, avatar_url text) WHERE x.id = ANY('{{{",".join(new)}}}'::uuid[]);
+UPDATE agent a SET name = x.name, instructions = x.instructions, description = x.description, custom_args = x.custom_args, is_validator = x.is_validator,
+  visibility = x.visibility, avatar_url = {picture('a.avatar_url')} FROM bot x WHERE a.id = x.id;
+UPDATE workspace a SET description = x.description, settings = x.settings, context = x.context, repos = x.repos, avatar_url = {picture('a.avatar_url')}
+  FROM mirror, jsonb_to_recordset(j->'workspace') AS x(id uuid, description text, settings jsonb, context text, repos jsonb, avatar_url text) WHERE a.id = '{target}';
+CREATE TEMP TABLE person ON COMMIT DROP AS SELECT x.* FROM mirror, jsonb_to_recordset(j->'person') AS x(id uuid, name text, language text, timezone text,
+  profile_description text, avatar_url text) JOIN member m ON m.user_id = x.id AND m.workspace_id = '{target}';
+UPDATE "user" a SET name = x.name, language = x.language, timezone = x.timezone, profile_description = x.profile_description, avatar_url = {picture('a.avatar_url')}
+  FROM person x WHERE a.id = x.id;
+INSERT INTO pinned_item (id, workspace_id, user_id, item_type, item_id, position, created_at)
+  SELECT x.id, '{target}', x.user_id, x.item_type, x.item_id, x.position, x.created_at FROM mirror, jsonb_to_recordset(nullif(j->'pin', 'null')) AS
+  x(id uuid, user_id uuid, item_type text, item_id uuid, position double precision, created_at timestamptz) JOIN person p ON p.id = x.user_id ON CONFLICT DO NOTHING;
+SELECT json_build_object('bots', (SELECT count(*) FROM agent a JOIN bot x USING (id) WHERE (a.instructions, a.custom_args, a.is_validator) IS NOT DISTINCT FROM (x.instructions, x.custom_args, x.is_validator)),
+  'people', (SELECT count(*) FROM person), 'repos', (SELECT jsonb_array_length(repos) FROM workspace WHERE id = '{target}'),
+  'pictures_not_found', (SELECT count(*) FROM (SELECT avatar_url FROM bot UNION ALL SELECT avatar_url FROM person) x WHERE avatar_url LIKE '%/uploads/%' AND {self.PICTURE.format('avatar_url')} IS NULL));
+COMMIT;"""
+        done = json.loads(self.srv(f"psq <<'CUTOVER_EOF'\n{sql}\nCUTOVER_EOF\n"))
+        self.log("mirrored", **done)
+        if done["bots"] != len(new) or done["people"] < self.c["min_users"]:
+            raise StepError(f"settings not mirrored: {done}, expected {len(new)} bots")
 
     def judge_build(self, built: dict, ledger: int) -> None:
         wrong = []
