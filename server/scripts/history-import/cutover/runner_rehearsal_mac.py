@@ -136,6 +136,10 @@ class Rehearsal:
                                "uploads": f"{PRE}-up", "health": f"http://127.0.0.1:{PORT}/health"},
                     "mac_daemon": f"{LABEL}.target-daemon", "mac_profile": "target", "mac_profiles": profiles, "jobs": self.jobs, "poll_seconds": 0.5,
                     "not_migrated": PROD["not_migrated"], "notify_file": str(box / "notices"), "watch": f"{LABEL}.watch"}
+        frontend = self.ssh(f"docker inspect {PROD['project']}-frontend-1 -f '{{{{.Config.Image}}}}'")
+        frontend_tag = frontend.rsplit(":", 1)[-1]
+        self.cfg.update(expect_frontend_tag=frontend_tag, expect_current_frontend_tag=frontend_tag,
+                        cutover_frontend_image=frontend)
         (box / "config.json").write_text(json.dumps(self.cfg))
 
     def world(self) -> dict:

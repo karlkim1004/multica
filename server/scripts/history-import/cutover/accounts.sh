@@ -11,7 +11,10 @@ umask 077
 
 ADMIN_ROOT=$(cd "$(dirname "$DIR")" && pwd)
 ACCOUNT_INPUT=${ACCOUNT_INPUT:-$ADMIN_ROOT/multica-migration/stage11/accounts.tsv}
-ENV_FILE=${ENV_FILE:-$DIR/.env}
+if [[ -z ${ENV_FILE:-} ]]; then
+  ENV_FILE=${COMPOSE_ENV_FILE:-$DIR/.env}
+fi
+[[ $ENV_FILE == /* ]] || ENV_FILE="$DIR/$ENV_FILE"
 SCREEN_ACCOUNTS_CURRENT=${SCREEN_ACCOUNTS_CURRENT:-$ADMIN_ROOT/.config/nexai-workbench-preview/accounts.json}
 SCREEN_ACCOUNTS_INPUT=${SCREEN_ACCOUNTS_INPUT:-$ADMIN_ROOT/multica-migration/stage11/screen-accounts.json}
 ACCOUNT_HOME_ROOT=${ACCOUNT_HOME_ROOT:-$ADMIN_ROOT/.local/share/nexai-workbench-preview/accounts}

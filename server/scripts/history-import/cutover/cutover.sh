@@ -7,13 +7,17 @@ umask 077
 : "${PROJECT:?set PROJECT}" "${DIR:?set DIR}" "${WORK:?set WORK}"
 VERIFY_PORT=${VERIFY_PORT:-18099}
 MIN_FREE_GB=${MIN_FREE_GB:-25}
-EXPECT_TAG=${EXPECT_TAG:-3792c765}
+EXPECT_TAG=${EXPECT_TAG:-nex4591-2b77c933}
 PG_IMAGE=pgvector/pgvector:pg17
 OLD_PG=${PROJECT}_pgdata OLD_UP=${PROJECT}_backend_uploads
 NEW_PG=${PROJECT}_pgdata_mig NEW_UP=${PROJECT}_uploads_mig
 PGC=${PROJECT}-postgres-1 BEC=${PROJECT}-backend-1
 STAGE=nex4149-postgres STAGE_VOL=${PROJECT}_stage_pg TMPC=${PROJECT}-promote
-COMPOSE_FILE_PATH=$DIR/docker-compose.selfhost.yml
+COMPOSE_BASE=$DIR/docker-compose.selfhost.yml
+COMPOSE_ENV_FILE=${COMPOSE_ENV_FILE:-$DIR/.env}
+[[ $COMPOSE_ENV_FILE = /* ]] || COMPOSE_ENV_FILE="$DIR/$COMPOSE_ENV_FILE"
+COMPOSE_FILES=${COMPOSE_FILES:-docker-compose.selfhost.yml}
+mapfile -t COMPOSE_PATHS <<< "$COMPOSE_FILES"
 mkdir -p "$WORK"
 
 die(){ echo "STOP: $*" >&2; exit 1; }
@@ -21,7 +25,21 @@ die(){ echo "STOP: $*" >&2; exit 1; }
 # precheck records the running ones in images.yml and every compose call uses it.
 dc(){
   [ -s "$WORK/images.yml" ] || die "no $WORK/images.yml: run precheck first"
-  docker compose --project-directory "$DIR" -p "$PROJECT" -f "$COMPOSE_FILE_PATH" -f "$WORK/images.yml" "$@"
+  local args=() path
+  for path in "${COMPOSE_PATHS[@]}"; do
+    [ -n "$path" ] || continue
+    [[ $path = /* ]] || path="$DIR/$path"
+    args+=(-f "$path")
+  done
+  args+=(-f "$WORK/images.yml")
+  if [ "${CUTOVER_VERIFY:-0}" = 1 ]; then
+    args+=(-f "$WORK/verify-port.yml")
+  fi
+  if [ "${CUTOVER_NEW_FRONTEND:-0}" = 1 ]; then
+    [ -s "$WORK/images-next.yml" ] || die "no $WORK/images-next.yml: run precheck first"
+    args+=(-f "$WORK/images-next.yml")
+  fi
+  docker compose --project-directory "$DIR" --env-file "$COMPOSE_ENV_FILE" -p "$PROJECT" "${args[@]}" "$@"
 }
 pin_images(){
   echo "services:" > "$WORK/images.tmp"
@@ -32,6 +50,10 @@ pin_images(){
     printf '  %s:\n    image: %s\n' "$s" "$name" >> "$WORK/images.tmp"
   done
   mv "$WORK/images.tmp" "$WORK/images.yml"
+  [ -n "${TARGET_FRONTEND_IMAGE:-}" ] || die "TARGET_FRONTEND_IMAGE is required"
+  docker image inspect "$TARGET_FRONTEND_IMAGE" >/dev/null || die "target frontend image is missing"
+  printf 'services:\n  frontend:\n    image: %s\n' "$TARGET_FRONTEND_IMAGE" > "$WORK/images-next.tmp"
+  mv "$WORK/images-next.tmp" "$WORK/images-next.yml"
 }
 envof(){ docker inspect "$PGC" --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n "s/^$1=//p"; }
 q(){ docker exec -i -e PGOPTIONS='-c timezone=UTC' "$1" psql -XqAt -v ON_ERROR_STOP=1 -U "$2" -d "$3"; }
@@ -117,8 +139,8 @@ promote(){
 
 swap(){
   docker volume inspect "$NEW_PG" "$NEW_UP" >/dev/null || die "new volumes missing"
-  [ -e "$WORK/compose.orig.yml" ] || cp "$COMPOSE_FILE_PATH" "$WORK/compose.orig.yml"; [ -e "$WORK/env.orig" ] || cp "$DIR/.env" "$WORK/env.orig"
-  python3 - "$COMPOSE_FILE_PATH" <<'PY'
+  [ -e "$WORK/compose.orig.yml" ] || cp "$COMPOSE_BASE" "$WORK/compose.orig.yml"; [ -e "$WORK/env.orig" ] || cp "$COMPOSE_ENV_FILE" "$WORK/env.orig"
+  python3 - "$COMPOSE_BASE" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path).read()
@@ -132,18 +154,24 @@ if param not in text:
     open(path, "w").write(text.replace(plain, param))
 PY
   dc stop frontend backend postgres
-  sed -i '/^MULTICA_\(PGDATA\|UPLOADS\)_VOLUME=/d' "$DIR/.env"
-  [ -z "$(tail -c1 "$DIR/.env")" ] || echo >> "$DIR/.env"
-  printf 'MULTICA_PGDATA_VOLUME=%s\nMULTICA_UPLOADS_VOLUME=%s\n' "$NEW_PG" "$NEW_UP" >> "$DIR/.env"
+  sed -i '/^MULTICA_\(PGDATA\|UPLOADS\)_VOLUME=/d' "$COMPOSE_ENV_FILE"
+  [ -z "$(tail -c1 "$COMPOSE_ENV_FILE")" ] || echo >> "$COMPOSE_ENV_FILE"
+  printf 'MULTICA_PGDATA_VOLUME=%s\nMULTICA_UPLOADS_VOLUME=%s\n' "$NEW_PG" "$NEW_UP" >> "$COMPOSE_ENV_FILE"
   # A temporary port keeps daemons and the public proxy away until `open`.
-  BACKEND_PORT=$VERIFY_PORT dc up -d postgres backend
+  cat > "$WORK/verify-port.yml" <<EOF
+services:
+  backend:
+    ports: !override
+      - "127.0.0.1:${VERIFY_PORT}:8080"
+EOF
+  CUTOVER_VERIFY=1 dc up -d postgres backend
   wait_health "$VERIFY_PORT"
   mounted "$PGC" "$NEW_PG"; mounted "$BEC" "$NEW_UP"
   echo "swap ok: new volumes mounted, backend only on 127.0.0.1:$VERIFY_PORT"
 }
 
 open_(){
-  dc up -d postgres backend frontend
+  CUTOVER_NEW_FRONTEND=1 dc up -d postgres backend frontend
   mounted "$PGC" "$NEW_PG"; mounted "$BEC" "$NEW_UP"
   port=$(dc port backend 8080); wait_health "${port##*:}"
   echo "open ok: writes accepted on the normal port. Reverting from here loses later writes."
@@ -151,7 +179,7 @@ open_(){
 
 revert(){
   dc stop frontend backend postgres
-  sed -i '/^MULTICA_\(PGDATA\|UPLOADS\)_VOLUME=/d' "$DIR/.env"
+  sed -i '/^MULTICA_\(PGDATA\|UPLOADS\)_VOLUME=/d' "$COMPOSE_ENV_FILE"
   dc up -d postgres
   u=$(envof POSTGRES_USER) d=$(envof POSTGRES_DB)
   wait_pg "$PGC" "$u" "$d"; mounted "$PGC" "$OLD_PG"

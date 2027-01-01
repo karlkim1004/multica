@@ -638,6 +638,9 @@ class Runner:
                             "and pid<>pg_backend_pid() and backend_type='client backend';")
         if clients != "0":
             raise StepError(f"{clients} clients still use the source database")
+        # The old service is now quiescent. Screen credentials are provisioned
+        # later on the isolated target and must not be counted as old tokens.
+        self.save("source-stop-at.json", now(), replace=True)
         self.log("source_stopped", queued_tasks_left=int(left))
 
     def undo_source_stop(self):
@@ -782,12 +785,15 @@ class Runner:
 
     def undo_swap(self):
         """`revert` compares the old database and uploads with the copy taken before; only after a swap."""
-        self.srv('if grep -q "^MULTICA_PGDATA_VOLUME=" "$DIR/.env"; then "$T/cutover/cutover.sh" revert </dev/null; fi\n', timeout=900)
+        self.srv('env_file=${COMPOSE_ENV_FILE:-$DIR/.env}; [[ $env_file = /* ]] || env_file="$DIR/$env_file"\n'
+                 'if grep -q "^MULTICA_PGDATA_VOLUME=" "$env_file"; then "$T/cutover/cutover.sh" revert </dev/null; fi\n', timeout=900)
 
     def do_bots(self):
         """Mirror the source: same runtime, model, effort and limit. Daemons are off, so nothing runs yet."""
         self.port = self.c["verify_port"]
-        maps, have = self.saved("maps.json")["agents"], {a["id"]: a for a in self.listing(self.target, "agent")}
+        target_agents = self.listing(self.target, "agent")
+        self.save("target-agents-before.json", target_agents)
+        maps, have = self.saved("maps.json")["agents"], {a["id"]: a for a in target_agents}
         limits = {a["id"]: a["max_concurrent_tasks"] for a in self.saved("target-agents.json")}
         for old in self.saved("source-agents.json"):
             new = have.get(maps.get(old["id"]))
@@ -811,6 +817,27 @@ class Runner:
                 wrong.append(new["name"])
         if wrong:
             raise StepError(f"agents not moved: {wrong}")
+
+    def undo_bots(self):
+        before = {a["id"]: a for a in self.saved("target-agents-before.json", [])}
+        if not before:
+            return
+        self.port = self.c["verify_port"]
+        try:
+            current = {a["id"]: a for a in self.listing(self.target, "agent")}
+            for agent, old in before.items():
+                now = current.get(agent)
+                if not now:
+                    continue
+                fields = ("runtime_id", "model", "thinking_level", "max_concurrent_tasks", "instructions")
+                if all(now.get(key) == old.get(key) for key in fields):
+                    continue
+                self.target("agent", "update", agent, "--runtime-id", old.get("runtime_id") or "",
+                            "--model", old.get("model") or "", "--thinking-level", old.get("thinking_level") or "",
+                            "--max-concurrent-tasks", str(old.get("max_concurrent_tasks", 1)),
+                            "--instructions", old.get("instructions") or "", "--output", "json")
+        finally:
+            self.port = None
 
     def do_mac_config(self):
         """Everything on this Mac that names the old server: CLI profiles, IDs in scripts, daemon slots."""
@@ -866,7 +893,7 @@ class Runner:
             problems.append("a schedule on the new server is already on")
         if problems:
             raise StepError("; ".join(problems))
-        self.run_cutover_check(self.c["verify_port"], now())
+        self.run_cutover_check(self.c["verify_port"], self.saved("source-stop-at.json"))
         self.save("signature.json", self.srv(f'echo {shlex.quote(self.SIGNATURE)} | live\n'), replace=True)
 
     # -- open and after ---------------------------------------------------------------------------
@@ -905,7 +932,7 @@ class Runner:
 
     def do_verify(self):
         """One harmless task per machine, on the new server."""
-        self.run_cutover_check(self.c["backend_port"], self.saved("open-at.json"))
+        self.run_cutover_check(self.c["backend_port"], self.saved("source-stop-at.json"))
         issues = self.saved("probes.json") or {}
         for agent in self.c["probe_agents"]:
             if agent not in issues:
@@ -1006,7 +1033,7 @@ class Runner:
             raise StepError("not active")
 
     BEFORE = ("ship", "jobs_off", "pause", "drain", "daemons_off", "source_stop", "freeze", "backup", "stage", "accounts",
-              "import", "promote", "swap", "bots", "mac_config", "screen", "gate")
+              "import", "promote", "swap", "mac_config", "bots", "screen", "gate")
     AFTER = ("open", "daemons_on", "public", "verify", "jobs_on", "autopilots", "watch")
     # A step after `open` is skipped only if one it cannot work without has failed.
     NEEDS = {"verify": ("daemons_on",), "autopilots": ("daemons_on", "verify")}

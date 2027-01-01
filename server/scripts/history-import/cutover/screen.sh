@@ -16,6 +16,8 @@ SCREEN_CONFIG=${SCREEN_CONFIG:-$SYSTEMD_DROPIN_DIR/zz-nex1957-443.conf}
 SCREEN_SOURCE=${SCREEN_SOURCE:-$SYSTEMD_DROPIN_DIR/nex3784-google.conf}
 SCREEN_APP_SOURCE=${SCREEN_APP_SOURCE:-$STAGE_ROOT/nexai-workbench-server.py}
 SCREEN_APP_TARGET=${SCREEN_APP_TARGET:-$ADMIN_ROOT/nexai-workbench-preview/app/server.py}
+SCREEN_BACKEND_PORT=${SCREEN_BACKEND_PORT:-8080}
+SCREEN_FRONTEND_PORT=${SCREEN_FRONTEND_PORT:-3000}
 SERVE_BEFORE=${SERVE_BEFORE:-$BACKUP/serve.before.json}
 SERVE_CMD=${SERVE_CMD:-tailscale}
 SUDO_CMD=${SUDO_CMD:-sudo}
@@ -119,7 +121,7 @@ serve_status() { sudo_run "$SERVE_CMD" serve status --json; }
 
 validate_serve_state() {
   python3 - "$1" <<'PY'
-import json, sys
+import json, os, sys
 data = json.load(open(sys.argv[1]))
 web = data.get("Web", {})
 def entries(port):
@@ -130,18 +132,21 @@ def entries(port):
                 out.append((path, handler.get("Proxy")))
     return out
 routes_443 = entries(443)
-expected_new = {
-    ("/api/dashboard", "http://127.0.0.1:3000/api/dashboard"),
-    ("/api", "http://127.0.0.1:8080/api"), ("/ws", "http://127.0.0.1:8080/ws"),
-    ("/uploads", "http://127.0.0.1:8080/uploads"), ("/auth/google", "http://127.0.0.1:8080/auth/google"),
-    ("/login", "http://127.0.0.1:3000/login"), ("/auth/callback", "http://127.0.0.1:3000/auth/callback"),
-    ("/_next", "http://127.0.0.1:3000/_next"), ("/auth/google/start", "http://127.0.0.1:8765/auth/google/start"),
-    ("/auth/google/callback", "http://127.0.0.1:8765/auth/google/callback"), ("/", "http://127.0.0.1:8765"),
-}
+def full_routes(backend, frontend):
+    return {
+        ("/api/dashboard", f"http://127.0.0.1:{frontend}/api/dashboard"),
+        ("/api", f"http://127.0.0.1:{backend}/api"), ("/ws", f"http://127.0.0.1:{backend}/ws"),
+        ("/uploads", f"http://127.0.0.1:{backend}/uploads"), ("/auth/google", f"http://127.0.0.1:{backend}/auth/google"),
+        ("/login", f"http://127.0.0.1:{frontend}/login"), ("/auth/callback", f"http://127.0.0.1:{frontend}/auth/callback"),
+        ("/_next", f"http://127.0.0.1:{frontend}/_next"), ("/auth/google/start", "http://127.0.0.1:8765/auth/google/start"),
+        ("/auth/google/callback", "http://127.0.0.1:8765/auth/google/callback"), ("/", "http://127.0.0.1:8765"),
+    }
 old_ok = routes_443 == [("/", "http://127.0.0.1:3000")]
-new_ok = set(routes_443) == expected_new and len(routes_443) == len(expected_new)
+current_ok = set(routes_443) == full_routes("8080", "3000") and len(routes_443) == 11
+target_ok = set(routes_443) == full_routes(os.environ.get("SCREEN_BACKEND_PORT", "8080"),
+                                            os.environ.get("SCREEN_FRONTEND_PORT", "3000")) and len(routes_443) == 11
 port8443 = entries(8443)
-if not (old_ok or new_ok) or ("/", "http://127.0.0.1:8765") not in port8443:
+if not (old_ok or current_ok or target_ok) or ("/", "http://127.0.0.1:8765") not in port8443:
     raise SystemExit("STOP: unsupported current 443/8443 route; rollback baseline must be the single legacy 443 root")
 PY
 }
@@ -256,11 +261,11 @@ while True:
         time.sleep(min(0.5, max(0, deadline - time.monotonic())))
 PY
   for path in /api/dashboard /api /ws /uploads /auth/google; do
-    target=http://127.0.0.1:8080$path
-    [[ $path == /api/dashboard ]] && target=http://127.0.0.1:3000$path
+    target=http://127.0.0.1:$SCREEN_BACKEND_PORT$path
+    [[ $path == /api/dashboard ]] && target=http://127.0.0.1:$SCREEN_FRONTEND_PORT$path
     sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "$target" >/dev/null
   done
-  for path in /login /auth/callback /_next; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:3000$path" >/dev/null; done
+  for path in /login /auth/callback /_next; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:$SCREEN_FRONTEND_PORT$path" >/dev/null; done
   for path in /auth/google/start /auth/google/callback; do sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path="$path" "http://127.0.0.1:8765$path" >/dev/null; done
   sudo_run "$SERVE_CMD" serve --bg --https=443 --set-path=/ http://127.0.0.1:8765 >/dev/null
   check

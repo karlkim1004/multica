@@ -52,6 +52,35 @@ class RunnerTest(unittest.TestCase):
         self.runner.log("opened")
         self.assertEqual(self.runner.rollback(), 4)
 
+    def test_undo_swap_checks_selected_compose_env_file(self):
+        self.runner.c["compose_env_file"] = ".env.sub"
+        commands = []
+        self.runner.srv = lambda script, **kwargs: commands.append(script)
+        self.runner.undo_swap()
+        self.assertIn('env_file=${COMPOSE_ENV_FILE:-$DIR/.env}', commands[0])
+        self.assertIn('"$DIR/$env_file"', commands[0])
+        self.assertIn('grep -q "^MULTICA_PGDATA_VOLUME=" "$env_file"', commands[0])
+
+    def test_undo_bots_restores_changed_target_agent_fields(self):
+        old = {"id": BOT, "runtime_id": "old-runtime", "model": "old-model", "thinking_level": "medium",
+               "max_concurrent_tasks": 4, "instructions": "old instructions"}
+        self.runner.save("target-agents-before.json", [old])
+        ports = []
+        self.runner.listing = lambda *_: (ports.append(self.runner.port) or
+                                         [{**old, "runtime_id": "new-runtime", "model": "new-model", "max_concurrent_tasks": 1}])
+        calls = []
+        self.runner.target = lambda *args: calls.append(args)
+        self.runner.undo_bots()
+        self.assertEqual(ports, [self.runner.c["verify_port"]])
+        self.assertIsNone(self.runner.port)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(("--runtime-id", "old-runtime"), list(zip(calls[0], calls[0][1:])))
+        self.assertIn(("--model", "old-model"), list(zip(calls[0], calls[0][1:])))
+        self.assertIn(("--max-concurrent-tasks", "4"), list(zip(calls[0], calls[0][1:])))
+
+    def test_undo_bots_precedes_mac_config_restore(self):
+        self.assertLess(Runner.BEFORE.index("mac_config"), Runner.BEFORE.index("bots"))
+
     def test_every_lost_row_must_be_explained(self):
         built = {"attachment_404_exceptions": 1, "identity_exceptions": {}, "planned": {"issue": 2, "attachment": 3},
                  "source": {"issue": 2, "attachment": 4}, "not_migrated_columns": {}, "attachment_other_workspaces": 0}
@@ -72,6 +101,16 @@ class RunnerTest(unittest.TestCase):
     def test_production_config(self):
         self.assertFalse(set(PRIVATE) & set(CONFIG))  # this repository is public
         self.assertEqual((CONFIG["fail_at"], CONFIG["notify_file"], CONFIG["limit_seconds"]), ("", "", 3600))
+        self.assertEqual((CONFIG["project"], CONFIG["compose_env_file"], CONFIG["backend_port"], CONFIG["frontend_port"]),
+                         ("multica-sub", ".env.sub", 8100, 3100))
+        self.assertEqual(CONFIG["expect_tag"], "nex4591-2b77c933")
+        self.assertEqual(CONFIG["expect_frontend_tag"], "nex4732-b49b3cec")
+        self.assertEqual(CONFIG["expect_current_frontend_tag"], "nex4474-71be752d")
+        self.assertEqual(CONFIG["cutover_frontend_image"], "local/nexai-web:nex4732-b49b3cec")
+        self.assertIn("docker-compose.sub-web-nex4732-b49b3cec.yml", CONFIG["compose_files"])
+        self.assertEqual(CONFIG["compose_files"][-2], "docker-compose.sub-backend-nex4591-2b77c933.yml")
+        self.assertEqual(CONFIG["compose_files"][-1], "docker-compose.sub-web-nex4732-b49b3cec.yml")
+        self.assertIn("multica-sub-daemon.service", CONFIG["srv_units"])
         for name in Runner.BEFORE + Runner.AFTER:
             self.assertTrue(callable(getattr(Runner, "do_" + name)))
 

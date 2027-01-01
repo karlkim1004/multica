@@ -19,6 +19,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -35,7 +36,6 @@ RUNTIMES = {new(f"rs{i}"): new(f"rt{i}") for i in range(2)}
 BOTS = list(RUNTIMES)
 AGENTS = {new(f"s{i}"): new(f"t{i}") for i in range(3)}
 KEY = "bmV4NDQwNS1zeW50aGV0aWMtcmVoZWFyc2FsLWtleSE="  # synthetic, made for this file
-TOKEN = "mul_" + new("token").replace("-", "")  # the CEO's current screen login; synthetic
 CIPHER = "a3134e448a269e014fa39647c88d0853169b81384bf44aeb9f1e6a67c247db34a3abd5b0f1"
 STUBS = "launchctl systemctl systemd-run sudo multica ps pgrep docker ssh-box".split()
 PILOT = PROD["pilot"]["args"]
@@ -53,6 +53,8 @@ def stub(name: str, args: list) -> int:
         os.execv("/bin/bash", ["bash", "-c", args[-1]])
     if name == "sudo":
         args = [a for a in args if a != "-n"]
+        if args[:1] == ["-u"]:
+            args = args[3:]  # drop the rehearsal-only user and -H switches
         if "history_batches.py" in " ".join(args):  # writes into a Docker volume: needs the real root
             os.execv("/usr/bin/sudo", ["sudo", "-n", "env", f"PATH={os.environ['PATH']}", f"STUB_BOX={box}", *args[1:]])
         os.execvp(args[0], args)
@@ -234,7 +236,7 @@ def rows_sql() -> tuple:
     q = lambda v: "'" + str(v).replace("'", "''") + "'"
     s = [f"INSERT INTO workspace(id,name,slug,issue_counter) VALUES ('{SRC_WS}','source','source',40);"]
     for user, mail in ((CEO, "ceo"), (KAREN, "karen"), (QA, "qa")):
-        s += [f"INSERT INTO \"user\"(id,name,email) VALUES ('{user}','{mail}','{mail}@example.invalid');",
+        s += [f"INSERT INTO \"user\"(id,name,email) VALUES ('{user}','{mail}','{mail}@example.com');",
               f"INSERT INTO member(workspace_id,user_id,role) VALUES ('{SRC_WS}','{user}','member');"]
     s += [f"INSERT INTO agent(id,workspace_id,name,runtime_mode) VALUES ('{a}','{SRC_WS}','bot{i}','local');" for i, a in enumerate(AGENTS)]
     bots, files = list(AGENTS), {}
@@ -253,9 +255,8 @@ def rows_sql() -> tuple:
         if i < 11:  # the last one is the approved 404
             files[f"{name}.bin"] = data
     t = [f"INSERT INTO workspace(id,name,slug,issue_counter) VALUES ('{TGT_WS}','target','target',2);",
-         f"INSERT INTO \"user\"(id,name,email) VALUES ('{TCEO}','ceo','ceo@example.invalid');",
-         f"INSERT INTO member(workspace_id,user_id,role) VALUES ('{TGT_WS}','{TCEO}','owner');",
-         f"INSERT INTO personal_access_token(user_id,name,token_hash,token_prefix) VALUES ('{TCEO}','screen','{hashlib.sha256(TOKEN.encode()).hexdigest()}','{TOKEN[:12]}');"]
+         f"INSERT INTO \"user\"(id,name,email) VALUES ('{TCEO}','ceo','ceo@example.com');",
+         f"INSERT INTO member(workspace_id,user_id,role) VALUES ('{TGT_WS}','{TCEO}','owner');"]
     t += [f"INSERT INTO agent(id,workspace_id,name,runtime_mode) VALUES ('{a}','{TGT_WS}','bot{i}','local');" for i, a in enumerate(AGENTS.values())]
     t += [f"INSERT INTO issue(id,workspace_id,creator_type,creator_id,title,number) VALUES ('{new(f'x{i}')}','{TGT_WS}','member','{TCEO}','existing {i}',{i + 1});" for i in range(2)]
     return "\n".join(s), "\n".join(t), files
@@ -292,8 +293,8 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
     (srv / "base").mkdir()
     (srv / "screen").write_text("old\n")
     # Inputs of the real accounts.sh, at the places it looks for them on the server.
-    people = "".join(f"{who}@example.invalid\t{who}\t{TGT_WS}\t{role}\n" for who, role in (("ceo", "owner"), ("karen", "member")))
-    login = {"ceo": {"google_email": "ceo@example.invalid", "token": TOKEN, "workspace_id": TGT_WS, "server_url": "http://127.0.0.1:8080"}}
+    people = "".join(f"{who}@example.com\t{who}\t{TGT_WS}\t{role}\n" for who, role in (("ceo", "owner"), ("karen", "member")))
+    login = {}
     for path, text in (("multica-migration/stage11/accounts.tsv", people), (".config/nexai-workbench-preview/accounts.json", json.dumps(login))):
         (srv / path).parent.mkdir(parents=True)
         (srv / path).write_text(text)
@@ -304,17 +305,32 @@ def build(root: Path, prefix: str, name: str, number: int, selfhost: Path, secre
     label = lambda v: f"--label com.docker.compose.project={project} --label com.docker.compose.volume={v}"
     clone(f"{prefix}-tpl-tgt", f"{project}_pgdata", label("pgdata"))
     sh(f"docker volume create {label('backend_uploads')} {project}_backend_uploads; docker run --rm -v {project}_backend_uploads:/u {PROD['pg_image']} sh -c 'echo existing > /u/existing.txt'")
+    compose_files = PROD.get("compose_files") or ["docker-compose.selfhost.yml"]
     compose = (selfhost / "docker-compose.selfhost.yml").read_text()
     # Small explicit subnets: Docker's default pool has about 30 networks, shared with everything else here.
     compose += f"\nnetworks:\n  default:\n    ipam:\n      config:\n        - subnet: 10.243.{number}.0/28\n"
     (srv / "selfhost/docker-compose.selfhost.yml").write_text(compose)
+    for name in compose_files:
+        if name != "docker-compose.selfhost.yml":
+            source = selfhost / name
+            target = srv / "selfhost" / name
+            data = source.read_text()
+            if name == "docker-compose.sub-bind.yml":
+                data = data.replace("100.96.48.73:8100:8080", f"127.0.0.1:{port}:8080")
+                data = data.replace("100.96.48.73:3100:3000", f"127.0.0.1:{port + 1}:3000")
+            target.write_text(data)
     env = srv / "selfhost/.env"
-    env.write_text(f"POSTGRES_PASSWORD=x\nJWT_SECRET={uuid.uuid4().hex}\nBACKEND_PORT={port}\nFRONTEND_PORT={port + 1}\nAPP_ENV=production\n"
-                   f"ALLOWED_EMAILS=ceo@example.invalid\nMULTICA_CHAT_SECRET_KEY={KEY}\n")
+    env.write_text(f"POSTGRES_PASSWORD=x\nJWT_SECRET={uuid.uuid4().hex}\nBACKEND_PORT={port}\nFRONTEND_PORT={port + 1}\nAPP_ENV=production\nALLOW_SIGNUP=false\n"
+                   f"ALLOWED_EMAILS=ceo@example.com\nMULTICA_CHAT_SECRET_KEY={KEY}\nAIDO_API_URL=http://127.0.0.1:{port}\n"
+                   f"AIDO_ALLOWED_MULTICA_USER_ID={TCEO}\nNEXAI_LLM_LIMIT_RELAY_TOKEN=synthetic-test-relay-token\n")
     env.chmod(0o600)
-    images = {s: sh(f"docker inspect multica-{s}-1 -f '{{{{.Config.Image}}}}'") for s in ("backend", "frontend")}
+    env_sub = srv / "selfhost/.env.sub"
+    env_sub.write_text(env.read_text())
+    env_sub.chmod(0o600)
+    images = {s: sh(f"docker inspect {PROD['project']}-{s}-1 -f '{{{{.Config.Image}}}}'") for s in ("backend", "frontend")}
     (box / "images.yml").write_text("services:\n" + "".join(f"  {s}:\n    image: {i}\n" for s, i in images.items()))
-    sh(f"docker compose --project-directory {srv}/selfhost -p {project} -f {srv}/selfhost/docker-compose.selfhost.yml -f {box}/images.yml up -d")
+    compose_args = " ".join(f"-f {srv}/selfhost/{name}" for name in compose_files)
+    sh(f"docker compose --project-directory {srv}/selfhost -p {project} {compose_args} -f {box}/images.yml up -d")
     sh(f"docker create --name {project}-stage --network none {PROD['pg_image']} true")  # a leftover, as on the real server
     # Source: the other backend, on its own network.
     clone(f"{prefix}-tpl-src", f"{project}-src-pg")
