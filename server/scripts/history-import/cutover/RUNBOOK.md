@@ -116,7 +116,7 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 ## 시작 전 조건
 
 1. 대상은 `multica-sub`이며 `.env.sub`를 사용한다. `production.json`의 Compose files가 실행 중 컨테이너 라벨의 순서와 맞아야 한다. 마지막 override는 `sub-web-nex4732-b49b3cec`이고, 바로 앞 backend override는 `sub-backend-nex4591-2b77c933`이다. preflight는 현재 정지된 frontend 기준 태그 `nex4474-71be752d`를 확인하고, 준비된 전환 태그 `nex4732-b49b3cec`가 서버에 있는지 확인한다. `cutover.sh precheck`는 원래 이미지 핀과 전환 화면 이미지 핀을 따로 기록한다. `abort`는 원래 이미지를 사용하고 `open`에서만 새 화면 이미지를 선택한다. Selfhost API는 127.0.0.1:8100에서 확인한다.
-2. `.env.sub`의 AIDO 게이지 준비 값은 target owner ID, AIDO API 주소, 보호된 relay token, 기존 단일 `FRONTEND_ORIGIN`과 AIDO 도메인을 포함한 `CORS_ALLOWED_ORIGINS`다. 키·토큰은 로그에 출력하지 않는다. 운영 컨테이너는 이 준비 과정에서 재시작하지 않는다.
+2. `.env.sub`의 AIDO 게이지 준비 값은 target owner ID, AIDO API 주소, 보호된 relay token, 기존 단일 `FRONTEND_ORIGIN`과 AIDO 도메인을 포함한 `CORS_ALLOWED_ORIGINS`다. `AIDO_API_URL`은 서버에서 `/health`까지 도달 가능한 AIDO 주소여야 한다. 실행기 check가 이 경로와 필수 설정값 존재 여부를 검사하며 값은 출력하지 않는다. 운영 컨테이너는 이 준비 과정에서 재시작하지 않는다.
 2. `multica-sub-backend-1`이 `nex4591-2b77c933`로 실행 중이고, `multica-sub-daemon.service`, `nexai-runner.service`, `nexai-schedule-bridge.timer`가 active여야 한다. 실행기는 전환 중 `multica-sub-daemon.service`도 멈추고 복구 때 다시 켠다.
 3. 서버 여유 25GB 이상(`precheck`가 확인).
 4. 맥에서 서버로 `ssh`가 된다.
