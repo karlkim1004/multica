@@ -10,6 +10,7 @@ import secrets
 import stat
 import subprocess
 from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
 SCHEMA = "qa_auth_rotation"
 TABLES = ("member", "personal_access_token", "task_token", "daemon_token")
@@ -138,19 +139,52 @@ def prepare(args, target):
              "kind": old[:3]} for old, new in replacements.items()]
 
 
-def apply_sql(replacements, run_id):
+def seed_inputs(args):
+    workspace = UUID(args.seed_workspace)
+    identity = uuid4()
+    daemon = uuid4()
+    email = f"rehearsal-{identity}@example.org"
+    password = secrets.token_urlsafe(32)
+    salt = secrets.token_hex(16)
+    pat = "mul_" + secrets.token_hex(20)
+    daemon_token = "mdt_" + secrets.token_hex(20)
+    cli = {"workspace_id": str(workspace), "token": pat,
+           "server_url": args.server_url, "app_url": args.app_url}
+    screen = {**cli, "salt": salt, "password_hash": hashlib.pbkdf2_hmac(
+        "sha256", password.encode(), bytes.fromhex(salt), 600_000).hex(),
+        "writes": True, "google_email": email}
+    args.inputs.mkdir(mode=0o700)
+    write_private(args.inputs / "backend.env", "JWT_SECRET=" + secrets.token_hex(32) + "\n")
+    write_private(args.inputs / "screen.json", json.dumps({"rehearsal": screen}, indent=2))
+    write_private(args.inputs / "cli.profile.json", json.dumps(cli, indent=2))
+    write_private(args.inputs / "daemon.profile.json", json.dumps(
+        {**cli, "token": daemon_token, "daemon_id": str(daemon)}, indent=2))
+    write_private(args.inputs / "screen-password", password + "\n")
+    return workspace, identity, daemon, email
+
+
+def seeded_rows_sql(seed):
+    workspace, identity, daemon, email = seed
+    return f"""
+CREATE TABLE {SCHEMA}.seed_user AS SELECT '{identity}'::uuid AS id;
+INSERT INTO "user" (id, name, email, onboarded_at)
+VALUES ('{identity}', 'Isolated Rehearsal', '{email}', now());
+INSERT INTO member (user_id, workspace_id, role)
+VALUES ('{identity}', '{workspace}', 'owner');
+INSERT INTO personal_access_token (user_id,name,token_hash,token_prefix,expires_at,is_external_relay)
+SELECT '{identity}', 'Isolated Rehearsal', new_hash, prefix, now() + interval '24 hours', false
+FROM replacement WHERE kind = 'mul';
+INSERT INTO daemon_token (workspace_id,daemon_id,token_hash,expires_at)
+SELECT '{workspace}', '{daemon}', new_hash, now() + interval '24 hours'
+FROM replacement WHERE kind = 'mdt';
+"""
+
+
+def apply_sql(replacements, run_id, seed=None):
     rows = json.dumps(replacements)
     backups = "\n".join(f"CREATE TABLE {SCHEMA}.before_{t} AS TABLE {t};" for t in TABLES)
     after = "\n".join(f"CREATE TABLE {SCHEMA}.after_{t} AS TABLE {t};" for t in TABLES)
-    return BEGIN + f"""
-CREATE SCHEMA {SCHEMA};
-REVOKE ALL ON SCHEMA {SCHEMA} FROM PUBLIC;
-CREATE TABLE {SCHEMA}.run AS SELECT '{run_id}'::text AS id;
-{backups}
-CREATE TEMP TABLE replacement AS
-SELECT * FROM jsonb_to_recordset('{rows}'::jsonb)
-AS r(old_hash text, new_hash text, prefix text, kind text);
-CREATE TEMP TABLE test_users AS SELECT id FROM "user" u WHERE {TEST};
+    eligibility = """
 DO $$ BEGIN
   IF EXISTS (
     SELECT 1 FROM replacement r
@@ -163,16 +197,30 @@ DO $$ BEGIN
         SELECT 1 FROM daemon_token d WHERE d.token_hash = r.old_hash AND d.expires_at > now()))
   ) THEN RAISE EXCEPTION 'credential binding is absent or ineligible'; END IF;
 END $$;
-UPDATE personal_access_token SET revoked = true WHERE NOT revoked;
-UPDATE task_token SET expires_at = now() WHERE expires_at > now();
-UPDATE daemon_token SET expires_at = now() WHERE expires_at > now();
-DELETE FROM member WHERE user_id IN (SELECT id FROM test_users);
+""" if seed is None else ""
+    issue_credentials = f"""
 INSERT INTO personal_access_token(user_id,name,token_hash,token_prefix,expires_at,is_external_relay)
 SELECT p.user_id,p.name,r.new_hash,r.prefix,p.expires_at,false
 FROM {SCHEMA}.before_personal_access_token p JOIN replacement r ON r.old_hash=p.token_hash WHERE r.kind='mul';
 INSERT INTO daemon_token(token_hash,workspace_id,daemon_id,expires_at)
 SELECT r.new_hash,d.workspace_id,d.daemon_id,d.expires_at
 FROM {SCHEMA}.before_daemon_token d JOIN replacement r ON r.old_hash=d.token_hash WHERE r.kind='mdt';
+""" if seed is None else seeded_rows_sql(seed)
+    return BEGIN + f"""
+CREATE SCHEMA {SCHEMA};
+REVOKE ALL ON SCHEMA {SCHEMA} FROM PUBLIC;
+CREATE TABLE {SCHEMA}.run AS SELECT '{run_id}'::text AS id;
+{backups}
+CREATE TEMP TABLE replacement AS
+SELECT * FROM jsonb_to_recordset('{rows}'::jsonb)
+AS r(old_hash text, new_hash text, prefix text, kind text);
+CREATE TEMP TABLE test_users AS SELECT id FROM "user" u WHERE {TEST};
+{eligibility}
+UPDATE personal_access_token SET revoked = true WHERE NOT revoked;
+UPDATE task_token SET expires_at = now() WHERE expires_at > now();
+UPDATE daemon_token SET expires_at = now() WHERE expires_at > now();
+DELETE FROM member WHERE user_id IN (SELECT id FROM test_users);
+{issue_credentials}
 {after}
 COMMIT;
 """
@@ -209,6 +257,12 @@ UPDATE daemon_token d SET expires_at=b.expires_at FROM {SCHEMA}.before_daemon_to
 WHERE d.id=b.id AND d.expires_at IS DISTINCT FROM b.expires_at;
 UPDATE task_token t SET expires_at=b.expires_at FROM {SCHEMA}.before_task_token b
 WHERE t.id=b.id AND t.expires_at IS DISTINCT FROM b.expires_at;
+DO $$ BEGIN
+  IF to_regclass('{SCHEMA}.seed_user') IS NOT NULL THEN
+    DELETE FROM member WHERE user_id IN (SELECT id FROM {SCHEMA}.seed_user);
+    DELETE FROM "user" WHERE id IN (SELECT id FROM {SCHEMA}.seed_user);
+  END IF;
+END $$;
 DROP SCHEMA {SCHEMA} CASCADE;
 COMMIT;
 """
@@ -221,6 +275,7 @@ def main():
     parser.add_argument("--uploads", required=True)
     parser.add_argument("--postgres", required=True)
     parser.add_argument("--inputs", type=Path)
+    parser.add_argument("--seed-workspace", help="generate fresh rehearsal inputs for this workspace UUID")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--server-url")
     parser.add_argument("--app-url")
@@ -232,6 +287,8 @@ def main():
         proof = args.output / "target.json"
         target = {"pg": args.pg, "uploads": args.uploads, "container": container}
         if args.action == "rollback":
+            if args.seed_workspace:
+                raise RotationError("--seed-workspace is only valid with apply")
             if args.output.is_symlink():
                 raise RotationError("output directory must not be a symlink")
             receipt = json.loads(private_input(args.output, proof.name))
@@ -240,7 +297,7 @@ def main():
                 raise RotationError("output does not belong to these QA volumes and container")
             query(container, rollback_sql(run_id))
             (args.output / "READY").unlink(missing_ok=True)
-            print("QA rollback OK. Use the original configuration copies.")
+            print("QA rollback OK. Rotated configuration is no longer ready.")
             return
         if not args.inputs or not args.server_url or not args.app_url:
             raise RotationError("apply requires private input copies and both loopback QA URLs")
@@ -252,11 +309,14 @@ def main():
                 raise RotationError("both QA URLs must be loopback HTTP(S) origins with explicit ports")
         # Publish a private recovery directory before touching the DB. READY is
         # created only after commit, so an interrupted apply is never usable.
+        if args.seed_workspace and os.path.lexists(args.output):
+            raise RotationError("output directory already exists")
+        seed = seed_inputs(args) if args.seed_workspace else None
         args.output.mkdir(mode=0o700)
         replacements = prepare(args, args.output)
         run_id = secrets.token_hex(16)
         write_private(proof, json.dumps({**target, "run_id": run_id}))
-        query(container, apply_sql(replacements, run_id))
+        query(container, apply_sql(replacements, run_id, seed))
         write_private(args.output / "READY", "use these copies only for the QA stack\n")
         print(f"QA rotation OK. New distinct credentials: {len(replacements)}.")
     except RotationError as exc:

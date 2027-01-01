@@ -491,7 +491,22 @@ server cron과 `/etc/cron.*` 파일 목록은 원본 서비스가 아닌 시스�
 `<project>_pg`, `<project>_uploads` 볼륨과 DB 컨테이너 이름을 함께 준다.
 업로드 내용은 읽거나 바꾸지 않는다.
 
-입력 디렉터리에 0600인 `backend.env`, `screen.json`, 그리고 전용 CLI와
+연습용 입력 사본이 없으면 `apply`에 `--seed-workspace "$QA_WORKSPACE_ID"`를
+추가한다. UUID는 QA PostgreSQL 사본의 연습 대상 워크스페이스에서 확인한다.
+이 모드에서는 `QA_INPUT_DIR`과 `QA_ROTATED_DIR` 모두 아직 존재하지 않는
+비공개 경로여야 한다. 스크립트가 입력 파일을 0600, 디렉터리를 0700으로
+만들고, 그 실행에서 생성한 계정·토큰만 QA DB에 등록한다. 등록과 기존
+자격증명 폐기는 같은 DB 트랜잭션으로 커밋된다. 새 토큰의 유효 기간은
+24시간이다.
+
+화면 로그인 계정명은 `rehearsal`이다. 비밀번호는 `QA_INPUT_DIR/screen-password`
+에서 로그인 폼에 직접 입력한다. 토큰과 화면 설정은 `READY`가 있는 회전
+출력의 파일을 사용한다. daemon을 검증할 때는 회전된 daemon 프로필의
+`daemon_id`를 daemon 실행에도 지정한다. 환경 파일은 JWT와 인증 관련
+설정만 포함하므로 QA 스택의 나머지 격리 설정은 별도로 적용한다.
+실패해 `READY`가 없으면 출력 사본을 서비스에 연결하지 않는다.
+
+기존 QA 입력을 사용하는 경우, 입력 디렉터리에 0600인 `backend.env`, `screen.json`, 그리고 전용 CLI와
 daemon의 `*.profile.json` 사본을 준비한다. `backend.env`는 가입 허용,
 토큰 감사 모드 및 JWT 설정을 스크립트가 다시 쓰는 QA 설정이다. 외부 연동
 비밀과 운영용 서비스 주소가 없는 격리 설정을 사용한다. `screen.json`은
@@ -524,7 +539,10 @@ python3 rotate_qa_auth.py rollback \
   --postgres "$QA_POSTGRES" --output "$QA_ROTATED_DIR"
 ```
 
-`QA rollback OK`가 나오면 원래 설정 사본을 사용한다. PAT 사용 시각을
+`QA rollback OK`가 나오면 기존 입력 방식에서는 원래 설정 사본을 사용한다.
+새 입력 방식의 롤백은 생성한 계정 및 토큰까지 제거한다. 화면에서 채팅을
+쓰거나 daemon이 작업을 수행하기 전에 이 인증 롤백을 시험한다. 전체 분량
+쓰기 시험 뒤에는 전체 QA 복원 절차를 사용한다. PAT 사용 시각을
 제외한 인증 테이블의 변경이 교체 후 생겼으면 롤백을 중단한다. 예를
 들어 시험용 멤버십이나 새 task token을 만든 후라면 별도 QA 복구본으로
 검증한다. 원래 설정 파일과 이전 출력은 그대로 보관하며 비밀값을 로그,
