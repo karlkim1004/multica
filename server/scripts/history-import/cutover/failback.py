@@ -4,7 +4,7 @@
 `runner.py rollback` stops being possible once the new server is open. This takes the new server's
 current database and uploads, never an older copy, and hands them to the old backend:
 
-check     read-only: is the cutover run finished, is there room, are both databases the same schema
+check     read-only: is the cutover run finished, is there room, can the old build use that database
 precopy   uploads only, while everyone keeps working. Repeat it as often as wanted; it shortens `apply`
 apply     stop the new server, copy, compare, start the old backend, point CLIs, bots and address back
 launch    run one of them as a one-shot launchd job; `apply` stops the daemon a bot would run under
@@ -215,10 +215,13 @@ class Failback(Runner):
         free = float(self.mac("df", "-k", self.home).splitlines()[-1].split()[3]) * 1024 / 1e9
         if free < 5 + 2 * size:
             problems.append(f"{free:.0f}GB free, need {5 + 2 * size:.0f}")
-        latest = "select max(version) from schema_migrations;"
-        pair = self.far(latest), self.psql(latest, self.db)
-        if pair[0] != pair[1]:
-            problems.append(f"schema {pair[0]} on the new server, {pair[1]} on the old: start the old server with the same build first")
+        # The old build migrates on start. It must find everything it knows already applied to the new server's database.
+        image = self.mac("docker", "inspect", "-f", "{{.Config.Image}}", self.src["backend"])
+        names = self.mac("docker", "run", "--rm", "--network", "none", "--entrypoint", "ls", image, "migrations").splitlines()
+        known = {x[:-len(".up.sql")] for x in names if x.endswith(".up.sql")}
+        absent = known - set(self.far("select version from schema_migrations;").splitlines())
+        if not known or absent:
+            problems.append(f"the old build has {len(absent)} of {len(known)} migrations that the new server's database lacks")
         print(json.dumps({"check": "FAIL" if problems else "PASS", "problems": problems, "database_gb": round(size, 2), "free_gb": round(free)}, ensure_ascii=False))
         return 1 if problems else 0
 
