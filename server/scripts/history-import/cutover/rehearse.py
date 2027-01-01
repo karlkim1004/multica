@@ -329,6 +329,10 @@ def main():
             "NEXAI_GOOGLE_CLIENT_ID": "synthetic-client",
             "NEXAI_GOOGLE_CLIENT_SECRET": "synthetic-secret",
             "NEXAI_GOOGLE_ALLOWED_EMAIL": f"{owner_email},{member_email}",
+            # What the gauge drop-in and its environment file give the real service.
+            "NEXAI_LLM_LIMIT_UPSTREAM_URL": "http://127.0.0.1:3000/api/dashboard/llm-limit-status",
+            "NEXAI_LLM_LIMIT_RELAY_TOKEN": "synthetic-relay",
+            "NEXAI_LLM_LIMIT_OWNER_ID": owner_user,
         }
         server = subprocess.Popen([
             "python3", screen_stage / "server.py", "--auth-config", staged_accounts,
@@ -367,8 +371,9 @@ def main():
         gauge = "/api/dashboard/llm-limit-status"
         if routes.get(gauge, {}).get("Proxy") != f"http://127.0.0.1:8765{gauge}":
             raise RuntimeError("the gauge is not answered by the screen, which alone knows its session")
-        if screen_request(screen_port, gauge)[0] != 401:
-            raise RuntimeError("the screen's gauge is open without a login")
+        gauge_status = screen_request(screen_port, gauge)[0]
+        if gauge_status != 401:
+            raise RuntimeError(f"the screen's gauge answered {gauge_status} without a login, expected 401")
         run(["docker", "run", "--rm", "--network", "host", *go_mounts, "-e", f"DATABASE_URL={db_url}",
              "-e", f"NEX4406_E2E_EMAILS={owner_email},{member_email}", "-e", f"NEX4406_E2E_WORKSPACE_ID={workspace}",
              IMAGE, "go", "test", "./internal/handler", "-run",
