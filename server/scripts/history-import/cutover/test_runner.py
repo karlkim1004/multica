@@ -1,5 +1,7 @@
 """Rules of the cutover runner that need no server. The steps themselves: runner_rehearsal*.py."""
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -57,7 +59,7 @@ class RunnerTest(unittest.TestCase):
         commands = []
         self.runner.srv = lambda script, **kwargs: commands.append(script)
         self.runner.undo_swap()
-        self.assertIn('grep -q "^MULTICA_PGDATA_VOLUME=" "$COMPOSE_ENV_FILE"', commands[0])
+        self.assertIn('grep -qxF "MULTICA_PGDATA_VOLUME=${PROJECT}_pgdata_mig" "$COMPOSE_ENV_FILE"', commands[0])
 
     def test_rollback_discards_bot_changes_without_calling_stopped_backend(self):
         self.runner.save("target-agents-before.json", [{"id": BOT}])
@@ -104,10 +106,11 @@ class RunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / ".env").touch()
-            (root / ".env.sub").write_text("MULTICA_PGDATA_VOLUME=migrated\n")
+            (root / ".env.sub").write_text("MULTICA_PGDATA_VOLUME=isolated-test_pgdata_mig\n")
             (root / "images.yml").write_text("services: {}\n")
             (root / "mkdir").symlink_to("/bin/mkdir")
-            (root / "grep").symlink_to("/bin/grep")
+            for name in ("grep", "sed", "tail"):
+                (root / name).symlink_to(shutil.which(name))
             result = subprocess.run(
                 ["bash", str(HERE / "cutover.sh"), "abort"],
                 env={"DIR": tmp, "WORK": tmp, "PROJECT": "isolated-test",
@@ -116,6 +119,44 @@ class RunnerTest(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("already swapped; use revert", result.stderr)
+
+    def test_service_already_on_named_volumes_is_not_taken_for_swapped(self):
+        """Production names its volumes in the environment file before any cutover."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = root / ".env.sub"
+            env.write_text("A=1\nMULTICA_PGDATA_VOLUME=live_pg\nMULTICA_UPLOADS_VOLUME=live_up\n")
+            (root / "images.yml").write_text("services: {}\n")
+            docker = root / "docker"
+            docker.write_text(
+                "#!/bin/bash\n"
+                'case "$*" in\n'
+                '  "inspect named-test-postgres-1 "*".Mounts"*) sed -n "s/^MULTICA_PGDATA_VOLUME=//p" "$DIR/.env.sub";;\n'
+                '  "inspect named-test-backend-1 "*".Mounts"*) sed -n "s/^MULTICA_UPLOADS_VOLUME=//p" "$DIR/.env.sub";;\n'
+                '  *".Config.Env"*) printf "POSTGRES_USER=u\\nPOSTGRES_DB=d\\n";;\n'
+                '  *" port backend 8080") echo 127.0.0.1:1;;\n'
+                'esac\n')
+            (root / "curl").write_text("#!/bin/sh\n")
+            for name in ("docker", "curl"):
+                (root / name).chmod(0o700)
+            for name in ("before.txt", "before-files.txt"):
+                (root / name).touch()
+
+            def step(verb):
+                return subprocess.run(
+                    ["bash", str(HERE / "cutover.sh"), verb], capture_output=True, text=True,
+                    env={"DIR": tmp, "WORK": tmp, "PROJECT": "named-test",
+                         "COMPOSE_ENV_FILE": ".env.sub", "PATH": f"{tmp}:{os.environ['PATH']}"})
+
+            before = env.read_text()
+            result = step("abort")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (root / "env.orig").write_text(before)
+            env.write_text("A=1\nMULTICA_PGDATA_VOLUME=named-test_pgdata_mig\n"
+                           "MULTICA_UPLOADS_VOLUME=named-test_uploads_mig\n")
+            result = step("revert")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(env.read_text(), before)
 
     def test_precheck_pins_frontend_to_loopback_for_open_and_revert(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -204,7 +245,7 @@ class RunnerTest(unittest.TestCase):
             self.assertTrue(callable(getattr(Runner, "do_" + name)))
 
     def test_server_preflight_checks_aido_api_without_printing_values(self):
-        self.runner.c.update(inputs_sha256={}, srv_needs={})
+        self.runner.c.update(inputs_sha256={}, srv_needs={}, previous_dumps=[])
         captured = []
 
         def check_script(script, **kwargs):

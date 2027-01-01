@@ -9,7 +9,6 @@ VERIFY_PORT=${VERIFY_PORT:-18099}
 MIN_FREE_GB=${MIN_FREE_GB:-25}
 EXPECT_TAG=${EXPECT_TAG:-nex4591-2b77c933}
 PG_IMAGE=pgvector/pgvector:pg17
-OLD_PG=${PROJECT}_pgdata OLD_UP=${PROJECT}_backend_uploads
 NEW_PG=${PROJECT}_pgdata_mig NEW_UP=${PROJECT}_uploads_mig
 PGC=${PROJECT}-postgres-1 BEC=${PROJECT}-backend-1
 STAGE=nex4149-postgres STAGE_VOL=${PROJECT}_stage_pg TMPC=${PROJECT}-promote
@@ -19,6 +18,14 @@ COMPOSE_ENV_FILE=${COMPOSE_ENV_FILE:-$DIR/.env}
 COMPOSE_FILES=${COMPOSE_FILES:-docker-compose.selfhost.yml}
 mapfile -t COMPOSE_PATHS <<< "$COMPOSE_FILES"
 mkdir -p "$WORK"
+
+# The service may already run on volumes named in its environment file. After `swap` that file names
+# the new volumes, so the copy taken just before is the one that still knows the old names.
+ENV_ORIG=$COMPOSE_ENV_FILE
+[ ! -e "$WORK/env.orig" ] || ENV_ORIG=$WORK/env.orig
+volume_of(){ [ ! -e "$ENV_ORIG" ] || sed -n "s/^$1=//p" "$ENV_ORIG" | tail -1; }
+OLD_PG=$(volume_of MULTICA_PGDATA_VOLUME) OLD_UP=$(volume_of MULTICA_UPLOADS_VOLUME)
+OLD_PG=${OLD_PG:-${PROJECT}_pgdata} OLD_UP=${OLD_UP:-${PROJECT}_backend_uploads}
 
 die(){ echo "STOP: $*" >&2; exit 1; }
 # The server's .env does not pin images: a bare `compose up` would pull other images.
@@ -38,6 +45,10 @@ dc(){
   if [ "${CUTOVER_NEW_FRONTEND:-0}" = 1 ]; then
     [ -s "$WORK/images-next.yml" ] || die "no $WORK/images-next.yml: run precheck first"
     args+=(-f "$WORK/images-next.yml")
+  fi
+  # Backend settings carried over from the source (runner.py, `settings`): only with the new volumes.
+  if [[ -s "$WORK/settings.yml" && ( "${CUTOVER_VERIFY:-0}" = 1 || "${CUTOVER_NEW_FRONTEND:-0}" = 1 ) ]]; then
+    args+=(-f "$WORK/settings.yml")
   fi
   docker compose --project-directory "$DIR" --env-file "$COMPOSE_ENV_FILE" -p "$PROJECT" "${args[@]}" "$@"
 }
@@ -73,6 +84,13 @@ files(){ # volume
 wait_pg(){ for _ in $(seq 90); do docker exec "$1" pg_isready -q -h 127.0.0.1 -U "$2" -d "$3" && return; sleep 1; done; die "$1 not ready"; }
 wait_health(){ for _ in $(seq 180); do curl -fs -o /dev/null "http://127.0.0.1:$1/health" && return; sleep 1; done; die "backend on :$1 not healthy"; }
 mounted(){ docker inspect "$1" --format '{{range .Mounts}}{{.Name}} {{end}}' | grep -qw "$2" || die "$1 does not use $2"; }
+has_settings(){ # names only in messages
+  [ -s "$WORK/settings.env" ] || return 0
+  local line now
+  now=$(docker inspect "$BEC" --format '{{range .Config.Env}}{{println .}}{{end}}')
+  while IFS= read -r line; do grep -qxF -- "$line" <<< "$now" || die "the backend does not have ${line%%=*}"; done < "$WORK/settings.env"
+  docker exec "$BEC" sh -c '[ -s "$PII_REDACT_MAPPING" ]' || die "the backend cannot read its redaction mapping"
+}
 absent_volume(){ ! docker volume inspect "$1" >/dev/null 2>&1 || die "volume $1 already exists"; }
 
 precheck(){
@@ -94,13 +112,15 @@ freeze(){
   echo "frozen: backend and frontend stopped, DB clients=0"
 }
 
+# An earlier import's files stay in the old volume only: the import writes them again from the source.
+# previous_import.py refuses to go on if a remaining attachment still needs one.
 backup(){
   u=$(envof POSTGRES_USER) d=$(envof POSTGRES_DB)
   [ ! -e "$WORK/self.dump" ] || die "$WORK/self.dump exists; use a new WORK"
   fingerprint "$PGC" "$u" "$d" > "$WORK/before.txt"
   files "$OLD_UP" > "$WORK/before-files.txt"
   docker exec "$PGC" pg_dump -Fc -U "$u" "$d" > "$WORK/self.dump"
-  docker run --rm --network none -v "$OLD_UP":/u:ro "$PG_IMAGE" tar -C /u -cf - . > "$WORK/self-uploads.tar"
+  docker run --rm --network none -v "$OLD_UP":/u:ro "$PG_IMAGE" tar -C /u --exclude=./history-import-v2 -cf - . > "$WORK/self-uploads.tar"
   (cd "$WORK" && sha256sum self.dump self-uploads.tar > SHA256SUMS)
   echo "backup ok: tables=$(wc -l < "$WORK/before.txt") files=$(wc -l < "$WORK/before-files.txt")"
 }
@@ -138,7 +158,7 @@ promote(){
   docker stop "$TMPC" >/dev/null; docker rm "$TMPC" >/dev/null
   docker run --rm --network none -v "$NEW_UP":/u "$PG_IMAGE" sh -c 'rm /u/.history-import-v2-isolation && ! ls -d /u/history-import-v2/.*.staging 2>/dev/null'
   files "$NEW_UP" > "$WORK/promoted-files.txt"
-  [ -z "$(LC_ALL=C comm -23 <(LC_ALL=C sort "$WORK/before-files.txt") <(LC_ALL=C sort "$WORK/promoted-files.txt"))" ] || die "an existing upload is missing or changed"
+  [ -z "$(LC_ALL=C comm -23 <(grep -v '  \./history-import-v2/' "$WORK/before-files.txt" | LC_ALL=C sort) <(LC_ALL=C sort "$WORK/promoted-files.txt"))" ] || die "an existing upload is missing or changed"
   echo "promote ok: tables=$(wc -l < "$WORK/promoted.txt") files=$(wc -l < "$WORK/promoted-files.txt")"
 }
 
@@ -172,6 +192,7 @@ EOF
   CUTOVER_VERIFY=1 dc up -d postgres backend
   wait_health "$VERIFY_PORT"
   mounted "$PGC" "$NEW_PG"; mounted "$BEC" "$NEW_UP"
+  has_settings
   echo "swap ok: new volumes mounted, backend only on 127.0.0.1:$VERIFY_PORT"
 }
 
@@ -179,12 +200,14 @@ open_(){
   CUTOVER_NEW_FRONTEND=1 dc up -d postgres backend frontend
   mounted "$PGC" "$NEW_PG"; mounted "$BEC" "$NEW_UP"
   port=$(dc port backend 8080); wait_health "${port##*:}"
+  has_settings
   echo "open ok: writes accepted on the normal port. Reverting from here loses later writes."
 }
 
 revert(){
   dc stop frontend backend postgres
   sed -i '/^MULTICA_\(PGDATA\|UPLOADS\)_VOLUME=/d' "$COMPOSE_ENV_FILE"
+  printf 'MULTICA_PGDATA_VOLUME=%s\nMULTICA_UPLOADS_VOLUME=%s\n' "$OLD_PG" "$OLD_UP" >> "$COMPOSE_ENV_FILE"
   dc up -d postgres
   u=$(envof POSTGRES_USER) d=$(envof POSTGRES_DB)
   wait_pg "$PGC" "$u" "$d"; mounted "$PGC" "$OLD_PG"
@@ -200,7 +223,7 @@ revert(){
 }
 
 abort(){ # before `swap`: nothing was changed, just restart the service
-  ! grep -q '^MULTICA_PGDATA_VOLUME=' "$COMPOSE_ENV_FILE" || die "already swapped; use revert"
+  ! grep -qxF "MULTICA_PGDATA_VOLUME=$NEW_PG" "$COMPOSE_ENV_FILE" || die "already swapped; use revert"
   dc up -d postgres backend frontend
   echo "abort ok: old service restarted"
 }

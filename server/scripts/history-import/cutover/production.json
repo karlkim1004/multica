@@ -33,6 +33,12 @@
   "docker-compose.sub-backend-nex4591-2b77c933.yml",
   "docker-compose.sub-web-nex4732-b49b3cec.yml"
  ],
+ "backend_settings": [
+  "MULTICA_BOUNDED_CLAUDE_CHAT_AGENT_ID",
+  "MULTICA_CHAT_WATCHDOG_SESSIONS",
+  "MULTICA_POOL_DISPATCH_INTERVAL"
+ ],
+ "failback_url": "https://multica.nexai.co.kr",
  "backend_port": 8100,
  "frontend_port": 3100,
  "verify_port": 18099,
@@ -91,6 +97,9 @@
  "hook_check_seconds": 120,
  "hook_seconds": 300,
  "public_seconds": 900,
+ "previous_dumps": [
+  "/home/admin/multica-migration/cutover-apply1226t0634/src/dump.jsonl"
+ ],
  "srv_needs": {
   "/home/admin/multica-migration/stage11/workbench-screen/server.py": "3b77d7de69ed636e4ac2872a4b4a556af256a6fd8b39d34a6bdd60125a467a98",
   "/home/admin/multica-migration/stage11/workbench-screen/index.html": "e3cc245032edf52c9688568b27a1feff55f41c23a0964c46728181dfef076e3b",

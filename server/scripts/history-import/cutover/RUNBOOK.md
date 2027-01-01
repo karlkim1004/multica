@@ -21,17 +21,18 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 
 | 순서 | 단계 | 하는 일 | 되돌리기 |
 |---|---|---|---|
-| 1 | `ship` | 도구와 첨부를 미리 전송. 서비스는 그대로 | 사본만 남음 |
+| 1 | `ship` | 도구와 첨부, 원본 백엔드에만 있는 설정(채팅 동작 3개, 고객명 가림 파일)을 미리 전송. 서비스는 그대로 | 사본만 남음 |
 | 2 | `jobs_off` | 감시·복구와 원본을 쓰는 맥 정기 작업 정지 | 켜져 있던 것만 다시 켬 |
 | 3 | `pause`, `drain` | 양쪽 봇 동시 작업 한도 0, 진행 중 0건 대기 | 한도 복원 |
 | 4 | `daemons_off` | 맥 데몬 2개, 서버의 데몬·러너·브리지 정지 | 다시 켜고 응답 확인 |
 | 5 | `source_stop` | 원본 백엔드 정지, DB 접속 0 확인. **여기서부터 60분** | 재시작 정책과 상태 확인 |
 | 6 | `freeze`, `backup` | 자체 서버 정지, 양쪽 백업 | `.env`·compose 원문 복원 후 재시작 |
 | 7 | `stage`, `accounts` | 격리 사본, `accounts.sh apply` | 이번 실행이 만든 `_mig`·`_stage_pg` 볼륨만 삭제, `accounts.sh rollback` |
-| 8 | `import`, `promote` | 새 첨부 전송, 이관, 대조, 채팅 비밀값 복호화, 새 볼륨 | 위와 같음 |
+| 8 | `import` | 예전 이관분 정리(`previous_import.py`), 새 첨부 전송, 이관, 대조, 채팅 비밀값 복호화 | 위와 같음 |
+| 8 | `credentials`, `promote` | 쓰는 토큰은 1:1로 새로 발급하고 나머지는 폐기, 로그인 서명 키 교체(`credentials.py`), 새 볼륨 | `credentials.py rollback`, 위와 같음 |
 | 9 | `swap` | 임시 포트로 교체, 스스로 생긴 행 0 확인 | `cutover.sh revert`(DB·첨부 전체 대조) |
 | 10 | `bots` | 봇의 런타임·모델·추론 강도·한도를 원본과 같게, 대기 문단 제거 | 볼륨과 함께 돌아감 |
-| 11 | `mac_config` | CLI 프로필 3개, 스크립트와 `roles.py` 안의 봇·런타임 ID, 맥 데몬 슬롯 | 파일 원문 복원 |
+| 11 | `mac_config` | CLI 프로필의 주소와 새 토큰, 스크립트와 `roles.py` 안의 봇·런타임 ID, 맥 데몬 슬롯 | 파일 원문 복원 |
 | 12 | `screen`, `gate` | `screen.sh apply`, 열기 직전 확인 | `screen.sh rollback` |
 | 13 | `open` | 정상 포트로 열기 | 없음 |
 | 14 | `daemons_on`, `public`, `verify` | 데몬, `public.sh apply`, 맥과 서버에서 확인 작업 1건씩 | 없음 |
@@ -46,6 +47,39 @@ python3 runner.py launch --mode apply --run <이름> --at 2026-12-26T02:00 --con
 - **`nex4078-pilot`:** 연 뒤에는 재부팅해도 켜지는 유닛(`nex4411/pilot_unit.sh`)으로 띄운다. 그 유닛이 안 뜨면 예전 방식으로 켜고 알림에 `pilot_unit_failed`를 남긴다. 봇은 계속 일한다.
 - **미리 둘 파일:** `production.json`의 `srv_needs`에 적은 서버 파일(화면 세 파일)이 없거나 해시가 다르면 사전 점검이 막는다. 화면 버전을 바꾸면 여기와 `screen.sh`의 해시를 함께 고친다.
 - 서버에 Go가 없어 채팅 비밀값 검사 도구는 `launch`가 맥에서 빌드해 보낸다. 아래 5단계의 `go run`은 서버에서 실행되지 않는다.
+
+### 예전에 한 번 이관된 자체 서버
+
+자체 서버 DB에는 예전 이관분이 이미 있을 수 있다. 이관 도구는 같은 ID가 있으면 거부하므로, `previous_import.py clear`가 격리 사본에서 예전 이관분만 지우고 자체 서버에서 새로 쓴 행은 남긴다. 예전 이관의 `dump.jsonl` 경로를 `production.json`의 `previous_dumps`에 적는다. 없어진 행, 바뀐 행, 끊긴 참조가 하나라도 있으면 멈춘다. 예전 이관의 첨부 파일은 백업에서 빼고 원본에서 다시 옮긴다.
+
+### 토큰과 로그인
+
+- 화면 계정, 맥과 서버의 CLI 프로필은 새 토큰으로 바뀐다. 시험 계정과 예전 시험용 데몬·앱 중계의 토큰은 폐기되므로 `multica-sub-daemon`과 시험용 앱 중계는 전환 뒤 동작하지 않는다(의도한 결과).
+- 서명 키가 바뀌므로 모든 사람이 한 번 다시 로그인한다.
+
+### 연 뒤에 예전 서버로 돌아가기 (`failback.py`)
+
+`open` 뒤에는 `rollback`을 쓸 수 없다. 대신 새 서버의 **현재** DB와 첨부를 맥으로 가져와 예전 백엔드에 넘긴다. 오래된 사본으로 덮지 않는다.
+
+```bash
+CODE=~/nexai/state/multica-migration/cutover-<이름>-code
+python3 $CODE/history-import/cutover/failback.py check   --run <이름> --config $CODE/config.json   # 읽기 전용
+python3 $CODE/history-import/cutover/failback.py precopy --run <이름> --config $CODE/config.json   # 서비스를 켠 채 첨부만 미리 복사
+python3 $CODE/history-import/cutover/failback.py launch --mode apply --run <이름> --config $CODE/config.json
+```
+
+| 단계 | 하는 일 |
+|---|---|
+| `precopy` | 서비스를 켠 채 첨부를 맞춘다. 내용이 같은 파일은 맥에서 이름만 더하고, 새 파일만 받는다. 기존 파일은 덮지 않는다 |
+| `bots_off`, `new_stop` | 맥 작업·데몬, 서버 데몬, 새 서버를 멈춘다. **여기서부터 쓰기 중지** |
+| `copy`, `restore` | DB 전체와 남은 첨부를 가져와 모든 표의 내용과 첨부 SHA-256을 대조한다 |
+| `exchange`, `old_start` | 예전 DB는 `before_cutover_<이름>`으로 이름만 바꿔 남기고, 예전 백엔드를 켠다. **여기서부터 맥이 정본** |
+| `profiles`, `public`, `bots_on`, `jobs_on` | CLI 주소, 공개 주소, 봇, 정기 작업 |
+
+- `old_start` 전에 실패하면 새 서버를 다시 켜고 계속 쓴다. 두 서버가 동시에 쓰기를 받는 순간은 없다.
+- 워크스페이스·봇 ID와 토큰은 전환 뒤 것을 그대로 쓴다. 진행 중이던 봇 작업은 끊기므로 급하지 않으면 작업이 없을 때 한다.
+- 맥 백엔드와 새 서버의 DB 스키마 버전이 다르면 `check`가 막는다. 1주 동안 새 서버만 올리지 말고, 올렸다면 맥 백엔드도 같은 커밋으로 맞춘다.
+- 돌아간 뒤에는 새 서버 컨테이너를 켜지 않는다.
 
 ### 스크립트 규격
 
@@ -100,10 +134,11 @@ python3 runner_rehearsal_mac.py --root <새 폴더> --remote <서버의 절대 �
 ## 꼭 지킬 것
 
 - **서버에서 `docker compose up`을 그냥 치지 않는다.** 대상은 Compose 프로젝트 `multica-sub`, 환경 파일 `.env.sub`다. 실행 중 이미지와 승인된 override 순서를 유지하고, 실제 이미지 태그는 `$WORK/images.yml`에 고정한다.
-- 기존 볼륨 `multica-sub_pgdata`, `multica-sub_backend_uploads`는 지우지 않는다. 되돌리기용이다.
+- 기존 볼륨 `multica_sub_pgdata`, `multica_sub_uploads`는 지우지 않는다. 되돌리기용이다. 이름은 전환 전 `.env.sub`의 `MULTICA_PGDATA_VOLUME`, `MULTICA_UPLOADS_VOLUME`에서 읽고, `revert`가 같은 값으로 되돌린다. 새 볼륨은 `multica-sub_pgdata_mig`, `multica-sub_uploads_mig`다.
 - 원본 백엔드를 멈추면 그 백엔드를 쓰는 Multica(이슈·댓글·에이전트)도 멈춘다. 실행자는 터미널에서 끝까지 진행하고, 결과는 다시 연 뒤에 적는다.
 - 덤프·배치·첨부에는 본문이 있다. 0700 경로에 두고 끝나면 지운다. 이슈에 붙이지 않는다.
-- 서버를 연(8단계) 뒤에는 도구 `rollback`을 쓰지 않는다.
+- 서버를 연(8단계) 뒤에는 도구 `rollback`을 쓰지 않는다. 예전 서버로 돌아가려면 `failback.py`를 쓴다.
+- 연 뒤 백엔드를 다시 만들 때는 `$WORK/images-next.yml`과 `$WORK/settings.yml`을 항상 함께 준다. 빠뜨리면 고객명 가림과 채팅 설정이 없는 백엔드가 뜬다.
 - 채팅 비밀값 키는 원본과 자체 서버 `.env.sub`에 같은 값으로 보관하고, 값은 출력하지 않은 채 SHA-256만 대조한다. 자체 서버 `.env.sub`는 0600이어야 하며 compose의 백엔드 environment에 `MULTICA_CHAT_SECRET_KEY`가 연결돼 있어야 한다. 값이 컨테이너에 반영되려면 백엔드 재시작이 필요하므로 NEX-4378·NEX-4379 작업과 겹치지 않게 한다.
 - `chat_secret`은 채팅 이력과 함께 옮긴다. 암호문을 복호화하거나 다시 암호화하지 않고 ciphertext 바이트와 `secret_ref`를 유지한다. 이관 대상이 아닌 채팅의 비밀값은 가져오지 않는다.
 
@@ -231,7 +266,7 @@ popd
 
 ```bash
 $C stage
-export UP=$(docker volume inspect multica_uploads_mig -f '{{.Mountpoint}}')
+export UP=$(docker volume inspect multica-sub_uploads_mig -f '{{.Mountpoint}}')
 psq(){ docker exec -i nex4149-postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d nex4149_isolated; }
 ```
 
@@ -322,13 +357,13 @@ $C open
 - 맥 원본 재시작: `docker start aido-candidate-backend && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/co.nexai.aido-main-backend-deploy.plist`
 - **손실 없이 되돌릴 수 있는 것은 `open` 직전까지다.**
 - `revert`는 DB만 먼저 띄워 179개 표와 uploads 해시를 교체 전과 대조하고, 같을 때만 백엔드를 켠다.
-- `open` 뒤에 되돌려도 새 볼륨은 남는다. 지우기 전에 `open` 이후 글을 `multica_pgdata_mig`에서 꺼낼 수 있다(수동).
-- 다시 시도하려면 `multica_pgdata_mig`, `multica_uploads_mig`, `multica_stage_pg` 처리를 먼저 정해야 한다. `precheck`는 남아 있으면 멈춘다.
+- `open` 뒤에 되돌려도 새 볼륨은 남는다. 지우기 전에 `open` 이후 글을 `multica-sub_pgdata_mig`에서 꺼낼 수 있다(수동).
+- 다시 시도하려면 `multica-sub_pgdata_mig`, `multica-sub_uploads_mig`, `multica-sub_stage_pg` 처리를 먼저 정해야 한다. `precheck`는 남아 있으면 멈춘다.
 
 ## 끝난 뒤
 
 ```bash
-docker rm -fv nex4149-postgres && docker volume rm multica_stage_pg
+docker rm -fv nex4149-postgres && docker volume rm multica-sub_stage_pg
 docker inspect nex4149-postgres-hold >/dev/null 2>&1 && docker rename nex4149-postgres-hold nex4149-postgres
 rm -rf -- "$SRC"            # 원본 본문 사본. $WORK 와 맥 백업은 되돌리기 판단이 끝날 때까지 보관
 ```
